@@ -579,6 +579,14 @@ public sealed class ArmCodeGenerator
         _text.Reference(symbol);
     }
 
+    // The addend is the entry's place in its table, which leaves the distance from the table start to the target
+    private void EmitTableEntryRelocation(DataSectionBuilder section, string symbol, int entryOffset)
+    {
+        section.AddRelocation(section.ByteLength, symbol, entryOffset, ArmObjectRelocationKind.PcRelative32);
+        section.EmitZero(4);
+        _text.Reference(symbol);
+    }
+
     private string GetSymbolLabel(Symbol symbol)
     {
         if (symbol is FunctionSymbol function)
@@ -620,7 +628,6 @@ public sealed class ArmCodeGenerator
         _text.DefineLabel(label);
         context.EmitPrologue();
         context.EmitBlocks();
-        context.EmitSharedEpilogue();
         if (!_text.EndsWithoutFallthrough)
             context.EmitTrap();
         var size = _text.ByteLength - startOffset;
@@ -674,11 +681,10 @@ public sealed class ArmCodeGenerator
     private string CreateJumpTable(IReadOnlyList<string> targetLabels)
     {
         var label = CreateLocalLabel("jump_table");
-        var entrySize = _target.PointerSize;
-        var offset = _rodata.Align(entrySize);
-        _rodata.DefineSymbol(label, offset, targetLabels.Count * entrySize, ArmObjectSymbolBinding.Local, _symbols);
-        foreach (var targetLabel in targetLabels)
-            EmitPointerRelocation(_rodata, targetLabel);
+        int offset = _rodata.Align(4);
+        _rodata.DefineSymbol(label, offset, targetLabels.Count * 4, ArmObjectSymbolBinding.Local, _symbols);
+        for (int i = 0; i < targetLabels.Count; i++)
+            EmitTableEntryRelocation(_rodata, targetLabels[i], i * 4);
         return label;
     }
 
@@ -1164,6 +1170,8 @@ public sealed class ArmCodeGenerator
             _currentInstructionPosition = 0;
             for (var blockIndex = 0; blockIndex < _function.Blocks.Length; blockIndex++)
             {
+                if (blockIndex == _function.ColdBlockStart)
+                    EmitSharedEpilogue();
                 var block = _function.Blocks[blockIndex];
                 if (_jumpOnlyBlocks.ContainsKey(block))
                 {
@@ -1181,6 +1189,8 @@ public sealed class ArmCodeGenerator
                 }
             }
             _fallthroughBlock = null;
+            if (_function.ColdBlockStart >= _function.Blocks.Length)
+                EmitSharedEpilogue();
         }
 
         public void EmitTrap()
@@ -1306,6 +1316,9 @@ public sealed class ArmCodeGenerator
                     break;
                 case LirInstructionKind.Return:
                     EmitReturn(instruction);
+                    break;
+                case LirInstructionKind.Vector:
+                    EmitVector(instruction);
                     break;
                 case LirInstructionKind.ReturnBuffer:
                     EmitReturnBuffer(instruction);
@@ -1883,6 +1896,204 @@ public sealed class ArmCodeGenerator
                     return i;
             }
             return -1;
+        }
+
+        private void EmitVector(LirInstruction instruction)
+        {
+            VectorType type = instruction.VectorType ?? throw Unsupported(instruction, "Vector operation requires a shape");
+            int size = type.ElementSize;
+            ArmOperand Packed(MachineRegister register, int elementSize = 0)
+                => ArmOperand.Vector(ToArmRegister(register), elementSize == 0 ? size : elementSize, 16);
+            if (instruction.VectorOperation == VectorOperation.Store)
+            {
+                var address = LoadOperand(instruction.Operands[0], Scratch0);
+                var source = LoadOperand(instruction.Operands[1], FpScratch0);
+                if (type.PayloadSize < 4)
+                {
+                    Emit(ArmInstruction.Binary(ArmInstrKind.Umov, Reg(ToArm(Scratch1), 4), ArmOperand.VectorElement(ToArmRegister(source), type.PayloadSize, 0)));
+                    StoreToMemory(Scratch1, address, 0, type.PayloadSize);
+                }
+                else
+                    StoreToMemory(source, address, 0, type.PayloadSize);
+                return;
+            }
+            LirVirtualRegister result = instruction.Result ?? throw Unsupported(instruction, "Vector operation requires a result");
+            if (instruction.VectorOperation == VectorOperation.Reduce)
+            {
+                var source = LoadOperand(instruction.Operands[0], FpScratch0);
+                var seed = LoadOperand(instruction.Operands[1], Scratch1);
+                var destination = GetWritableRegister(result, Scratch0);
+                MoveRegister(destination, seed, RegisterSize(result.Type));
+                if (instruction.TreeCode == GimpleTreeCode.PlusExpr && type.PayloadSize == 16)
+                {
+                    if (size < 8)
+                        Emit(ArmInstruction.Binary(ArmInstrKind.Addv, Reg(ToArmRegister(FpScratch1), size), Packed(source)));
+                    else
+                        Emit(ArmInstruction.Binary(ArmInstrKind.Addp, Reg(ToArmRegister(FpScratch1), 8), Packed(source)));
+                    Emit(ArmInstruction.Binary(ArmInstrKind.Umov, Reg(ToArm(Scratch1), size == 8 ? 8 : 4),
+                        ArmOperand.VectorElement(ToArmRegister(FpScratch1), size, 0)));
+                    Emit(ArmInstruction.Ternary(ArmInstrKind.Add, Reg(ToArm(destination), RegisterSize(result.Type)),
+                        Reg(ToArm(destination), RegisterSize(result.Type)), Reg(ToArm(Scratch1), RegisterSize(result.Type))));
+                }
+                else
+                {
+                    ArmInstrKind opcode = instruction.TreeCode switch
+                    {
+                        GimpleTreeCode.PlusExpr => ArmInstrKind.Add,
+                        GimpleTreeCode.BitAndExpr => ArmInstrKind.And,
+                        GimpleTreeCode.BitIorExpr => ArmInstrKind.Orr,
+                        GimpleTreeCode.BitXorExpr => ArmInstrKind.Eor,
+                        _ => throw Unsupported(instruction, "Unsupported vector reduction"),
+                    };
+                    for (int lane = 0; lane < type.PayloadSize / size; lane++)
+                    {
+                        Emit(ArmInstruction.Binary(ArmInstrKind.Umov, Reg(ToArm(Scratch1), size == 8 ? 8 : 4),
+                            ArmOperand.VectorElement(ToArmRegister(source), size, lane)));
+                        Emit(ArmInstruction.Ternary(opcode, Reg(ToArm(destination), RegisterSize(result.Type)),
+                            Reg(ToArm(destination), RegisterSize(result.Type)), Reg(ToArm(Scratch1), RegisterSize(result.Type))));
+                    }
+                }
+                NormalizeIntegerRegister(destination, result.Type);
+                StoreWritableRegisterIfSpilled(result, destination);
+                return;
+            }
+            var dst = GetWritableRegister(result, FpScratch2);
+            switch (instruction.VectorOperation)
+            {
+                case VectorOperation.Load:
+                    var address = LoadOperand(instruction.Operands[0], Scratch0);
+                    LoadVectorPayload(dst, address, type.PayloadSize);
+                    break;
+                case VectorOperation.Convert:
+                    var inputType = (VectorType)instruction.Operands[0].Type.Type;
+                    var input = LoadOperand(instruction.Operands[0], FpScratch0);
+                    if (inputType.ElementSize == size)
+                    {
+                        MoveRegister(dst, input, 16);
+                        break;
+                    }
+                    if (inputType.ElementSize < size)
+                    {
+                        ArmInstrKind extend = (inputType.IsMask || GimpleTypes.IsSigned(inputType.ElementType, _owner._target)) ? ArmInstrKind.Sshll : ArmInstrKind.Ushll;
+                        for (int conversionWidth = inputType.ElementSize; conversionWidth < size; conversionWidth *= 2)
+                        {
+                            Emit(ArmInstruction.Ternary(extend, ArmOperand.Vector(ToArmRegister(dst), conversionWidth * 2, 16),
+                                ArmOperand.Vector(ToArmRegister(input), conversionWidth, 8), ArmOperand.ImmediateOperand(0)));
+                            input = dst;
+                        }
+                    }
+                    else
+                    {
+                        for (int conversionWidth = inputType.ElementSize / 2; conversionWidth >= size; conversionWidth /= 2)
+                        {
+                            Emit(ArmInstruction.Binary(ArmInstrKind.Xtn, ArmOperand.Vector(ToArmRegister(dst), conversionWidth, 8),
+                                ArmOperand.Vector(ToArmRegister(input), conversionWidth * 2, 16)));
+                            input = dst;
+                        }
+                    }
+                    break;
+                case VectorOperation.MaskedLoad:
+                    EmitMaskedVectorLoad(instruction, dst, type);
+                    break;
+                case VectorOperation.Compare:
+                    var compareLeft = LoadOperand(instruction.Operands[0], FpScratch0);
+                    var compareRight = LoadOperand(instruction.Operands[1], FpScratch1);
+                    GimpleTreeCode code = instruction.TreeCode;
+                    if (code is GimpleTreeCode.LtExpr or GimpleTreeCode.LeExpr)
+                        (compareLeft, compareRight) = (compareRight, compareLeft);
+                    bool floatingCompare = GimpleTypes.IsFloating(type.ElementType);
+                    bool signed = GimpleTypes.IsSigned(type.ElementType, _owner._target);
+                    ArmInstrKind compare = code switch
+                    {
+                        GimpleTreeCode.EqExpr or GimpleTreeCode.NeExpr => floatingCompare ? ArmInstrKind.Fcmeq : ArmInstrKind.Cmeq,
+                        GimpleTreeCode.GtExpr or GimpleTreeCode.LtExpr => floatingCompare ? ArmInstrKind.Fcmgt : signed ? ArmInstrKind.Cmgt : ArmInstrKind.Cmhi,
+                        GimpleTreeCode.GeExpr or GimpleTreeCode.LeExpr => floatingCompare ? ArmInstrKind.Fcmge : signed ? ArmInstrKind.Cmge : ArmInstrKind.Cmhs,
+                        _ => throw Unsupported(instruction, "Unsupported vector comparison"),
+                    };
+                    Emit(ArmInstruction.Ternary(compare, Packed(dst), Packed(compareLeft), Packed(compareRight)));
+                    if (code == GimpleTreeCode.NeExpr)
+                        Emit(ArmInstruction.Binary(ArmInstrKind.Not, Packed(dst, 1), Packed(dst, 1)));
+                    break;
+                case VectorOperation.Select:
+                    MoveRegister(FpScratch0, LoadOperand(instruction.Operands[1], FpScratch0), 16);
+                    MoveRegister(FpScratch1, LoadOperand(instruction.Operands[2], FpScratch1), 16);
+                    MoveRegister(dst, LoadOperand(instruction.Operands[0], FpScratch2), 16);
+                    Emit(ArmInstruction.Ternary(ArmInstrKind.Bsl, Packed(dst, 1), Packed(FpScratch0, 1), Packed(FpScratch1, 1)));
+                    break;
+                case VectorOperation.Broadcast:
+                    bool floating = GimpleTypes.IsFloating(type.ElementType);
+                    var scalar = LoadOperand(instruction.Operands[0], floating ? FpScratch0 : Scratch0);
+                    Emit(ArmInstruction.Binary(ArmInstrKind.Dup, Packed(dst), floating
+                        ? ArmOperand.VectorElement(ToArmRegister(scalar), size, 0)
+                        : Reg(ToArm(scalar), size == 8 ? 8 : 4)));
+                    break;
+                case VectorOperation.Binary:
+                    var left = LoadOperand(instruction.Operands[0], FpScratch0);
+                    var right = LoadOperand(instruction.Operands[1], FpScratch1);
+                    bool fp = GimpleTypes.IsFloating(type.ElementType);
+                    ArmInstrKind opcode = instruction.TreeCode switch
+                    {
+                        GimpleTreeCode.PlusExpr => fp ? ArmInstrKind.Fadd : ArmInstrKind.Add,
+                        GimpleTreeCode.MinusExpr => fp ? ArmInstrKind.Fsub : ArmInstrKind.Sub,
+                        GimpleTreeCode.MultExpr => fp ? ArmInstrKind.Fmul : ArmInstrKind.Mul,
+                        GimpleTreeCode.BitAndExpr => ArmInstrKind.And,
+                        GimpleTreeCode.BitIorExpr => ArmInstrKind.Orr,
+                        GimpleTreeCode.BitXorExpr => ArmInstrKind.Eor,
+                        _ => throw Unsupported(instruction, "Unsupported vector arithmetic"),
+                    };
+                    int width = instruction.TreeCode is GimpleTreeCode.BitAndExpr or GimpleTreeCode.BitIorExpr or GimpleTreeCode.BitXorExpr ? 1 : size;
+                    Emit(ArmInstruction.Ternary(opcode, Packed(dst, width), Packed(left, width), Packed(right, width)));
+                    break;
+                case VectorOperation.Unary:
+                    var source = LoadOperand(instruction.Operands[0], FpScratch0);
+                    int element = instruction.TreeCode == GimpleTreeCode.BitNotExpr ? 1 : size;
+                    Emit(ArmInstruction.Binary(instruction.TreeCode == GimpleTreeCode.BitNotExpr ? ArmInstrKind.Not : ArmInstrKind.Neg,
+                        Packed(dst, element), Packed(source, element)));
+                    break;
+                default:
+                    throw Unsupported(instruction, "Unsupported fixed-width vector operation");
+            }
+            StoreWritableRegisterIfSpilled(result, dst);
+        }
+
+        private void LoadVectorPayload(MachineRegister destination, MachineRegister address, int size)
+        {
+            if (size >= 4)
+                LoadFromMemory(destination, address, 0, size, false);
+            else
+            {
+                LoadFromMemory(Scratch1, address, 0, size, false);
+                Emit(ArmInstruction.Binary(ArmInstrKind.Ins, ArmOperand.VectorElement(ToArmRegister(destination), size, 0), Reg(ToArm(Scratch1), 4)));
+            }
+        }
+
+        private void EmitMaskedVectorLoad(LirInstruction instruction, MachineRegister destination, VectorType type)
+        {
+            int size = type.ElementSize;
+            var address = LoadOperand(instruction.Operands[0], Scratch0);
+            MoveRegister(FpScratch0, LoadOperand(instruction.Operands[1], FpScratch0), 16);
+            ArmOperand packed = ArmOperand.Vector(ToArmRegister(destination), 1, 16);
+            string mixed = _owner.CreateLocalLabel(_functionLabel + "_masked_load");
+            string done = _owner.CreateLocalLabel(_functionLabel + "_masked_done");
+            Emit(ArmInstruction.Binary(ArmInstrKind.Uminv, Reg(ToArmRegister(FpScratch1), 1), ArmOperand.Vector(ToArmRegister(FpScratch0), 1, 16)));
+            Emit(ArmInstruction.Binary(ArmInstrKind.Umov, Reg(ToArm(Scratch1), 4), ArmOperand.VectorElement(ToArmRegister(FpScratch1), 1, 0)));
+            Emit(ArmInstruction.Binary(ArmInstrKind.Cbz, Reg(ToArm(Scratch1), 4), ArmOperand.SymbolOperand(mixed, ArmRelocationKind.CompareBranch)));
+            LoadVectorPayload(destination, address, type.PayloadSize);
+            EmitJump(done);
+            _owner._text.DefineLabel(mixed);
+            Emit(ArmInstruction.Ternary(ArmInstrKind.Eor, packed, packed, packed));
+            // NEON has no fault-suppressing packed load, guard each lane before touching its address
+            for (int lane = 0; lane < type.PayloadSize / size; lane++)
+            {
+                string skip = _owner.CreateLocalLabel(_functionLabel + "_masked_skip");
+                Emit(ArmInstruction.Binary(ArmInstrKind.Umov, Reg(ToArm(Scratch1), size == 8 ? 8 : 4),
+                    ArmOperand.VectorElement(ToArmRegister(FpScratch0), size, lane)));
+                Emit(ArmInstruction.Binary(ArmInstrKind.Cbz, Reg(ToArm(Scratch1), size == 8 ? 8 : 4), ArmOperand.SymbolOperand(skip, ArmRelocationKind.CompareBranch)));
+                LoadFromMemory(Scratch1, address, lane * size, size, false);
+                Emit(ArmInstruction.Binary(ArmInstrKind.Ins, ArmOperand.VectorElement(ToArmRegister(destination), size, lane), Reg(ToArm(Scratch1), size == 8 ? 8 : 4)));
+                _owner._text.DefineLabel(skip);
+            }
+            _owner._text.DefineLabel(done);
         }
 
         private void EmitCopyLike(LirInstruction instruction)
@@ -3382,8 +3593,7 @@ public sealed class ArmCodeGenerator
 
         private bool TryEmitSwitchTable(LirInstruction instruction, int size)
         {
-            // A narrower selector would leave the bits above it undefined in the index register
-            if (!_owner._machineTarget.Is64Bit || size < 4)
+            if (!LirJumpTable.SupportsSelector(_owner._target, size))
                 return false;
 
             var values = new long[instruction.SwitchCases.Length];
@@ -3428,18 +3638,19 @@ public sealed class ArmCodeGenerator
             // uxtw takes the low half of a 32-bit selector, which the range check above has already bounded
             MaterializeSymbolAddress(_owner.CreateJumpTable(targetLabels), Scratch1);
             Emit(ArmInstruction.Binary(
-                ArmInstrKind.Ldr,
-                Reg(ToArm(Scratch2), _owner._target.PointerSize),
+                ArmInstrKind.Ldrsw,
+                Reg(ToArm(Scratch2), 8),
                 ArmOperand.Memory(
                     ToArm(Scratch1),
                     0,
-                    _owner._target.PointerSize,
+                    4,
                     ArmAddressingMode.Offset,
                     ToArm(index),
                     ArmShiftKind.Lsl,
-                    Log2(_owner._target.PointerSize),
+                    2,
                     size == 8 ? ArmExtendKind.Uxtx : ArmExtendKind.Uxtw)));
-            Emit(ArmInstruction.Unary(ArmInstrKind.Br, Reg(ToArm(Scratch2), _owner._target.PointerSize)));
+            Emit(ArmInstruction.Ternary(ArmInstrKind.Add, Reg(ToArm(Scratch2), 8), Reg(ToArm(Scratch1), 8), Reg(ToArm(Scratch2), 8)));
+            Emit(ArmInstruction.Unary(ArmInstrKind.Br, Reg(ToArm(Scratch2), 8)));
             InvalidateIntegerRepresentation(Scratch2);
             return true;
         }
@@ -4504,6 +4715,13 @@ public sealed class ArmCodeGenerator
                 return;
             if (IsVectorRegister(destination) || IsVectorRegister(source))
             {
+                if (size == 16 && IsVectorRegister(destination) && IsVectorRegister(source))
+                {
+                    Emit(ArmInstruction.Ternary(ArmInstrKind.Orr, ArmOperand.Vector(ToArmRegister(destination), 1, 16),
+                        ArmOperand.Vector(ToArmRegister(source), 1, 16), ArmOperand.Vector(ToArmRegister(source), 1, 16)));
+                    return;
+                }
+
                 if (!_owner._machineTarget.Is64Bit)
                     throw new NotSupportedException("AArch32 scalar vector moves are not implemented.");
                 Emit(ArmInstruction.Binary(
@@ -4521,6 +4739,8 @@ public sealed class ArmCodeGenerator
 
         private void NormalizeIntegerRegister(MachineRegister register, QualifiedType type)
         {
+            if (type.Type is VectorType)
+                return;
             var required = CanonicalIntegerRepresentation(type);
             if (!required.IsKnown || IntegerRepresentationSatisfies(GetIntegerRepresentation(register), required))
                 return;
@@ -4630,7 +4850,8 @@ public sealed class ArmCodeGenerator
 
         private LirBlock? NextEmittedBlock(int blockIndex)
         {
-            for (var index = blockIndex + 1; index < _function.Blocks.Length; index++)
+            int end = blockIndex < _function.ColdBlockStart ? _function.ColdBlockStart : _function.Blocks.Length;
+            for (int index = blockIndex + 1; index < end; index++)
             {
                 if (!_jumpOnlyBlocks.ContainsKey(_function.Blocks[index]))
                     return _function.Blocks[index];
@@ -4647,6 +4868,8 @@ public sealed class ArmCodeGenerator
 
         private int RegisterSize(QualifiedType type)
         {
+            if (type.Type is VectorType vector)
+                return vector.FixedSize;
             var size = SizeOf(type);
             if (size > _owner._target.RegisterSize)
                 throw new NotSupportedException("Scalar value is wider than an ARM machine register.");
@@ -4660,7 +4883,7 @@ public sealed class ArmCodeGenerator
 
         // A format computed by library routines is only bits, kept and passed like an integer of its size
         private bool UsesFloatingRegisters(QualifiedType type)
-            => IsFloatType(type) && !SoftFloat.IsSoftware(_owner._target, type);
+            => type.Type is VectorType || IsFloatType(type) && !SoftFloat.IsSoftware(_owner._target, type);
 
         private MachineRegister PreferredScratch(QualifiedType type, MachineRegister general, MachineRegister floating)
             => UsesFloatingRegisters(type) ? floating : general;
@@ -4679,6 +4902,8 @@ public sealed class ArmCodeGenerator
 
         private void RequireScalar(QualifiedType type, LirInstruction? instruction)
         {
+            if (type.Type is VectorType { FixedSize: 16 } && _owner._machineTarget.Is64Bit)
+                return;
             var supportedFloat = IsSupportedFloatingScalar(type);
             if ((UsesFloatingRegisters(type) && !supportedFloat) || IsAggregateType(type) || SizeOf(type) > _owner._target.RegisterSize)
             {

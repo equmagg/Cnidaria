@@ -70,7 +70,7 @@ internal static class X86CodeDecoder
                 map = ReadVex(reader, opcode, ref state);
                 opcode = reader.ReadByte();
             }
-            else if (opcode == 0x62 && target.Is64Bit)
+            else if (opcode == 0x62 && (target.Is64Bit || (reader.PeekByte() & 0xC0) == 0xC0))
             {
                 state.Space = X86EncodingSpace.Evex;
                 map = ReadEvex(reader, ref state);

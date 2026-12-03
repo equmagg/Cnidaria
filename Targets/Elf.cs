@@ -96,6 +96,8 @@ internal sealed class ElfRelocationInput
     public int Size { get; init; }
     public string SymbolName { get; init; } = string.Empty;
     public long Addend { get; init; }
+    /// <summary>The 32-bit distance from the relocated field to the symbol, which needs no dynamic relocation</summary>
+    public bool PcRelative { get; init; }
 }
 
 /// <summary>Everything a target contributes to a dynamic image beyond its plain section and symbol tables.</summary>
@@ -372,8 +374,15 @@ internal sealed class ElfImageBuilder
                 Size = relocation.Size,
                 SymbolName = relocation.SymbolName,
                 Addend = relocation.Addend,
+                PcRelative = relocation.PcRelative,
             };
             _dataRelocations.Add(entry);
+            if (relocation.PcRelative)
+            {
+                if (_importNames.Contains(relocation.SymbolName))
+                    throw new NotSupportedException("A PC-relative data relocation cannot reach an imported symbol.");
+                continue;
+            }
 
             if (_importNames.Contains(relocation.SymbolName))
             {
@@ -774,6 +783,14 @@ internal sealed class ElfImageBuilder
             if (!_symbolAddresses.TryGetValue(relocation.SymbolName, out var address))
                 throw new InvalidOperationException($"Unresolved symbol: {relocation.SymbolName}");
             var resolved = checked((long)address + relocation.Addend);
+            if (relocation.PcRelative)
+            {
+                long distance = checked(resolved - (long)(relocation.Section.Address + (ulong)relocation.Offset));
+                if (distance < int.MinValue || distance > int.MaxValue)
+                    throw new OverflowException("A PC-relative 32-bit relocation overflowed.");
+                relocation.Value = unchecked((uint)(int)distance);
+                continue;
+            }
             if (resolved < 0)
                 throw new OverflowException("An absolute relocation resolved to a negative address.");
             relocation.Value = (ulong)resolved;
@@ -1125,6 +1142,7 @@ internal sealed class ElfImageBuilder
         public int Size;
         public string SymbolName = string.Empty;
         public long Addend;
+        public bool PcRelative;
         public ulong Value;
         public int SymbolIndex = -1;
     }

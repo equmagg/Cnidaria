@@ -240,10 +240,12 @@ public static class ArmElfWriter
                         ArmObjectRelocationKind.AbsolutePointer => 8,
                         ArmObjectRelocationKind.Absolute32 => 4,
                         ArmObjectRelocationKind.Absolute64 => 8,
+                        ArmObjectRelocationKind.PcRelative32 => 4,
                         _ => throw new NotSupportedException($"Unsupported data relocation: {relocation.Kind}"),
                     },
                     SymbolName = relocation.SymbolName,
                     Addend = relocation.Addend,
+                    PcRelative = relocation.Kind == ArmObjectRelocationKind.PcRelative32,
                 };
             }
         }

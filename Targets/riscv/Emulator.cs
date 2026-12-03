@@ -5841,7 +5841,7 @@ public sealed partial class RiscVEmulator : IDisposable
                     case 1:
                         return rdFull == 0 ? 0u : Immediate6(c) << 20 | rdFull << 15 | rdFull << 7 | 0x1Bu;
                     case 2:
-                        return rdFull == 0 ? 0u : Immediate6(c) << 20 | rdFull << 7 | 0x13u;
+                        return rdFull == 0 ? 0x13u : Immediate6(c) << 20 | rdFull << 7 | 0x13u; // rd=x0 is a hint, which changes nothing
                     case 3:
                     {
                         if (rdFull == 2)
@@ -5852,13 +5852,14 @@ public sealed partial class RiscVEmulator : IDisposable
                                 return 0u;
                             return ((uint)((scaled << 22) >> 22) & 0xFFFu) << 20 | 2u << 15 | 2u << 7 | 0x13u;
                         }
-                        if (((c >> 2) & 31) == 0 && (rdFull & 1) != 0)
-                            return 0x13u; // Zcmop, which changes nothing
-                        if (rdFull == 0)
-                            return 0u;
                         uint upper = (((uint)c >> 12) & 1u) << 5 | ((uint)c >> 2) & 31u;
+                        // Zcmop takes the zero immediate with x1, x3 .. x15, and changes nothing
+                        if (upper == 0 && (rdFull & 0x11u) == 1u)
+                            return 0x13u;
                         if (upper == 0)
                             return 0u;
+                        if (rdFull == 0)
+                            return 0x13u; // a hint, which changes nothing
                         return ((upper ^ 32u) - 32u) << 12 | rdFull << 7 | 0x37u;
                     }
                     case 4:

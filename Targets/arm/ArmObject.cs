@@ -229,6 +229,12 @@ internal static class ArmObjectLinker
                     case ArmObjectRelocationKind.Absolute64:
                         WriteAbsolute(image, offset, value, 8, obj.Target.Endianness);
                         break;
+                    case ArmObjectRelocationKind.PcRelative32:
+                        long distance = checked(signed - (long)(layout.Address + (ulong)relocation.Offset));
+                        if (distance < int.MinValue || distance > int.MaxValue)
+                            throw new OverflowException("ARM PC-relative 32-bit relocation overflow.");
+                        WriteAbsolute(image, offset, unchecked((uint)(int)distance), 4, obj.Target.Endianness);
+                        break;
                     default:
                         throw new NotSupportedException($"Unsupported ARM data relocation: {relocation.Kind}");
                 }

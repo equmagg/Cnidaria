@@ -31,7 +31,8 @@ internal static partial class SsaOptimizer
             !options.EnableLoopInvariantCodeMotion &&
             !options.EnableInductionVariables &&
             !options.EnableAssertionPropagation &&
-            !options.EnableRangeAnalysis)
+            !options.EnableRangeAnalysis &&
+            !options.EnableAutoVectorization)
         {
             return function;
         }
@@ -54,7 +55,9 @@ internal static partial class SsaOptimizer
 
         GimpleFunctionAnnotations asserted = AssertionPropagation.Optimize(current, options, valueNumberingOptions, out AssertionTable? assertions);
         GimpleFunctionAnnotations ranged = RangeAnalysis.Optimize(asserted, target, options, valueNumberingOptions, assertions, out ValueRangeTable? ranges);
-        GimpleFunctionAnnotations induced = InductionVariables.Optimize(ranged, target, options, valueNumberingOptions, ranges);
+        GimpleFunctionAnnotations vectorized = AutoVectorization.Optimize(ranged, target, options, valueNumberingOptions);
+        GimpleFunctionAnnotations induced = InductionVariables.Optimize(vectorized, target, options, valueNumberingOptions,
+            ReferenceEquals(vectorized, ranged) ? ranges : null);
         return ReferenceEquals(induced, current)
             ? current
             : new Pass(induced, target, options, valueNumberingOptions).Run();
@@ -566,6 +569,9 @@ internal static partial class SsaOptimizer
                 flags |= GimpleStatementFlags.WritesMemory;
             if ((instruction.Flags & GimpleStatementFlags.ContainsCall) != 0)
                 flags |= GimpleStatementFlags.ContainsCall;
+            if (newStatement is GimpleVectorStatement vector)
+                flags |= vector.Operation is VectorOperation.Load or VectorOperation.MaskedLoad ? GimpleStatementFlags.ReadsMemory
+                    : vector.Operation == VectorOperation.Store ? GimpleStatementFlags.WritesMemory : GimpleStatementFlags.None;
             if (newStatement is GimpleAsmStatement)
                 flags |= GimpleStatementFlags.ReadsMemory | GimpleStatementFlags.WritesMemory | GimpleStatementFlags.ContainsCall;
 
@@ -691,11 +697,14 @@ internal static partial class SsaOptimizer
                 case GimpleAssignStatement assign:
                     return MaterializeAssign(assign, instruction, ref expressions);
 
+                case GimpleVectorStatement vector:
+                    return GimpleNameMaterializer.MaterializeStatement(vector, expressions, instruction.Definitions);
+
                 case GimpleCallStatement call:
                     return MaterializeCall(call, instruction, expressions);
 
                 case GimpleCondStatement conditional:
-                    return MaterializeCond(conditional, ref expressions);
+                    return MaterializeCond(conditional, instruction.Block, ref expressions);
 
                 case GimpleSwitchStatement switchStatement:
                     if (expressions.Length >= 1 && TryMaterializeValue(expressions[0], out var switchValue))
@@ -886,13 +895,16 @@ internal static partial class SsaOptimizer
         }
 
         /// <summary>Rebuilds a branch, resolving it to a jump when the comparison is decided</summary>
-        private GimpleStatement MaterializeCond(GimpleCondStatement conditional, ref ImmutableArray<GimpleOperandInfo> expressions)
+        private GimpleStatement MaterializeCond(GimpleCondStatement conditional, ControlFlowBlock block, ref ImmutableArray<GimpleOperandInfo> expressions)
         {
             if (_options.EnableBranchFolding && ReferenceEquals(conditional.WhenTrue, conditional.WhenFalse))
                 return new GimpleGotoStatement(conditional.WhenTrue, conditional.Syntax);
 
             if (expressions.Length < 2)
                 return conditional;
+
+            if (_options.EnableCopyPropagation && TryForwardComparison(conditional, block, ref expressions) is GimpleCondStatement forwarded)
+                conditional = forwarded;
 
             if (_options.EnableBranchFolding &&
                 TryGetConstant(expressions[0], out var leftConstant) &&
@@ -918,6 +930,62 @@ internal static partial class SsaOptimizer
             return ReferenceEquals(left, conditional.Lhs) && ReferenceEquals(right, conditional.Rhs)
                 ? conditional
                 : conditional.WithOperands(conditional.Code, left, right);
+        }
+
+        private const int MaxForwardedComparisonDistance = 8;
+
+        // Moving only down a path without joins keeps the comparison out of loops, and a floating one is not inverted for NaN
+        private GimpleCondStatement? TryForwardComparison(GimpleCondStatement conditional, ControlFlowBlock block,
+            ref ImmutableArray<GimpleOperandInfo> expressions)
+        {
+            if (conditional.Code is not (GimpleTreeCode.NeExpr or GimpleTreeCode.EqExpr) || !IsZero(expressions[1]) ||
+                expressions[0].Name is not GimpleName name || !ReferenceEquals(conditional.Lhs, name) || !IsIntegerLike(name.Type) ||
+                !_useCounts.TryGetValue(name, out int uses) || uses != 1 ||
+                !_function.TryGetDefinition(name, out GimpleDefinition? definition) || definition is null || definition.Block is null ||
+                definition.Statement is not GimpleAssignStatement assign || assign.RhsClass != GimpleRhsClass.Binary ||
+                ScalarEvolution.Invert(assign.Subcode) == GimpleTreeCode.None ||
+                !TryCreateComparedOperand(assign.Op1, out GimpleOperandInfo left) || !TryCreateComparedOperand(assign.Op2, out GimpleOperandInfo right))
+                return null;
+
+            GimpleTreeCode code = conditional.Code == GimpleTreeCode.NeExpr ? assign.Subcode
+                : IsIntegerLike(left.Original.Type) || IsPointerLike(left.Original.Type) ? ScalarEvolution.Invert(assign.Subcode)
+                : GimpleTreeCode.None;
+            if (code == GimpleTreeCode.None || !FollowsWithoutJoin(definition.Block, block))
+                return null;
+
+            expressions = ImmutableArray.Create(RewriteExpression(left, block, conditional), RewriteExpression(right, block, conditional));
+            Changed = true;
+            return conditional.WithOperands(code, GimpleNameMaterializer.MaterializeValue(expressions[0]),
+                GimpleNameMaterializer.MaterializeValue(expressions[1]));
+        }
+
+        private static bool TryCreateComparedOperand(GimpleValue? value, out GimpleOperandInfo expression)
+        {
+            switch (value)
+            {
+                case GimpleName name when !name.IsUndefined && name.Variable.Kind != GimpleVariableKind.Memory:
+                    expression = CreateNameExpression(name, name, GimpleOperandRole.Value);
+                    return true;
+                case GimpleConstantValue constant:
+                    expression = CreateConstantExpression(constant);
+                    return true;
+                default:
+                    expression = null!;
+                    return false;
+            }
+        }
+
+        private static bool FollowsWithoutJoin(ControlFlowBlock definingBlock, ControlFlowBlock block)
+        {
+            ControlFlowBlock current = block;
+            for (int steps = 0; !ReferenceEquals(current, definingBlock); steps++)
+            {
+                if (steps == MaxForwardedComparisonDistance || current.Predecessors.Length != 1)
+                    return false;
+                current = current.Predecessors[0].Source;
+            }
+
+            return true;
         }
 
         private static ImmutableArray<GimpleOperandInfo> ReplaceRhsExpressions(

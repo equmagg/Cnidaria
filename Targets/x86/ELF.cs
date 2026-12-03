@@ -160,6 +160,9 @@ public static class X86ElfWriter
             case X86ObjectRelocationKind.Absolute64:
                 WriteUnsigned(image, imageOffset, checked((ulong)value), 8);
                 break;
+            case X86ObjectRelocationKind.PcRelative32:
+                WriteSigned(image, imageOffset, checked(value - (long)(sectionAddress + (ulong)sectionOffset)), 4);
+                break;
             default:
                 throw new NotSupportedException("Unsupported x86 relocation: " + relocation.Kind);
         }
@@ -258,10 +261,12 @@ public static class X86ElfWriter
                         X86ObjectRelocationKind.AbsolutePointer => 8,
                         X86ObjectRelocationKind.Absolute32 => 4,
                         X86ObjectRelocationKind.Absolute64 => 8,
+                        X86ObjectRelocationKind.PcRelative32 => 4,
                         _ => throw new NotSupportedException($"Unsupported data relocation: {relocation.Kind}"),
                     },
                     SymbolName = relocation.SymbolName,
                     Addend = relocation.Addend,
+                    PcRelative = relocation.Kind == X86ObjectRelocationKind.PcRelative32,
                 };
             }
         }

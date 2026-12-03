@@ -428,8 +428,6 @@ internal static class X86CodeEncoder
         var reg = Find(selection, X86OperandRole.Reg);
         var rm = Find(selection, X86OperandRole.Rm);
         var vvvv = Find(selection, X86OperandRole.Vvvv);
-        if (!target.Is64Bit)
-            throw new NotSupportedException("EVEX encodings require an x86-64 target");
         int regIndex = reg.Kind == X86OperandKind.Register ? X86Registers.Index(reg.Register) : Math.Max((int)form.Extension, 0);
         int rmIndex = rm.Kind == X86OperandKind.Register ? X86Registers.Index(rm.Register) : 0;
         bool memory = rm.Kind == X86OperandKind.Memory;
@@ -437,6 +435,10 @@ internal static class X86CodeEncoder
         bool b = memory ? X86Registers.IsGeneral(rm.BaseRegister) && X86Registers.Index(rm.BaseRegister) >= 8 : (rmIndex & 8) != 0;
         bool w = form.W == X86WMode.One || form.W == X86WMode.OperandSize && selection.OperandSize == 8;
         int v = vvvv.Kind == X86OperandKind.Register ? X86Registers.Index(vvvv.Register) : 0;
+        // In 32-bit mode EVEX shares 0x62 with BOUND, P0[7:6] must be 11 and only registers 0..7 are available
+        if (!target.Is64Bit && (regIndex >= 8 || rmIndex >= 8 || v >= 8 || b ||
+            memory && HasIndex(rm) && X86Registers.Index(rm.IndexRegister) >= 8))
+            throw new NotSupportedException("EVEX registers above 7 require an x86-64 target");
         int l = form.Has(X86FormFlags.VectorLengthIgnored) ? 0 : form.VectorLength;
         bool broadcast = memory && rm.IsBroadcast;
         // Embedded rounding sets EVEX.b and puts the mode in L'L

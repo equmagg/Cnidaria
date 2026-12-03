@@ -127,6 +127,10 @@ public static class GimpleVerifier
                 VerifyAssign(assign, context);
                 break;
 
+            case GimpleVectorStatement vector:
+                VerifyVector(vector, context);
+                break;
+
             case GimpleCallStatement call:
                 VerifyCall(call, context);
                 break;
@@ -148,6 +152,62 @@ public static class GimpleVerifier
                 break;
         }
     }
+
+    private static void VerifyVector(GimpleVectorStatement vector, in Context context)
+    {
+        int count = vector.Operation switch
+        {
+            VectorOperation.Length => 1,
+            VectorOperation.Select => 4,
+            VectorOperation.Load or VectorOperation.Broadcast or VectorOperation.Unary or VectorOperation.Convert => 2,
+            _ => 3,
+        };
+        bool passthrough = vector.Operation == VectorOperation.Binary && vector.Operands.Length == 4;
+        if (vector.Operands.Length != count && !passthrough || (vector.Result is null) != (vector.Operation == VectorOperation.Store))
+        {
+            context.Report(GimpleProblemKind.InvalidStatement, "Vector operation has invalid operands or result");
+            return;
+        }
+        foreach (GimpleValue operand in vector.Operands)
+            context.RequireValue(operand, "vector operand");
+        if (!GimpleTypes.IsIntegerLike(vector.Operands[count - 1].Type))
+            context.Report(GimpleProblemKind.InvalidOperand, "Vector length must be an integer");
+        if (vector.Result is GimpleName result)
+        {
+            bool valid = vector.Operation switch
+            {
+                VectorOperation.Length => GimpleTypes.IsIntegerLike(result.Type),
+                VectorOperation.Compare => result.Type.Type is VectorType { IsMask: true } mask &&
+                    SameVectorLanes(mask, vector.VectorType),
+                VectorOperation.Reduce or VectorOperation.Extract => SameType(result.Type, vector.VectorType.ElementType),
+                _ => ReferenceEquals(result.Type.Type, vector.VectorType),
+            };
+            if (!valid)
+                context.Report(GimpleProblemKind.InvalidOperand, "Vector result has an incompatible type");
+        }
+        for (int i = 0; i < vector.Operands.Length; i++)
+        {
+            if (i == count - 1)
+                continue;
+            QualifiedType type = vector.Operands[i].Type;
+            bool scalar = vector.Operation == VectorOperation.Broadcast || vector.Operation == VectorOperation.Reduce && i == 1;
+            bool address = vector.Operation is VectorOperation.Load or VectorOperation.Store or VectorOperation.MaskedLoad && i == 0;
+            bool index = vector.Operation == VectorOperation.Extract && i == 1;
+            bool conversion = vector.Operation == VectorOperation.Convert;
+            bool maskOperand = vector.Operation == VectorOperation.Select && i == 0 || vector.Operation == VectorOperation.MaskedLoad && i == 1;
+            bool valid = index ? GimpleTypes.IsIntegerLike(type) : address ? type.Type is PointerType : scalar ? SameType(type, vector.VectorType.ElementType)
+                : type.Type is VectorType input && SameVectorLanes(input, vector.VectorType) &&
+                    (maskOperand ? input.IsMask : input.IsMask == vector.VectorType.IsMask &&
+                        (conversion ? input.IsMask || GimpleTypes.IsIntegerLike(input.ElementType) && GimpleTypes.IsIntegerLike(vector.VectorType.ElementType)
+                            : input.ElementSize == vector.VectorType.ElementSize && GimpleTypes.IsFloating(input.ElementType) == GimpleTypes.IsFloating(vector.VectorType.ElementType)));
+            if (!valid)
+                context.Report(GimpleProblemKind.InvalidOperand, "Vector operand has an incompatible type");
+        }
+    }
+
+    private static bool SameVectorLanes(VectorType left, VectorType right)
+        => left.FixedSize == right.FixedSize &&
+            (left.ElementSize << -left.RegisterScaleLog2) == (right.ElementSize << -right.RegisterScaleLog2);
 
     private static void VerifyAssign(GimpleAssignStatement assign, in Context context)
     {

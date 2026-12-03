@@ -22,6 +22,25 @@ static size_t __string_scan_zero(const unsigned char* bytes)
         scanned = scanned + taken;
     }
 }
+#elif defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+typedef long long __m128i __attribute__((__vector_size__(16)));
+__m128i _mm_loadu_si128(__m128i const* address);
+void _mm_storeu_si128(__m128i* address, __m128i value);
+__m128i _mm_set1_epi8(char value);
+#if defined(__AVX__)
+typedef long long __m256i __attribute__((__vector_size__(32)));
+__m256i _mm256_loadu_si256(__m256i const* address);
+void _mm256_storeu_si256(__m256i* address, __m256i value);
+__m256i _mm256_set1_epi8(char value);
+__m256i _mm256_setzero_si256(void);
+#endif
+#if defined(__AVX512F__)
+typedef long long __m512i __attribute__((__vector_size__(64)));
+__m512i _mm512_loadu_si512(void const* address);
+void _mm512_storeu_si512(void* address, __m512i value);
+__m512i _mm512_set1_epi8(char value);
+__m512i _mm512_setzero_si512(void);
+#endif
 #endif
 
 void* memcpy(void* restrict destination, const void* restrict source, size_t count)
@@ -42,20 +61,64 @@ void* memcpy(void* restrict destination, const void* restrict source, size_t cou
         count = count - vector_length;
     }
 #elif defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__AVX512F__)
+    while (count >= 256)
+    {
+        __m512i first = _mm512_loadu_si512(source_bytes);
+        __m512i second = _mm512_loadu_si512(source_bytes + 64);
+        __m512i third = _mm512_loadu_si512(source_bytes + 128);
+        __m512i fourth = _mm512_loadu_si512(source_bytes + 192);
+        _mm512_storeu_si512(destination_bytes, first);
+        _mm512_storeu_si512(destination_bytes + 64, second);
+        _mm512_storeu_si512(destination_bytes + 128, third);
+        _mm512_storeu_si512(destination_bytes + 192, fourth);
+        source_bytes = source_bytes + 256;
+        destination_bytes = destination_bytes + 256;
+        count = count - 256;
+    }
+
     while (count >= 64)
     {
-        __asm__ volatile(
-            "movdqu xmm0, xmmword ptr[%[source]]\n"
-            "movdqu xmm1, xmmword ptr[%[source] + 16]\n"
-            "movdqu xmm2, xmmword ptr[%[source] + 32]\n"
-            "movdqu xmm3, xmmword ptr[%[source] + 48]\n"
-            "movdqu xmmword ptr[%[destination]], xmm0\n"
-            "movdqu xmmword ptr[%[destination] + 16], xmm1\n"
-            "movdqu xmmword ptr[%[destination] + 32], xmm2\n"
-            "movdqu xmmword ptr[%[destination] + 48], xmm3"
-            :
-        : [destination] "r"(destination_bytes), [source] "r"(source_bytes)
-            : "xmm0", "xmm1", "xmm2", "xmm3", "memory");
+        _mm512_storeu_si512(destination_bytes, _mm512_loadu_si512(source_bytes));
+        source_bytes = source_bytes + 64;
+        destination_bytes = destination_bytes + 64;
+        count = count - 64;
+    }
+#elif defined(__AVX__)
+    while (count >= 128)
+    {
+        __m256i first = _mm256_loadu_si256((__m256i const*)source_bytes);
+        __m256i second = _mm256_loadu_si256((__m256i const*)(source_bytes + 32));
+        __m256i third = _mm256_loadu_si256((__m256i const*)(source_bytes + 64));
+        __m256i fourth = _mm256_loadu_si256((__m256i const*)(source_bytes + 96));
+        _mm256_storeu_si256((__m256i*)destination_bytes, first);
+        _mm256_storeu_si256((__m256i*)(destination_bytes + 32), second);
+        _mm256_storeu_si256((__m256i*)(destination_bytes + 64), third);
+        _mm256_storeu_si256((__m256i*)(destination_bytes + 96), fourth);
+        source_bytes = source_bytes + 128;
+        destination_bytes = destination_bytes + 128;
+        count = count - 128;
+    }
+
+    while (count >= 32)
+    {
+        _mm256_storeu_si256((__m256i*)destination_bytes, _mm256_loadu_si256((__m256i const*)source_bytes));
+        source_bytes = source_bytes + 32;
+        destination_bytes = destination_bytes + 32;
+        count = count - 32;
+    }
+#endif
+
+    while (count >= 64)
+    {
+        __m128i first = _mm_loadu_si128((__m128i const*)source_bytes);
+        __m128i second = _mm_loadu_si128((__m128i const*)(source_bytes + 16));
+        __m128i third = _mm_loadu_si128((__m128i const*)(source_bytes + 32));
+        __m128i fourth = _mm_loadu_si128((__m128i const*)(source_bytes + 48));
+        _mm_storeu_si128((__m128i*)destination_bytes, first);
+        _mm_storeu_si128((__m128i*)(destination_bytes + 16), second);
+        _mm_storeu_si128((__m128i*)(destination_bytes + 32), third);
+        _mm_storeu_si128((__m128i*)(destination_bytes + 48), fourth);
         source_bytes = source_bytes + 64;
         destination_bytes = destination_bytes + 64;
         count = count - 64;
@@ -63,12 +126,7 @@ void* memcpy(void* restrict destination, const void* restrict source, size_t cou
 
     while (count >= 16)
     {
-        __asm__ volatile(
-            "movdqu xmm0, xmmword ptr[%[source]]\n"
-            "movdqu xmmword ptr[%[destination]], xmm0"
-            :
-        : [destination] "r"(destination_bytes), [source] "r"(source_bytes)
-            : "xmm0", "memory");
+        _mm_storeu_si128((__m128i*)destination_bytes, _mm_loadu_si128((__m128i const*)source_bytes));
         source_bytes = source_bytes + 16;
         destination_bytes = destination_bytes + 16;
         count = count - 16;
@@ -135,39 +193,66 @@ void* memset(void* destination, int value, size_t count)
         count = count - vector_length;
     }
 #elif defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
-    if (count >= 16)
+#if defined(__AVX512BW__)
+    if (count >= 64)
     {
-        unsigned char vector_bytes[16];
-        size_t vector_index = 0;
-        while (vector_index < 16)
+        __m512i wide = _mm512_set1_epi8((char)byte_value);
+        while (count >= 256)
         {
-            vector_bytes[vector_index] = byte_value;
-            vector_index = vector_index + 1;
+            _mm512_storeu_si512(destination_bytes, wide);
+            _mm512_storeu_si512(destination_bytes + 64, wide);
+            _mm512_storeu_si512(destination_bytes + 128, wide);
+            _mm512_storeu_si512(destination_bytes + 192, wide);
+            destination_bytes = destination_bytes + 256;
+            count = count - 256;
         }
 
         while (count >= 64)
         {
-            __asm__ volatile(
-                "movdqu xmm0, xmmword ptr[%[pattern]]\n"
-                "movdqu xmmword ptr[%[destination]], xmm0\n"
-                "movdqu xmmword ptr[%[destination] + 16], xmm0\n"
-                "movdqu xmmword ptr[%[destination] + 32], xmm0\n"
-                "movdqu xmmword ptr[%[destination] + 48], xmm0"
-                :
-            : [destination] "r"(destination_bytes), [pattern] "r"(vector_bytes)
-                : "xmm0", "memory");
+            _mm512_storeu_si512(destination_bytes, wide);
+            destination_bytes = destination_bytes + 64;
+            count = count - 64;
+        }
+    }
+#elif defined(__AVX__)
+    if (count >= 32)
+    {
+        __m256i wide = _mm256_set1_epi8((char)byte_value);
+        while (count >= 128)
+        {
+            _mm256_storeu_si256((__m256i*)destination_bytes, wide);
+            _mm256_storeu_si256((__m256i*)(destination_bytes + 32), wide);
+            _mm256_storeu_si256((__m256i*)(destination_bytes + 64), wide);
+            _mm256_storeu_si256((__m256i*)(destination_bytes + 96), wide);
+            destination_bytes = destination_bytes + 128;
+            count = count - 128;
+        }
+
+        while (count >= 32)
+        {
+            _mm256_storeu_si256((__m256i*)destination_bytes, wide);
+            destination_bytes = destination_bytes + 32;
+            count = count - 32;
+        }
+    }
+#endif
+
+    if (count >= 16)
+    {
+        __m128i fill = _mm_set1_epi8((char)byte_value);
+        while (count >= 64)
+        {
+            _mm_storeu_si128((__m128i*)destination_bytes, fill);
+            _mm_storeu_si128((__m128i*)(destination_bytes + 16), fill);
+            _mm_storeu_si128((__m128i*)(destination_bytes + 32), fill);
+            _mm_storeu_si128((__m128i*)(destination_bytes + 48), fill);
             destination_bytes = destination_bytes + 64;
             count = count - 64;
         }
 
         while (count >= 16)
         {
-            __asm__ volatile(
-                "movdqu xmm0, xmmword ptr[%[pattern]]\n"
-                "movdqu xmmword ptr[%[destination]], xmm0"
-                :
-            : [destination] "r"(destination_bytes), [pattern] "r"(vector_bytes)
-                : "xmm0", "memory");
+            _mm_storeu_si128((__m128i*)destination_bytes, fill);
             destination_bytes = destination_bytes + 16;
             count = count - 16;
         }

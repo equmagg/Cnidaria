@@ -358,6 +358,12 @@ internal static class ArmPortableExecutableWriter
                     case ArmObjectRelocationKind.Absolute64:
                         WriteAbsolute(layout.RawData, relocation.Offset, value, 8);
                         break;
+                    case ArmObjectRelocationKind.PcRelative32:
+                        long distance = checked(signed - (long)(imageBase + (ulong)layout.Rva + (ulong)relocation.Offset));
+                        if (distance < int.MinValue || distance > int.MaxValue)
+                            throw new OverflowException("ARM PC-relative 32-bit relocation overflow.");
+                        WriteAbsolute(layout.RawData, relocation.Offset, unchecked((uint)(int)distance), 4);
+                        break;
                     default:
                         throw new NotSupportedException("Unsupported ARM PE data relocation: " + relocation.Kind);
                 }

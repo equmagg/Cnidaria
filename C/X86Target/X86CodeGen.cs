@@ -26,7 +26,7 @@ public sealed class X86CodeGeneratorOptions
     public bool PositionIndependentCode { get; set; }
 }
 
-public sealed class X86CodeGenerator
+public sealed partial class X86CodeGenerator
 {
     private const string TextSectionName = ".text";
     private const string RodataSectionName = ".rodata";
@@ -121,8 +121,9 @@ public sealed class X86CodeGenerator
     /// <summary>Says from its shape alone which scratch registers an instruction's code works in, following the emission routines</summary>
     internal sealed class ScratchNeeds : IScratchNeeds
     {
-        // Room to park two general and two vector registers, one 16-byte slot each
-        public int BorrowAreaSize => 64;
+        // Four slots cover two general and two vector scratch registers
+        public int BorrowAreaSize => 4 * _scratchSlotSize;
+        private readonly int _scratchSlotSize;
 
         private readonly TargetInfo _target;
         private readonly bool _is64Bit;
@@ -131,11 +132,12 @@ public sealed class X86CodeGenerator
         private readonly ImmutableHashSet<MachineRegister> _vector;
         private readonly ImmutableHashSet<MachineRegister> _all;
 
-        internal ScratchNeeds(TargetInfo target, bool indirectExternalData)
+        internal ScratchNeeds(TargetInfo target, bool indirectExternalData, int scratchSlotSize = 16)
         {
             _target = target;
             _is64Bit = target.Architecture == TargetArchitectureKind.X86_64;
             _indirectExternalData = indirectExternalData;
+            _scratchSlotSize = scratchSlotSize;
             _general = ManagedGeneralRegisters(target).ToImmutableHashSet();
             _vector = ManagedVectorRegisters(target).ToImmutableHashSet();
             _all = _general.Union(_vector);
@@ -1489,7 +1491,9 @@ public sealed class X86CodeGenerator
         if (function.Symbol is null || !_functionLabels.TryGetValue(function.Symbol, out var label))
             throw new NotSupportedException("Cannot emit anonymous functions to x86 object code.");
 
-        var allocation = LinearScanRegisterAllocator.Allocate(function, _target, _allocationOptions, _scratchNeeds);
+        int vectorWidth = function.VirtualRegisters.Select(static register => register.Type.Type is VectorType vector ? vector.FixedSize : 16).DefaultIfEmpty(16).Max();
+        IScratchNeeds scratchNeeds = vectorWidth > 16 ? new ScratchNeeds(_target, _options.IndirectExternalData, vectorWidth) : _scratchNeeds;
+        var allocation = LinearScanRegisterAllocator.Allocate(function, _target, _allocationOptions, scratchNeeds);
         var blockLabels = new Dictionary<LirBlock, string>();
         foreach (var block in function.Blocks)
             blockLabels.Add(block, CreateLocalLabel($"{label}_{block.Name}"));
@@ -1502,7 +1506,6 @@ public sealed class X86CodeGenerator
         DefineLabel(label);
         context.EmitPrologue();
         context.EmitBlocks();
-        context.EmitEpilogue();
         var size = _text.ByteLength - startOffset;
         var binding = _fileScopeLinkage.IsInternal(function.Symbol) ? X86ObjectSymbolBinding.Local : X86ObjectSymbolBinding.Global;
         _symbols.Add(new X86ObjectSymbol(label, TextSectionName, startOffset, size, binding, X86ObjectSymbolKind.Function));
@@ -1596,15 +1599,24 @@ public sealed class X86CodeGenerator
         return label;
     }
 
-    // Absolute code addresses: the image is linked at a fixed base, so no runtime relocation is needed
-    private string CreateJumpTable(IReadOnlyList<string> targetLabels)
+    // An image linked at a fixed base takes absolute entries, position independent code the distance from the table to each target
+    private string CreateJumpTable(IReadOnlyList<string> targetLabels, bool relative)
     {
         var label = CreateLocalLabel("jump_table");
-        var entrySize = _target.PointerSize;
+        int entrySize = relative ? 4 : _target.PointerSize;
         var offset = _rodata.Align(entrySize);
         _rodata.DefineSymbol(label, offset, targetLabels.Count * entrySize, X86ObjectSymbolBinding.Local, _symbols);
-        foreach (var targetLabel in targetLabels)
-            EmitPointerRelocation(_rodata, targetLabel);
+        for (int i = 0; i < targetLabels.Count; i++)
+        {
+            if (!relative)
+            {
+                EmitPointerRelocation(_rodata, targetLabels[i]);
+                continue;
+            }
+            _rodata.AddRelocation(_rodata.ByteLength, targetLabels[i], i * 4, X86ObjectRelocationKind.PcRelative32);
+            _rodata.EmitZero(4);
+            _text.Reference(targetLabels[i]);
+        }
         return label;
     }
 
@@ -1677,6 +1689,8 @@ public sealed class X86CodeGenerator
 
     private static int RegisterWidth(TargetInfo target, QualifiedType type)
     {
+        if (type.Type is VectorType vector)
+            return vector.FixedSize;
         if (IsPointerLike(type))
             return target.PointerSize;
         if (IsFloatType(type))
@@ -1685,12 +1699,12 @@ public sealed class X86CodeGenerator
     }
 
     private static bool NeedsBlockCopy(TargetInfo target, QualifiedType type)
-        => IsAggregateType(type) || (!IsPointerLike(type) && !IsFloatType(type) && StorageSize(target, type) > target.PointerSize);
+        => IsAggregateType(type) || (type.Type is not VectorType && !IsPointerLike(type) && !IsFloatType(type) && StorageSize(target, type) > target.PointerSize);
 
     private static bool IsWideInteger(TargetInfo target, QualifiedType type)
         => target.Architecture == TargetArchitectureKind.I386 && IsIntegerLike(type) && StorageSize(target, type) == 8;
 
-    private sealed class FunctionEmissionContext
+    private sealed partial class FunctionEmissionContext
     {
         private readonly X86CodeGenerator _owner;
         private readonly LirFunction _function;
@@ -1720,10 +1734,11 @@ public sealed class X86CodeGenerator
         private readonly Dictionary<LirVirtualRegister, X86Operand> _foldedAddresses = new();
         private int _currentInstructionPosition;
         private LirInstruction? _currentInstruction;
-        private readonly X86Register[] _scratchRoles = new X86Register[6];
+        private readonly X86Register[] _scratchRoles = new X86Register[5];
         private readonly HashSet<X86Register> _managedScratch = new();
         private readonly X86Register _spareGeneralScratch;
         private readonly X86Register _spareVectorScratch;
+        private readonly int _vectorWidth;
         private readonly List<(X86Register Register, X86Operand Parking, bool Saved)> _borrowedScratch = new();
         private bool _placeholdersIssued;
         private LirBlock? _fallthroughBlock;
@@ -1755,6 +1770,7 @@ public sealed class X86CodeGenerator
                 .Where(r => MachineRegisters.GetClass(r) == RegisterClass.Vector)
                 .ToList();
             _wordSize = owner._target.PointerSize;
+            _vectorWidth = function.VirtualRegisters.Select(static register => register.Type.Type is VectorType vector ? vector.FixedSize : 16).DefaultIfEmpty(16).Max();
             foreach (var register in ManagedGeneralRegisters(owner._target).AddRange(ManagedVectorRegisters(owner._target)))
                 _managedScratch.Add(ToX86Register(register, owner._machineTarget));
             _spareGeneralScratch = ToX86Register(SpareGeneralRegister(owner._target), owner._machineTarget);
@@ -1815,6 +1831,8 @@ public sealed class X86CodeGenerator
             _currentInstructionPosition = 0;
             for (var blockIndex = 0; blockIndex < _function.Blocks.Length; blockIndex++)
             {
+                if (blockIndex == _function.ColdBlockStart)
+                    EmitEpilogue();
                 var block = _function.Blocks[blockIndex];
                 if (_jumpOnlyBlocks.ContainsKey(block))
                 {
@@ -1853,6 +1871,8 @@ public sealed class X86CodeGenerator
                 }
             }
             _fallthroughBlock = null;
+            if (_function.ColdBlockStart >= _function.Blocks.Length)
+                EmitEpilogue();
         }
 
         private void EmitSelect(LirInstruction instruction)
@@ -1943,7 +1963,8 @@ public sealed class X86CodeGenerator
 
         private LirBlock? NextEmittedBlock(int blockIndex)
         {
-            for (var index = blockIndex + 1; index < _function.Blocks.Length; index++)
+            int end = blockIndex < _function.ColdBlockStart ? _function.ColdBlockStart : _function.Blocks.Length;
+            for (int index = blockIndex + 1; index < end; index++)
             {
                 if (!_jumpOnlyBlocks.ContainsKey(_function.Blocks[index]))
                     return _function.Blocks[index];
@@ -2200,7 +2221,8 @@ public sealed class X86CodeGenerator
                     EmitZeroMemory(instruction);
                     break;
                 case LirInstructionKind.Call:
-                    EmitCall(instruction);
+                    if (!TryEmitX86Intrinsic(instruction))
+                        EmitCall(instruction);
                     break;
                 case LirInstructionKind.StackAllocate:
                     EmitStackAllocate(instruction);
@@ -2239,6 +2261,9 @@ public sealed class X86CodeGenerator
                     break;
                 case LirInstructionKind.Return:
                     EmitReturn(instruction);
+                    break;
+                case LirInstructionKind.Vector:
+                    EmitVector(instruction);
                     break;
                 case LirInstructionKind.ReturnBuffer:
                     EmitReturnBuffer(instruction);
@@ -3004,6 +3029,20 @@ public sealed class X86CodeGenerator
                 StoreWritableRegisterIfSpilled(destination, writable);
                 return;
             }
+            if (destination.Type.Type is VectorType vector)
+            {
+                if (location.Kind == AbiLocationKind.Stack)
+                {
+                    EmitMemoryToDestination(Mem(FrameBase, IncomingStackOffset(location.StackByteOffset(_stackArgumentSlotSize)), vector.FixedSize), destination, vector.FixedSize);
+                    return;
+                }
+                if (location.Kind != AbiLocationKind.Register)
+                    throw Unsupported(instruction, "Unsupported vector parameter ABI location.");
+                X86Register vectorWritable = GetWritableRegister(destination, FpScratch0);
+                MoveVector(vectorWritable, ToX86Register(location.Register, _owner._machineTarget), vector.FixedSize);
+                StoreWritableRegisterIfSpilled(destination, vectorWritable);
+                return;
+            }
             var size = SizeOfStorage(destination.Type);
             if (RequiresBlockCopyStorage(destination.Type))
             {
@@ -3085,6 +3124,21 @@ public sealed class X86CodeGenerator
 
         private void LoadParameterIndirectValue(LirVirtualRegister destination, AbiLocation location, LirInstruction instruction)
         {
+            if (destination.Type.Type is VectorType vector)
+            {
+                X86Register pointer;
+                if (location.Kind == AbiLocationKind.Register)
+                    pointer = ToX86Register(location.Register, _owner._machineTarget);
+                else if (location.Kind == AbiLocationKind.Stack)
+                {
+                    pointer = Scratch1;
+                    EmitLoadFromMemory(pointer, Mem(FrameBase, IncomingStackOffset(location.StackByteOffset(_stackArgumentSlotSize)), _wordSize), false);
+                }
+                else
+                    throw Unsupported(instruction, "Unsupported indirect parameter location.");
+                EmitMemoryToDestination(RegMem(pointer, vector.FixedSize), destination, vector.FixedSize);
+                return;
+            }
             if (!RequiresBlockCopyStorage(destination.Type))
             {
                 LoadParameterValue(destination, location, instruction);
@@ -3105,6 +3159,466 @@ public sealed class X86CodeGenerator
                 return;
             }
             throw Unsupported(instruction, "Unsupported indirect parameter location.");
+        }
+
+        private X86Register LoadVector(LirOperand operand, X86Register scratch)
+        {
+            int width = ((VectorType)operand.Type.Type).FixedSize;
+            var source = GetRegisterReadOperand(operand.Register ?? throw new InvalidOperationException("Vector operand requires a register"), scratch, width);
+            if (source.Kind == X86OperandKind.Register)
+                return (X86Register)((int)X86Register.Xmm0 + X86Registers.Index(source.Register));
+            Emit(X86Instruction.Binary(width == 64 ? X86InstrKind.Movups : X86InstrKind.Movdqu, Reg(scratch, width), source));
+
+            return scratch;
+        }
+
+        private void MoveVector(X86Register destination, X86Register source, int width = 16)
+        {
+            if (destination != source)
+                Emit(X86Instruction.Binary(width == 64 ? X86InstrKind.Movaps : X86InstrKind.Movdqa, Reg(destination, width), Reg(source, width)));
+        }
+
+        private static X86InstrKind VectorOpcode(GimpleTreeCode code, VectorType type)
+        {
+            if (code is GimpleTreeCode.BitAndExpr or GimpleTreeCode.BitIorExpr or GimpleTreeCode.BitXorExpr)
+                return code switch { GimpleTreeCode.BitAndExpr => X86InstrKind.Andps, GimpleTreeCode.BitIorExpr => X86InstrKind.Orps, _ => X86InstrKind.Xorps };
+            if (GimpleTypes.IsFloating(type.ElementType))
+                return (code, type.ElementSize) switch
+                {
+                    (GimpleTreeCode.PlusExpr, 4) => X86InstrKind.Addps,
+                    (GimpleTreeCode.PlusExpr, 8) => X86InstrKind.Addpd,
+                    (GimpleTreeCode.MinusExpr, 4) => X86InstrKind.Subps,
+                    (GimpleTreeCode.MinusExpr, 8) => X86InstrKind.Subpd,
+                    (GimpleTreeCode.MultExpr, 4) => X86InstrKind.Mulps,
+                    (GimpleTreeCode.MultExpr, 8) => X86InstrKind.Mulpd,
+                    _ => throw new InvalidOperationException("Unsupported vector operation"),
+                };
+
+            return (code, type.ElementSize) switch
+            {
+                (GimpleTreeCode.PlusExpr, 1) => X86InstrKind.Paddb,
+                (GimpleTreeCode.PlusExpr, 2) => X86InstrKind.Paddw,
+                (GimpleTreeCode.PlusExpr, 4) => X86InstrKind.Paddd,
+                (GimpleTreeCode.PlusExpr, 8) => X86InstrKind.Paddq,
+                (GimpleTreeCode.MinusExpr, 1) => X86InstrKind.Psubb,
+                (GimpleTreeCode.MinusExpr, 2) => X86InstrKind.Psubw,
+                (GimpleTreeCode.MinusExpr, 4) => X86InstrKind.Psubd,
+                (GimpleTreeCode.MinusExpr, 8) => X86InstrKind.Psubq,
+                (GimpleTreeCode.MultExpr, 2) => X86InstrKind.Pmullw,
+                (GimpleTreeCode.MultExpr, 4) => X86InstrKind.Pmulld,
+                (GimpleTreeCode.MultExpr, 8) => X86InstrKind.Vpmullq,
+                (GimpleTreeCode.BitAndExpr, _) => X86InstrKind.Pand,
+                (GimpleTreeCode.BitIorExpr, _) => X86InstrKind.Por,
+                (GimpleTreeCode.BitXorExpr, _) => X86InstrKind.Pxor,
+                _ => throw new InvalidOperationException("Unsupported vector operation"),
+            };
+        }
+
+        private void EmitVector(LirInstruction instruction)
+        {
+            VectorType type = instruction.VectorType ?? throw Unsupported(instruction, "Vector operation requires a shape");
+            int size = type.ElementSize;
+            int width = type.FixedSize;
+            if (instruction.VectorOperation == VectorOperation.Store)
+            {
+                var address = LoadOperand(instruction.Operands[0], Scratch0, instruction, _wordSize);
+                var source = LoadVector(instruction.Operands[1], FpScratch0);
+                if (type.PayloadSize >= 4)
+                    Emit(X86Instruction.Binary(type.PayloadSize == 64 ? X86InstrKind.Movups : type.PayloadSize >= 16 ? X86InstrKind.Movdqu : type.PayloadSize == 8 ? X86InstrKind.Movq : X86InstrKind.Movd,
+                        RegMem(address, type.PayloadSize), Reg(source, Math.Max(16, type.PayloadSize))));
+                else
+                {
+                    Emit(X86Instruction.Binary(X86InstrKind.Movd, Reg(Scratch1, 4), Reg(source, 16)));
+                    Emit(X86Instruction.Binary(X86InstrKind.Mov, RegMem(address, type.PayloadSize), Reg(Scratch1, type.PayloadSize)));
+                }
+                return;
+            }
+            LirVirtualRegister result = instruction.Result ?? throw Unsupported(instruction, "Vector operation requires a result");
+            if (instruction.VectorOperation == VectorOperation.Reduce)
+            {
+                MoveVector(FpScratch0, LoadVector(instruction.Operands[0], FpScratch0), width);
+                if (type.PayloadSize == 64)
+                {
+                    Emit(X86Instruction.Ternary(X86InstrKind.Vextractf64x4, Reg(FpScratch1, 32), Reg(FpScratch0, 64), Imm(1)));
+                    Emit(X86Instruction.Binary(VectorOpcode(instruction.TreeCode, type), Reg(FpScratch0, 32), Reg(FpScratch1, 32)));
+                }
+                if (type.PayloadSize >= 32)
+                {
+                    Emit(X86Instruction.Ternary(X86InstrKind.Vextractf128, Reg(FpScratch1, 16), Reg(FpScratch0, 32), Imm(1)));
+                    Emit(X86Instruction.Binary(VectorOpcode(instruction.TreeCode, type), Reg(FpScratch0, 16), Reg(FpScratch1, 16)));
+                }
+                for (int shift = Math.Min(16, type.PayloadSize) / 2; shift >= size; shift /= 2)
+                {
+                    MoveVector(FpScratch1, FpScratch0);
+                    Emit(X86Instruction.Binary(X86InstrKind.Psrldq, Reg(FpScratch1, 16), Imm(shift)));
+                    Emit(X86Instruction.Binary(VectorOpcode(instruction.TreeCode, type), Reg(FpScratch0, 16), Reg(FpScratch1, 16)));
+                }
+                var seed = LoadOperand(instruction.Operands[1], Scratch1, instruction, RegisterSize(result.Type));
+                var destination = GetWritableRegister(result, Scratch0);
+                // The seed may share the result register, keep it until after extraction
+                MoveRegister(Scratch1, seed, RegisterSize(result.Type));
+                Emit(X86Instruction.Binary(size == 8 ? X86InstrKind.Movq : X86InstrKind.Movd,
+                    Reg(destination, size == 8 ? 8 : 4), Reg(FpScratch0, 16)));
+                X86InstrKind opcode = instruction.TreeCode switch
+                {
+                    GimpleTreeCode.PlusExpr => X86InstrKind.Add,
+                    GimpleTreeCode.BitAndExpr => X86InstrKind.And,
+                    GimpleTreeCode.BitIorExpr => X86InstrKind.Or,
+                    GimpleTreeCode.BitXorExpr => X86InstrKind.Xor,
+                    _ => throw Unsupported(instruction, "Unsupported vector reduction"),
+                };
+                Emit(X86Instruction.Binary(opcode, Reg(destination, RegisterSize(result.Type)), Reg(Scratch1, RegisterSize(result.Type))));
+                StoreWritableRegisterIfSpilled(result, destination);
+                return;
+            }
+            var dst = GetWritableRegister(result, BlockCopyScratch);
+            switch (instruction.VectorOperation)
+            {
+                case VectorOperation.Load:
+                    var address = LoadOperand(instruction.Operands[0], Scratch0, instruction, _wordSize);
+                    LoadVectorPayload(dst, address, type.PayloadSize);
+                    break;
+                case VectorOperation.Convert:
+                    EmitVectorConvert(instruction, dst, type);
+                    break;
+                case VectorOperation.MaskedLoad:
+                    EmitMaskedVectorLoad(instruction, dst, type);
+                    break;
+                case VectorOperation.Compare:
+                    EmitVectorCompare(instruction, dst, type);
+                    break;
+                case VectorOperation.Select:
+                    if (width == 64)
+                    {
+                        LoadVectorMask(LoadVector(instruction.Operands[0], BlockCopyScratch), type);
+                        MoveVector(FpScratch0, LoadVector(instruction.Operands[1], FpScratch0), width);
+                        MoveVector(dst, LoadVector(instruction.Operands[2], FpScratch1), width);
+                        Emit(X86Instruction.Binary(MaskedMoveOpcode(size), Reg(dst, width), Reg(FpScratch0, width)).WithMask(1, false));
+                        break;
+                    }
+                    MoveVector(FpScratch0, LoadVector(instruction.Operands[1], FpScratch0), width);
+                    MoveVector(FpScratch1, LoadVector(instruction.Operands[2], FpScratch1), width);
+                    MoveVector(dst, LoadVector(instruction.Operands[0], BlockCopyScratch), width);
+                    Emit(X86Instruction.Binary(X86InstrKind.Andps, Reg(FpScratch0, width), Reg(dst, width)));
+                    Emit(X86Instruction.Binary(X86InstrKind.Andnps, Reg(dst, width), Reg(FpScratch1, width)));
+                    Emit(X86Instruction.Binary(X86InstrKind.Orps, Reg(dst, width), Reg(FpScratch0, width)));
+                    break;
+                case VectorOperation.Broadcast:
+                    if (GimpleTypes.IsFloating(type.ElementType))
+                        MoveVector(dst, LoadFloatingOperand(instruction.Operands[0], FpScratch0, instruction));
+                    else
+                    {
+                        var scalar = LoadOperand(instruction.Operands[0], Scratch0, instruction, size == 8 ? 8 : 4);
+                        Emit(X86Instruction.Binary(size == 8 ? X86InstrKind.Movq : X86InstrKind.Movd, Reg(dst, 16), Reg(scalar, size == 8 ? 8 : 4)));
+                    }
+                    if (width >= 32 && _owner._machineTarget.HasAvx2)
+                    {
+                        X86InstrKind splat = size switch { 1 => X86InstrKind.Vpbroadcastb, 2 => X86InstrKind.Vpbroadcastw, 4 => X86InstrKind.Vpbroadcastd, _ => X86InstrKind.Vpbroadcastq };
+                        Emit(X86Instruction.Binary(splat, Reg(dst, width), Reg(dst, 16)));
+                    }
+                    else
+                    {
+                        if (size == 1)
+                            Emit(X86Instruction.Binary(X86InstrKind.Punpcklbw, Reg(dst, 16), Reg(dst, 16)));
+                        if (size <= 2)
+                            Emit(X86Instruction.Binary(X86InstrKind.Punpcklwd, Reg(dst, 16), Reg(dst, 16)));
+                        if (size <= 4)
+                            Emit(X86Instruction.Ternary(X86InstrKind.Pshufd, Reg(dst, 16), Reg(dst, 16), Imm(0)));
+                        else
+                            Emit(X86Instruction.Binary(X86InstrKind.Punpcklqdq, Reg(dst, 16), Reg(dst, 16)));
+                        if (width == 32)
+                            Emit(X86Instruction.Quaternary(X86InstrKind.Vinsertf128, Reg(dst, 32), Reg(dst, 32), Reg(dst, 16), Imm(1)));
+                    }
+                    break;
+                case VectorOperation.Binary:
+                    var left = LoadVector(instruction.Operands[0], FpScratch0);
+                    var right = LoadVector(instruction.Operands[1], FpScratch1);
+                    if (_owner._machineTarget.HasAvx)
+                    {
+                        Emit(X86Instruction.Ternary(VectorOpcode(instruction.TreeCode, type), Reg(dst, width), Reg(left, width), Reg(right, width)));
+                        break;
+                    }
+                    if (right == dst && left != dst)
+                    {
+                        MoveVector(FpScratch1, right, width);
+                        right = FpScratch1;
+                    }
+                    MoveVector(dst, left, width);
+                    Emit(X86Instruction.Binary(VectorOpcode(instruction.TreeCode, type), Reg(dst, width), Reg(right, width)));
+                    break;
+                case VectorOperation.Unary:
+                    var source = LoadVector(instruction.Operands[0], FpScratch0);
+                    MoveVector(FpScratch0, source, width);
+                    if (instruction.TreeCode == GimpleTreeCode.BitNotExpr)
+                    {
+                        Emit(X86Instruction.Binary(X86InstrKind.Pcmpeqd, Reg(dst, 16), Reg(dst, 16)));
+                        if (width == 64)
+                            Emit(X86Instruction.Binary(X86InstrKind.Vpbroadcastd, Reg(dst, width), Reg(dst, 16)));
+                        else if (width == 32)
+                            Emit(X86Instruction.Quaternary(X86InstrKind.Vinsertf128, Reg(dst, 32), Reg(dst, 32), Reg(dst, 16), Imm(1)));
+                    }
+                    else
+                        Emit(X86Instruction.Binary(X86InstrKind.Xorps, Reg(dst, width), Reg(dst, width)));
+                    Emit(X86Instruction.Binary(instruction.TreeCode == GimpleTreeCode.BitNotExpr ? X86InstrKind.Xorps : VectorOpcode(GimpleTreeCode.MinusExpr, type),
+                        Reg(dst, width), Reg(FpScratch0, width)));
+                    break;
+                default:
+                    throw Unsupported(instruction, "Unsupported fixed-width vector operation");
+            }
+            StoreWritableRegisterIfSpilled(result, dst);
+        }
+
+        private void EmitVectorCompare(LirInstruction instruction, X86Register destination, VectorType type)
+        {
+            int width = type.FixedSize;
+            MoveVector(FpScratch0, LoadVector(instruction.Operands[0], FpScratch0), width);
+            MoveVector(FpScratch1, LoadVector(instruction.Operands[1], FpScratch1), width);
+            GimpleTreeCode code = instruction.TreeCode;
+            int size = type.ElementSize;
+            X86Register left = FpScratch0;
+            X86Register right = FpScratch1;
+            if (width == 64)
+            {
+                bool floating = GimpleTypes.IsFloating(type.ElementType);
+                bool signed = GimpleTypes.IsSigned(type.ElementType, _owner._target);
+                X86InstrKind compare = floating ? (size == 8 ? X86InstrKind.Cmppd : X86InstrKind.Cmpps) : (size, signed) switch
+                {
+                    (1, true) => X86InstrKind.Vpcmpb, (1, false) => X86InstrKind.Vpcmpub,
+                    (2, true) => X86InstrKind.Vpcmpw, (2, false) => X86InstrKind.Vpcmpuw,
+                    (4, true) => X86InstrKind.Vpcmpd, (4, false) => X86InstrKind.Vpcmpud,
+                    (8, true) => X86InstrKind.Vpcmpq, _ => X86InstrKind.Vpcmpuq,
+                };
+                if (floating && code is GimpleTreeCode.GtExpr or GimpleTreeCode.GeExpr)
+                    (left, right) = (right, left);
+                int predicate = code switch
+                {
+                    GimpleTreeCode.EqExpr => 0, GimpleTreeCode.NeExpr => 4,
+                    GimpleTreeCode.LtExpr => 1, GimpleTreeCode.LeExpr => 2,
+                    GimpleTreeCode.GtExpr => floating ? 1 : 6, GimpleTreeCode.GeExpr => floating ? 2 : 5,
+                    _ => throw Unsupported(instruction, "Unsupported vector comparison"),
+                };
+                Emit(X86Instruction.Quaternary(compare, Reg(X86Register.K1, 8), Reg(left, width), Reg(right, width), Imm(predicate)));
+                X86InstrKind expand = size switch { 1 => X86InstrKind.Vpmovm2b, 2 => X86InstrKind.Vpmovm2w, 4 => X86InstrKind.Vpmovm2d, _ => X86InstrKind.Vpmovm2q };
+                Emit(X86Instruction.Binary(expand, Reg(destination, width), Reg(X86Register.K1, 8)));
+                return;
+            }
+            if (GimpleTypes.IsFloating(type.ElementType))
+            {
+                if (code is GimpleTreeCode.GtExpr or GimpleTreeCode.GeExpr)
+                    (left, right) = (right, left);
+                int predicate = code switch
+                {
+                    GimpleTreeCode.EqExpr => 0,
+                    GimpleTreeCode.NeExpr => 4,
+                    GimpleTreeCode.LtExpr or GimpleTreeCode.GtExpr => 1,
+                    GimpleTreeCode.LeExpr or GimpleTreeCode.GeExpr => 2,
+                    _ => throw Unsupported(instruction, "Unsupported vector comparison"),
+                };
+                Emit(X86Instruction.Ternary(size == 8 ? X86InstrKind.Cmppd : X86InstrKind.Cmpps, Reg(left, width), Reg(right, width), Imm(predicate)));
+                MoveVector(destination, left, width);
+                return;
+            }
+            bool equality = code is GimpleTreeCode.EqExpr or GimpleTreeCode.NeExpr;
+            if (!equality && !GimpleTypes.IsSigned(type.ElementType, _owner._target))
+            {
+                // Flipping each sign bit maps unsigned order onto the packed signed comparison
+                long sign = size switch { 1 => unchecked((int)0x80808080), 2 => unchecked((int)0x80008000), 4 => int.MinValue, _ => long.MinValue };
+                Emit(X86Instruction.Binary(X86InstrKind.Mov, Reg(Scratch0, size == 8 ? 8 : 4), Imm(sign)));
+                Emit(X86Instruction.Binary(size == 8 ? X86InstrKind.Movq : X86InstrKind.Movd, Reg(destination, 16), Reg(Scratch0, size == 8 ? 8 : 4)));
+                if (size == 8)
+                    Emit(X86Instruction.Binary(X86InstrKind.Punpcklqdq, Reg(destination, 16), Reg(destination, 16)));
+                else
+                    Emit(X86Instruction.Ternary(X86InstrKind.Pshufd, Reg(destination, 16), Reg(destination, 16), Imm(0)));
+                if (width == 32)
+                    Emit(X86Instruction.Quaternary(X86InstrKind.Vinsertf128, Reg(destination, 32), Reg(destination, 32), Reg(destination, 16), Imm(1)));
+                Emit(X86Instruction.Binary(X86InstrKind.Pxor, Reg(left, width), Reg(destination, width)));
+                Emit(X86Instruction.Binary(X86InstrKind.Pxor, Reg(right, width), Reg(destination, width)));
+            }
+            if (code is GimpleTreeCode.LtExpr or GimpleTreeCode.GeExpr)
+                (left, right) = (right, left);
+            X86InstrKind opcode = (equality, size) switch
+            {
+                (true, 1) => X86InstrKind.Pcmpeqb, (true, 2) => X86InstrKind.Pcmpeqw,
+                (true, 4) => X86InstrKind.Pcmpeqd, (true, 8) => X86InstrKind.Pcmpeqq,
+                (false, 1) => X86InstrKind.Pcmpgtb, (false, 2) => X86InstrKind.Pcmpgtw,
+                (false, 4) => X86InstrKind.Pcmpgtd, (false, 8) => X86InstrKind.Pcmpgtq,
+                _ => throw Unsupported(instruction, "Unsupported vector comparison width"),
+            };
+            Emit(X86Instruction.Binary(opcode, Reg(left, width), Reg(right, width)));
+            if (code is GimpleTreeCode.NeExpr or GimpleTreeCode.LeExpr or GimpleTreeCode.GeExpr)
+            {
+                Emit(X86Instruction.Binary(X86InstrKind.Pcmpeqd, Reg(right, width), Reg(right, width)));
+                Emit(X86Instruction.Binary(X86InstrKind.Pxor, Reg(left, width), Reg(right, width)));
+            }
+            MoveVector(destination, left, width);
+        }
+
+        private void EmitMaskedVectorLoad(LirInstruction instruction, X86Register destination, VectorType type)
+        {
+            int size = type.ElementSize;
+            int width = type.FixedSize;
+            X86Register address = LoadOperand(instruction.Operands[0], Scratch0, instruction, _wordSize);
+            X86Register mask = LoadVector(instruction.Operands[1], FpScratch0);
+            if (width == 64)
+            {
+                LoadVectorMask(mask, type);
+                int lanes = type.PayloadSize / size;
+                if (type.PayloadSize < width)
+                {
+                    // Clear unused lanes before a masked access to a partial register payload
+                    Emit(X86Instruction.Binary(X86InstrKind.Kmovd, Reg(Scratch1, 4), Reg(X86Register.K1, 8)));
+                    Emit(X86Instruction.Binary(lanes <= 8 ? X86InstrKind.Kmovb : lanes <= 16 ? X86InstrKind.Kmovw : X86InstrKind.Kmovd,
+                        Reg(X86Register.K1, 8), Reg(Scratch1, 4)));
+                }
+                Emit(X86Instruction.Binary(MaskedMoveOpcode(size), Reg(destination, width), RegMem(address, width)).WithMask(1, true));
+                return;
+            }
+            if (_owner._machineTarget.HasAvx && size >= 4 && type.PayloadSize >= 16)
+            {
+                Emit(X86Instruction.Ternary(size == 8 ? X86InstrKind.Vmaskmovpd : X86InstrKind.Vmaskmovps,
+                    Reg(destination, type.PayloadSize), Reg(mask, type.PayloadSize), RegMem(address, type.PayloadSize)));
+                return;
+            }
+            Emit(X86Instruction.Binary(X86InstrKind.Pmovmskb, Reg(Scratch1, 4), Reg(mask, width)));
+            string mixed = _owner.CreateLocalLabel(_functionLabel + "_masked_load");
+            string done = _owner.CreateLocalLabel(_functionLabel + "_masked_done");
+            int active = type.PayloadSize == 32 ? -1 : (1 << type.PayloadSize) - 1;
+            if (type.PayloadSize != width)
+                Emit(X86Instruction.Binary(X86InstrKind.And, Reg(Scratch1, 4), Imm(active)));
+            Emit(X86Instruction.Binary(X86InstrKind.Cmp, Reg(Scratch1, 4), Imm(active)));
+            Emit(X86Instruction.ConditionalBranch(X86Condition.Ne, X86Operand.SymbolOperand(mixed, 4, X86ObjectRelocationKind.Relative32)));
+            LoadVectorPayload(destination, address, type.PayloadSize);
+            Emit(X86Instruction.Unary(X86InstrKind.Jmp, X86Operand.SymbolOperand(done, 4, X86ObjectRelocationKind.Relative32)));
+            _owner.DefineLabel(mixed);
+            Emit(X86Instruction.Binary(X86InstrKind.Xorps, Reg(destination, width), Reg(destination, width)));
+            Emit(X86Instruction.Binary(X86InstrKind.Test, Reg(Scratch1, 4), Reg(Scratch1, 4)));
+            Emit(X86Instruction.ConditionalBranch(X86Condition.E, X86Operand.SymbolOperand(done, 4, X86ObjectRelocationKind.Relative32)));
+            if (type.PayloadSize == 32)
+                Emit(X86Instruction.Binary(X86InstrKind.Pxor, Reg(FpScratch1, 16), Reg(FpScratch1, 16)));
+            X86InstrKind insert = size switch { 1 => X86InstrKind.Pinsrb, 2 => X86InstrKind.Pinsrw, 4 => X86InstrKind.Pinsrd, _ => X86InstrKind.Pinsrq };
+            // Byte and word loads retain lane guards even with AVX2, which only masks dword and qword loads
+            for (int lane = 0; lane < type.PayloadSize / size; lane++)
+            {
+                string skip = _owner.CreateLocalLabel(_functionLabel + "_masked_skip");
+                Emit(X86Instruction.Binary(X86InstrKind.Test, Reg(Scratch1, 4), Imm(1 << (lane * size))));
+                Emit(X86Instruction.ConditionalBranch(X86Condition.E, X86Operand.SymbolOperand(skip, 4, X86ObjectRelocationKind.Relative32)));
+                if (size == 8 && _wordSize == 4)
+                    Emit(X86Instruction.Binary(lane % 2 == 0 ? X86InstrKind.Movlpd : X86InstrKind.Movhpd,
+                        Reg(destination, 16), Mem(address, lane * size, size)));
+                else
+                    Emit(X86Instruction.Ternary(insert, Reg(lane * size < 16 ? destination : FpScratch1, 16), Mem(address, lane * size, size), Imm(lane % (16 / size))));
+                _owner.DefineLabel(skip);
+            }
+            if (type.PayloadSize == 32)
+                Emit(X86Instruction.Quaternary(X86InstrKind.Vinsertf128, Reg(destination, 32), Reg(destination, 32), Reg(FpScratch1, 16), Imm(1)));
+            _owner.DefineLabel(done);
+        }
+
+        private static X86InstrKind MaskedMoveOpcode(int size)
+            => size switch { 1 => X86InstrKind.Vmovdqu8, 2 => X86InstrKind.Vmovdqu16, 4 => X86InstrKind.Vmovdqu32, _ => X86InstrKind.Vmovdqu64 };
+
+        private void LoadVectorMask(X86Register source, VectorType type)
+        {
+            X86InstrKind opcode = type.ElementSize switch { 1 => X86InstrKind.Vpmovb2m, 2 => X86InstrKind.Vpmovw2m, 4 => X86InstrKind.Vpmovd2m, _ => X86InstrKind.Vpmovq2m };
+            Emit(X86Instruction.Binary(opcode, Reg(X86Register.K1, 8), Reg(source, type.FixedSize)));
+        }
+
+        private void LoadVectorPayload(X86Register destination, X86Register address, int size)
+        {
+            if (size >= 4)
+                Emit(X86Instruction.Binary(size == 64 ? X86InstrKind.Movups : size >= 16 ? X86InstrKind.Movdqu : size == 8 ? X86InstrKind.Movq : X86InstrKind.Movd,
+                    Reg(destination, Math.Max(16, size)), RegMem(address, size)));
+            else
+            {
+                Emit(X86Instruction.Binary(X86InstrKind.Movzx, Reg(Scratch1, 4), RegMem(address, size)));
+                Emit(X86Instruction.Binary(X86InstrKind.Movd, Reg(destination, 16), Reg(Scratch1, 4)));
+            }
+        }
+
+        private void EmitVectorConvert(LirInstruction instruction, X86Register destination, VectorType type)
+        {
+            var inputType = (VectorType)instruction.Operands[0].Type.Type;
+            var source = LoadVector(instruction.Operands[0], FpScratch0);
+            if (inputType.ElementSize == type.ElementSize)
+            {
+                MoveVector(destination, source, type.FixedSize);
+                return;
+            }
+            if (inputType.ElementSize < type.ElementSize)
+            {
+                bool signed = inputType.IsMask || GimpleTypes.IsSigned(inputType.ElementType, _owner._target);
+                X86InstrKind opcode = (inputType.ElementSize, type.ElementSize, signed) switch
+                {
+                    (1, 2, true) => X86InstrKind.Pmovsxbw, (1, 2, false) => X86InstrKind.Pmovzxbw,
+                    (1, 4, true) => X86InstrKind.Pmovsxbd, (1, 4, false) => X86InstrKind.Pmovzxbd,
+                    (1, 8, true) => X86InstrKind.Pmovsxbq, (1, 8, false) => X86InstrKind.Pmovzxbq,
+                    (2, 4, true) => X86InstrKind.Pmovsxwd, (2, 4, false) => X86InstrKind.Pmovzxwd,
+                    (2, 8, true) => X86InstrKind.Pmovsxwq, (2, 8, false) => X86InstrKind.Pmovzxwq,
+                    (4, 8, true) => X86InstrKind.Pmovsxdq, (4, 8, false) => X86InstrKind.Pmovzxdq,
+                    _ => throw Unsupported(instruction, "Unsupported vector extension"),
+                };
+                Emit(X86Instruction.Binary(opcode, Reg(destination, type.FixedSize), Reg(source, Math.Max(16, type.FixedSize * inputType.ElementSize / type.ElementSize))));
+                return;
+            }
+            if (inputType.FixedSize == 64)
+            {
+                X86InstrKind opcode = (inputType.ElementSize, type.ElementSize) switch
+                {
+                    (2, 1) => X86InstrKind.Vpmovwb, (4, 1) => X86InstrKind.Vpmovdb, (8, 1) => X86InstrKind.Vpmovqb,
+                    (4, 2) => X86InstrKind.Vpmovdw, (8, 2) => X86InstrKind.Vpmovqw, (8, 4) => X86InstrKind.Vpmovqd,
+                    _ => throw Unsupported(instruction, "Unsupported vector truncation"),
+                };
+                Emit(X86Instruction.Binary(opcode, Reg(destination, Math.Max(16, 64 * type.ElementSize / inputType.ElementSize)), Reg(source, 64)));
+                return;
+            }
+            if (inputType.FixedSize == 16 && inputType.ElementSize == 8 && type.ElementSize == 4)
+            {
+                Emit(X86Instruction.Ternary(X86InstrKind.Pshufd, Reg(destination, 16), Reg(source, 16), Imm(0x88)));
+                return;
+            }
+            if (!_owner._machineTarget.Has(X86IsaFlags.Ssse3) && !_owner._machineTarget.HasAvx)
+            {
+                MoveVector(destination, source);
+                for (int width = inputType.ElementSize; width > type.ElementSize; width /= 2)
+                {
+                    if (width == 8)
+                        Emit(X86Instruction.Ternary(X86InstrKind.Pshufd, Reg(destination, 16), Reg(destination, 16), Imm(0x88)));
+                    else
+                    {
+                        int shift = width * 4;
+                        Emit(X86Instruction.Binary(width == 4 ? X86InstrKind.Pslld : X86InstrKind.Psllw, Reg(destination, 16), Imm(shift)));
+                        Emit(X86Instruction.Binary(width == 4 ? X86InstrKind.Psrad : X86InstrKind.Psraw, Reg(destination, 16), Imm(shift)));
+                        Emit(X86Instruction.Binary(width == 4 ? X86InstrKind.Packssdw : X86InstrKind.Packsswb, Reg(destination, 16), Reg(destination, 16)));
+                    }
+                }
+                return;
+            }
+            // Byte selection truncates each lane without the saturation of packed narrowing instructions
+            var bytes = new byte[16];
+            Array.Fill(bytes, (byte)0x80);
+            int halfPayload = Math.Min(type.PayloadSize, 16 * type.ElementSize / inputType.ElementSize);
+            for (int i = 0; i < halfPayload; i++)
+                bytes[i] = (byte)(i / type.ElementSize * inputType.ElementSize + i % type.ElementSize);
+            string label = _owner.CreateReadOnlyBytesLiteral("narrow:" + Convert.ToHexString(bytes), bytes, 16, "vector_narrow");
+            X86Operand mask;
+            if (_owner._machineTarget.Is64Bit)
+                mask = X86Operand.RipRelative(label, 0, 16);
+            else
+            {
+                EmitSymbolAddress(Scratch1, label);
+                mask = RegMem(Scratch1, 16);
+            }
+            MoveVector(FpScratch0, source, inputType.FixedSize);
+            if (inputType.PayloadSize == 32)
+                Emit(X86Instruction.Ternary(X86InstrKind.Vextractf128, Reg(FpScratch1, 16), Reg(FpScratch0, 32), Imm(1)));
+            Emit(X86Instruction.Binary(X86InstrKind.Pshufb, Reg(FpScratch0, 16), mask));
+            if (inputType.PayloadSize == 32)
+            {
+                Emit(X86Instruction.Binary(X86InstrKind.Pshufb, Reg(FpScratch1, 16), mask));
+                Emit(X86Instruction.Binary(X86InstrKind.Pslldq, Reg(FpScratch1, 16), Imm(halfPayload)));
+                Emit(X86Instruction.Binary(X86InstrKind.Por, Reg(FpScratch0, 16), Reg(FpScratch1, 16)));
+            }
+            MoveVector(destination, FpScratch0);
         }
 
         private void EmitCopy(LirInstruction instruction)
@@ -5219,6 +5733,14 @@ public sealed class X86CodeGenerator
                 return;
             }
 
+            if (instruction.Result.Type.Type is VectorType vector)
+            {
+                if (!TryBuildAddressOperand(instruction.Address, vector.FixedSize, Scratch1, Scratch0, instruction, out X86Operand vectorSource))
+                    vectorSource = RegMem(MaterializeAddress(instruction.Address, Scratch1, instruction), vector.FixedSize);
+                EmitMemoryToDestination(vectorSource, instruction.Result, vector.FixedSize);
+                return;
+            }
+
             var size = SizeOfStorage(instruction.Result.Type);
             if (IsX86WideInteger(instruction.Result.Type))
             {
@@ -5263,6 +5785,13 @@ public sealed class X86CodeGenerator
                 if (!TryBuildAddressOperand(instruction.Address, fpSize, Scratch0, Scratch1, instruction, out var fpDestination))
                     fpDestination = RegMem(MaterializeAddress(instruction.Address, Scratch0, instruction), fpSize);
                 EmitFloatingStore(fpDestination, fpSource, value.Type);
+                return;
+            }
+            if (value.Type.Type is VectorType vector)
+            {
+                if (!TryBuildAddressOperand(instruction.Address, vector.FixedSize, Scratch0, Scratch1, instruction, out X86Operand vectorDestination))
+                    vectorDestination = RegMem(MaterializeAddress(instruction.Address, Scratch0, instruction), vector.FixedSize);
+                EmitOperandToMemory(value, vectorDestination, vector.FixedSize, instruction);
                 return;
             }
             var size = SizeOfStorage(value.Type);
@@ -5318,13 +5847,22 @@ public sealed class X86CodeGenerator
             {
                 StoreVariadicHomeArea(instruction);
 
+                var copies = new Dictionary<int, int>();
+                foreach ((int index, int offset, int size) in CAbi.IndirectVectorCopies(instruction, 1, _owner._target, _stackArgumentSlotSize))
+                {
+                    if (index != 0)
+                        EmitOperandToMemory(instruction.Operands[index], Mem(X86Register.Rsp, offset, size), size, instruction);
+                    copies.Add(index, offset);
+                }
+
                 var cursor = new AbiCursor();
                 AbiLocation hiddenReturnBufferRegister = AbiLocation.None;
+                int returnCopy = copies.GetValueOrDefault(0, -1);
                 if (instruction.Result is not null && CAbi.RequiresHiddenReturnBuffer(_owner._target, instruction.Result.Type))
                 {
                     var loc = CAbi.AssignHiddenReturnBufferLocation(_owner._target, ref cursor, _stackArgumentSlotSize);
                     if (loc.Kind == AbiLocationKind.Stack)
-                        StoreHiddenReturnBufferArgument(loc, instruction.Result, instruction);
+                        StoreHiddenReturnBufferArgument(loc, instruction.Result, returnCopy, instruction);
                     else
                         hiddenReturnBufferRegister = loc;
                 }
@@ -5337,12 +5875,12 @@ public sealed class X86CodeGenerator
                     var operand = instruction.Operands[i];
                     var isVariadicUnnamed = signature is not null && signature.IsVariadic && i - 1 >= signature.Parameters.Length;
                     var value = CAbi.ClassifyValue(_owner._target, operand.Type, isReturn: false, isVariadicUnnamed);
-                    CollectArgumentSegments(stackArguments, registerArguments, operand, value, ref cursor, instruction, isVariadicUnnamed);
+                    CollectArgumentSegments(stackArguments, registerArguments, operand, value, ref cursor, instruction, isVariadicUnnamed, copies.GetValueOrDefault(i, -1));
                 }
 
                 EmitPendingCallArgumentSegments(stackArguments, instruction);
                 if (instruction.Result is not null && hiddenReturnBufferRegister.Kind != AbiLocationKind.None)
-                    StoreHiddenReturnBufferArgument(hiddenReturnBufferRegister, instruction.Result, instruction);
+                    StoreHiddenReturnBufferArgument(hiddenReturnBufferRegister, instruction.Result, returnCopy, instruction);
                 EmitPendingCallArgumentSegments(registerArguments, instruction);
 
                 EmitSysVX64VariadicVectorRegisterCount(instruction);
@@ -5512,9 +6050,16 @@ public sealed class X86CodeGenerator
             Emit(X86Instruction.Binary(X86InstrKind.Mov, destination.WithSize(storeSize), sourceOperand));
         }
 
-        private void StoreHiddenReturnBufferArgument(AbiLocation loc, LirVirtualRegister result, LirInstruction instruction)
+        private void StoreHiddenReturnBufferArgument(AbiLocation loc, LirVirtualRegister result, int copyOffset, LirInstruction instruction)
         {
-            var address = MaterializeVirtualRegisterStorageAddress(result, Scratch0);
+            X86Register address;
+            if (copyOffset >= 0)
+            {
+                address = loc.Kind == AbiLocationKind.Register ? ToX86Register(loc.Register, _owner._machineTarget) : Scratch0;
+                Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(address, _wordSize), Mem(X86Register.Rsp, copyOffset, _wordSize)));
+            }
+            else
+                address = MaterializeVirtualRegisterStorageAddress(result, Scratch0);
             if (loc.Kind == AbiLocationKind.Register)
             {
                 MoveRegister(ToX86Register(loc.Register, _owner._machineTarget), address, _wordSize);
@@ -5588,8 +6133,9 @@ public sealed class X86CodeGenerator
             public bool IsVariadicUnnamed { get; }
             public AbiRegisterClass RegisterClass { get; }
             public bool PassesAddress { get; }
+            public int CopyOffset { get; }
 
-            public PendingCallArgumentSegment(LirOperand operand, AbiLocation location, int sourceOffset, int size, bool isVariadicUnnamed, AbiRegisterClass registerClass, bool passesAddress = false)
+            public PendingCallArgumentSegment(LirOperand operand, AbiLocation location, int sourceOffset, int size, bool isVariadicUnnamed, AbiRegisterClass registerClass, bool passesAddress = false, int copyOffset = -1)
             {
                 Operand = operand;
                 Location = location;
@@ -5598,6 +6144,7 @@ public sealed class X86CodeGenerator
                 IsVariadicUnnamed = isVariadicUnnamed;
                 RegisterClass = registerClass;
                 PassesAddress = passesAddress;
+                CopyOffset = copyOffset;
             }
         }
 
@@ -5608,7 +6155,8 @@ public sealed class X86CodeGenerator
             AbiValue value,
             ref AbiCursor cursor,
             LirInstruction instruction,
-            bool isVariadicUnnamed)
+            bool isVariadicUnnamed,
+            int copyOffset)
         {
             if (value.PassingKind == AbiPassingKind.Void)
                 return;
@@ -5621,7 +6169,7 @@ public sealed class X86CodeGenerator
             // An indirect argument is the callee's own object, so the caller hands over its address
             if (placed.PassingKind == AbiPassingKind.Indirect)
             {
-                AddPendingCallArgumentSegment(stackArguments, registerArguments, operand, placement.Locations[0], 0, _wordSize, isVariadicUnnamed, AbiRegisterClass.General, passesAddress: true);
+                AddPendingCallArgumentSegment(stackArguments, registerArguments, operand, placement.Locations[0], 0, _wordSize, isVariadicUnnamed, AbiRegisterClass.General, passesAddress: true, copyOffset);
                 return;
             }
 
@@ -5659,9 +6207,10 @@ public sealed class X86CodeGenerator
             int size,
             bool isVariadicUnnamed,
             AbiRegisterClass registerClass,
-            bool passesAddress = false)
+            bool passesAddress = false,
+            int copyOffset = -1)
         {
-            var segment = new PendingCallArgumentSegment(operand, location, sourceOffset, size, isVariadicUnnamed, registerClass, passesAddress);
+            var segment = new PendingCallArgumentSegment(operand, location, sourceOffset, size, isVariadicUnnamed, registerClass, passesAddress, copyOffset);
             if (location.Kind == AbiLocationKind.Stack)
                 stackArguments.Add(segment);
             else
@@ -5673,15 +6222,22 @@ public sealed class X86CodeGenerator
             foreach (var segment in segments)
             {
                 if (segment.PassesAddress)
-                    StoreArgumentAddress(segment.Operand, segment.Location, instruction);
+                    StoreArgumentAddress(segment.Operand, segment.Location, segment.CopyOffset, instruction);
                 else
                     StoreArgumentSegment(segment.Operand, segment.Location, segment.SourceOffset, segment.Size, instruction, segment.IsVariadicUnnamed, segment.RegisterClass);
             }
         }
 
-        private void StoreArgumentAddress(LirOperand operand, AbiLocation location, LirInstruction instruction)
+        private void StoreArgumentAddress(LirOperand operand, AbiLocation location, int copyOffset, LirInstruction instruction)
         {
-            var address = MaterializeScalarStorageAddress(operand, Scratch0, instruction);
+            X86Register address;
+            if (copyOffset >= 0)
+            {
+                address = location.Kind == AbiLocationKind.Register ? ToX86Register(location.Register, _owner._machineTarget) : Scratch0;
+                Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(address, _wordSize), Mem(X86Register.Rsp, copyOffset, _wordSize)));
+            }
+            else
+                address = MaterializeScalarStorageAddress(operand, Scratch0, instruction);
             if (location.Kind == AbiLocationKind.Register)
             {
                 MoveRegister(ToX86Register(location.Register, _owner._machineTarget), address, _wordSize);
@@ -5718,6 +6274,20 @@ public sealed class X86CodeGenerator
                     return;
                 }
                 throw Unsupported(instruction, "Unsupported floating-point ABI argument location.");
+            }
+
+            if (operand.Type.Type is VectorType vector)
+            {
+                if (location.Kind == AbiLocationKind.Register)
+                {
+                    X86Register vectorDestination = ToX86Register(location.Register, _owner._machineTarget);
+                    MoveVector(vectorDestination, LoadVector(operand, vectorDestination), vector.FixedSize);
+                    return;
+                }
+                if (location.Kind != AbiLocationKind.Stack)
+                    throw Unsupported(instruction, "Unsupported vector ABI argument location.");
+                EmitOperandToMemory(operand, Mem(X86Register.Rsp, location.StackByteOffset(_stackArgumentSlotSize), vector.FixedSize), vector.FixedSize, instruction);
+                return;
             }
 
             if (location.Kind == AbiLocationKind.Register)
@@ -5814,8 +6384,21 @@ public sealed class X86CodeGenerator
                 StoreWritableRegisterIfSpilled(destination, fpWritable);
                 return;
             }
+            if (value.PassingKind == AbiPassingKind.Indirect && destination.Type.Type is VectorType buffered)
+            {
+                EmitMemoryToDestination(RegMem(X86Register.Rax, buffered.FixedSize), destination, buffered.FixedSize);
+                return;
+            }
             if (value.PassingKind == AbiPassingKind.Void || value.PassingKind == AbiPassingKind.Indirect)
                 return;
+
+            if (value.PassingKind == AbiPassingKind.Scalar && destination.Type.Type is VectorType vector)
+            {
+                X86Register vectorWritable = GetWritableRegister(destination, X86Register.Xmm0);
+                MoveVector(vectorWritable, X86Register.Xmm0, vector.FixedSize);
+                StoreWritableRegisterIfSpilled(destination, vectorWritable);
+                return;
+            }
 
             if (value.PassingKind == AbiPassingKind.Scalar)
             {
@@ -6237,8 +6820,7 @@ public sealed class X86CodeGenerator
 
         private bool TryEmitSwitchTable(LirInstruction instruction, int size)
         {
-            // A narrower selector would leave the bits above it undefined in the index register
-            if (size < 4)
+            if (!LirJumpTable.SupportsSelector(_owner._target, size))
                 return false;
 
             var values = new long[instruction.SwitchCases.Length];
@@ -6283,9 +6865,16 @@ public sealed class X86CodeGenerator
             Emit(X86Instruction.ConditionalBranch(X86Condition.A, Label(instruction.Target)));
 
             // A 32-bit subtract already cleared the upper half, so the index scales as a full pointer
-            EmitSymbolAddress(Scratch1, _owner.CreateJumpTable(targetLabels));
-            Emit(X86Instruction.Branch(X86InstrKind.Jmp,
-                X86Operand.Memory(Scratch1, 0, _wordSize, index, _wordSize)));
+            bool relative = _owner._options.PositionIndependentCode && _owner._machineTarget.Is64Bit;
+            EmitSymbolAddress(Scratch1, _owner.CreateJumpTable(targetLabels, relative));
+            if (!relative)
+            {
+                Emit(X86Instruction.Branch(X86InstrKind.Jmp, X86Operand.Memory(Scratch1, 0, _wordSize, index, _wordSize)));
+                return true;
+            }
+            Emit(X86Instruction.Binary(X86InstrKind.Movsxd, Reg(Scratch0, 8), X86Operand.Memory(Scratch1, 0, 4, index, 4)));
+            Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(Scratch0, 8), Reg(Scratch1, 8)));
+            Emit(X86Instruction.Branch(X86InstrKind.Jmp, Reg(Scratch0, 8)));
             return true;
         }
 
@@ -6372,12 +6961,23 @@ public sealed class X86CodeGenerator
             }
             if (value.PassingKind == AbiPassingKind.Void)
                 return;
+            if (value.PassingKind == AbiPassingKind.Scalar && operand.Type.Type is VectorType returned)
+            {
+                MoveVector(X86Register.Xmm0, LoadVector(operand, X86Register.Xmm0), returned.FixedSize);
+                return;
+            }
 
             if (value.PassingKind == AbiPassingKind.Indirect)
             {
                 if (!_allocation.Frame.HasHiddenReturnBuffer)
                     throw Unsupported(instruction, "Hidden return buffer is required but not available.");
                 EmitLoadFromStack(Scratch0, _allocation.Frame.HiddenReturnBufferOffset, _wordSize, false);
+                if (operand.Type.Type is VectorType vector)
+                {
+                    EmitOperandToMemory(operand, RegMem(Scratch0, vector.FixedSize), vector.FixedSize, instruction);
+                    MoveRegister(X86Register.Rax, Scratch0, _wordSize);
+                    return;
+                }
                 var source = MaterializeScalarStorageAddress(operand, Scratch1, instruction, Scratch0);
                 EmitMemoryCopy(RegMem(source, 1), RegMem(Scratch0, 1), SizeOfStorage(operand.Type));
                 MoveRegister(X86Register.Rax, Scratch0, _wordSize);
@@ -6458,6 +7058,14 @@ public sealed class X86CodeGenerator
 
         private void EmitValueCopy(LirVirtualRegister destination, LirOperand source, LirInstruction instruction)
         {
+            if (destination.Type.Type is VectorType vector)
+            {
+                var writable = GetWritableRegister(destination, FpScratch0);
+                MoveVector(writable, LoadVector(source, writable), vector.FixedSize);
+                StoreWritableRegisterIfSpilled(destination, writable);
+                return;
+            }
+
             if (IsFloatType(destination.Type) || IsFloatType(source.Type))
             {
                 if (!IsFloatType(destination.Type) || !IsFloatType(source.Type))
@@ -6512,6 +7120,12 @@ public sealed class X86CodeGenerator
 
         private void EmitOperandToMemory(LirOperand source, X86Operand destination, int size, LirInstruction instruction)
         {
+            if (source.Type.Type is VectorType vector)
+            {
+                Emit(X86Instruction.Binary(vector.FixedSize == 64 ? X86InstrKind.Movups : X86InstrKind.Movdqu, destination.WithSize(vector.FixedSize), Reg(LoadVector(source, FpScratch0), vector.FixedSize)));
+                return;
+            }
+
             if (source.Kind is LirOperandKind.Undefined or LirOperandKind.Void or LirOperandKind.None)
             {
                 ZeroMemory(destination, size);
@@ -6565,6 +7179,14 @@ public sealed class X86CodeGenerator
 
         private void EmitMemoryToDestination(X86Operand source, LirVirtualRegister destination, int size)
         {
+            if (destination.Type.Type is VectorType vector)
+            {
+                var writable = GetWritableRegister(destination, FpScratch0);
+                Emit(X86Instruction.Binary(vector.FixedSize == 64 ? X86InstrKind.Movups : X86InstrKind.Movdqu, Reg(writable, vector.FixedSize), source.WithSize(vector.FixedSize)));
+                StoreWritableRegisterIfSpilled(destination, writable);
+                return;
+            }
+
             if (RequiresBlockCopyStorage(destination.Type))
             {
                 EmitMemoryCopy(source, FrameStorage(destination), size);
@@ -6819,6 +7441,11 @@ public sealed class X86CodeGenerator
                     {
                         // The index needs a temporary of its own
                         var indexScratch = SelectIndexScratch(scratch, reservedScratch);
+                        if (indexScratch == X86Register.Invalid)
+                        {
+                            AddIndexWithoutScratch(scratch, address, instruction);
+                            return scratch;
+                        }
                         LoadOperandInto(address.Index, indexScratch, instruction, _wordSize);
                         if (address.Scale != 1)
                             Emit(X86Instruction.Ternary(X86InstrKind.Imul, Reg(indexScratch, _wordSize), Reg(indexScratch, _wordSize), Imm(address.Scale)));
@@ -6843,7 +7470,16 @@ public sealed class X86CodeGenerator
                 return Scratch0;
             if (Scratch1 != addressScratch && Scratch1 != reservedScratch)
                 return Scratch1;
-            return Scratch2;
+            return X86Register.Invalid;
+        }
+
+        private void AddIndexWithoutScratch(X86Register scratch, LirAddress address, LirInstruction instruction)
+        {
+            X86Operand index = LoadOperandForRead(address.Index!, scratch, instruction, _wordSize);
+            if (index.Kind != X86OperandKind.Register || RegisterSize(address.Index!.Type) != _wordSize || address.Scale is not (1 or 2 or 4 or 8))
+                throw Unsupported(instruction, "An indexed address has no free register for its index.");
+            Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(scratch, _wordSize),
+                X86Operand.Memory(scratch, 0, _wordSize, index.Register, (int)address.Scale)));
         }
 
         private void EmitSymbolAddress(X86Register destination, string symbol)
@@ -7387,6 +8023,11 @@ public sealed class X86CodeGenerator
             var allocation = _allocation[register];
             if (!allocation.IsSpilled)
                 return;
+            if (register.Type.Type is VectorType vector)
+            {
+                Emit(X86Instruction.Binary(vector.FixedSize == 64 ? X86InstrKind.Movups : X86InstrKind.Movdqu, Mem(FrameBase, allocation.StackOffset, vector.FixedSize), Reg(source, vector.FixedSize)));
+                return;
+            }
             if (IsFloatType(register.Type))
             {
                 EmitFloatingStore(Mem(FrameBase, allocation.StackOffset, FloatingStorageSize(register.Type)), source, register.Type);
@@ -7451,10 +8092,10 @@ public sealed class X86CodeGenerator
                 return;
             }
 
-            Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(Scratch2, _wordSize), source.WithSize(_wordSize)));
+            Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(BlockCopyCounter, _wordSize), source.WithSize(_wordSize)));
             Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(Scratch0, _wordSize), destination.WithSize(_wordSize)));
-            MoveRegister(Scratch1, Scratch2, _wordSize);
-            Emit(X86Instruction.Binary(X86InstrKind.Mov, Reg(Scratch2, _wordSize), Imm(size / loopStride)));
+            MoveRegister(Scratch1, BlockCopyCounter, _wordSize);
+            Emit(X86Instruction.Binary(X86InstrKind.Mov, Reg(BlockCopyCounter, _wordSize), Imm(size / loopStride)));
 
             var loop = _owner.CreateLocalLabel(_functionLabel + "_memcpy_loop");
             _owner.DefineLabel(loop);
@@ -7471,7 +8112,7 @@ public sealed class X86CodeGenerator
             }
             Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(Scratch1, _wordSize), Imm(loopStride)));
             Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(Scratch0, _wordSize), Imm(loopStride)));
-            Emit(X86Instruction.Binary(X86InstrKind.Sub, Reg(Scratch2, _wordSize), Imm(1)));
+            Emit(X86Instruction.Binary(X86InstrKind.Sub, Reg(BlockCopyCounter, _wordSize), Imm(1)));
             Emit(X86Instruction.ConditionalBranch(X86Condition.Ne, X86Operand.SymbolOperand(loop, 4, X86ObjectRelocationKind.Relative32)));
 
             EmitInlineMemoryCopy(RegMem(Scratch1, 1), RegMem(Scratch0, 1), size % loopStride);
@@ -7612,8 +8253,8 @@ public sealed class X86CodeGenerator
                 return Scratch1;
             if (!OperandUsesRegister(first, Scratch0) && !OperandUsesRegister(second, Scratch0))
                 return Scratch0;
-            if (!OperandUsesRegister(first, Scratch2) && !OperandUsesRegister(second, Scratch2))
-                return Scratch2;
+            if (!OperandUsesRegister(first, BlockCopyCounter) && !OperandUsesRegister(second, BlockCopyCounter))
+                return BlockCopyCounter;
             throw new NotSupportedException("No scratch register is available for memory copy emission.");
         }
 
@@ -7639,8 +8280,20 @@ public sealed class X86CodeGenerator
                 instruction = BindScratchPlaceholders(instruction);
             if (_owner._scratchBorrowed && instruction.Opcode is X86InstrKind.Jmp or X86InstrKind.Jcc or X86InstrKind.Ret or X86InstrKind.Call)
                 RestoreBorrowedScratch();
+            if (_vectorWidth > 16 && instruction.Opcode is X86InstrKind.Call or X86InstrKind.Ret && !PassesWideVector(instruction.Opcode))
+                _owner.Emit(new X86Instruction(X86InstrKind.Vzeroupper));
             _owner.Emit(instruction);
         }
+
+        private bool PassesWideVector(X86InstrKind opcode)
+            => opcode == X86InstrKind.Ret
+                ? IsWideRegisterVector(_function.Symbol!.FunctionType!.ReturnType, isReturn: true)
+                : _currentInstruction is LirInstruction call && call.Kind == LirInstructionKind.Call &&
+                  call.Operands.Skip(1).Any(operand => IsWideRegisterVector(operand.Type, isReturn: false));
+
+        private bool IsWideRegisterVector(QualifiedType type, bool isReturn)
+            => type.Type is VectorType vector && vector.FixedSize > 16 &&
+               CAbi.ClassifyValue(_owner._target, type, isReturn, isVariadicUnnamedArgument: false).PassingKind == AbiPassingKind.Scalar;
 
         private int IncomingStackOffset(int abiStackOffset)
             => checked(_frameSize + _savedGeneralRegisters.Count * _wordSize + abiStackOffset + _wordSize);
@@ -7664,7 +8317,8 @@ public sealed class X86CodeGenerator
             => NeedsBlockCopy(_owner._target, type);
 
         private static X86Operand Reg(X86Register register, int size)
-            => X86Operand.RegisterOperand(register, Math.Max(1, size));
+            => X86Operand.RegisterOperand(X86Registers.IsVector(register)
+                ? X86Registers.Vector(X86Registers.Index(register), Math.Max(16, size)) : register, Math.Max(1, size));
 
         private static X86Operand Mem(X86Register baseRegister, long displacement, int size)
             => X86Operand.Memory(baseRegister, displacement, Math.Max(1, size));
@@ -7708,10 +8362,10 @@ public sealed class X86CodeGenerator
         private X86Register Scratch1
             => ResolveScratch(ScratchRole.General1);
 
-        private X86Register Scratch2
-            => ResolveScratch(ScratchRole.General2);
+        // Free only at block copies, where LSRA clobbers the x64 accumulator and kills the managed i386 scratches
+        private X86Register BlockCopyCounter
+            => _owner._machineTarget.Is64Bit ? ToX86Register(TargetRegisterInfo.X86AccumulatorRegister(_owner._target), _owner._machineTarget) : X86Register.Rcx;
 
-        // Scratch2 is a return register on x64, so it cannot carry the address
         private X86Register AggregateReturnAddressScratch
             => _owner._machineTarget.Is64Bit ? Scratch0 : X86Register.Rcx;
 
@@ -7734,7 +8388,6 @@ public sealed class X86CodeGenerator
         {
             General0,
             General1,
-            General2,
             Vector0,
             Vector1,
             VectorCopy,
@@ -7747,7 +8400,6 @@ public sealed class X86CodeGenerator
             {
                 ScratchRole.General0 => is64Bit ? X86Register.R10 : X86Register.Rax,
                 ScratchRole.General1 => is64Bit ? X86Register.R11 : X86Register.Rdx,
-                ScratchRole.General2 => is64Bit ? X86Register.Rax : X86Register.Rcx,
                 ScratchRole.Vector0 => X86Register.Xmm0,
                 ScratchRole.Vector1 => X86Register.Xmm1,
                 _ => !is64Bit ? X86Register.Xmm7 : TargetRegisterInfo.IsWindowsX64(_owner._target) ? X86Register.Xmm4 : X86Register.Xmm15,
@@ -7799,7 +8451,7 @@ public sealed class X86CodeGenerator
                 if (IsScratchPlaceholder(register, out var role))
                     operand = Rename(operand, register, BindScratch((ScratchRole)role));
             }
-            return operand;
+            return operand.Kind == X86OperandKind.Register ? Reg(operand.Register, operand.Size) : operand;
         }
 
         private X86Register BindScratch(ScratchRole role)
@@ -7814,7 +8466,7 @@ public sealed class X86CodeGenerator
             {
                 var parking = _borrowedScratch[borrow].Parking;
                 _owner.Emit(IsXmmRegister(register)
-                    ? X86Instruction.Binary(X86InstrKind.Movdqu, parking, Reg(register, 16))
+                    ? X86Instruction.Binary(parking.Size == 64 ? X86InstrKind.Movups : X86InstrKind.Movdqu, parking, Reg(register, parking.Size))
                     : X86Instruction.Binary(X86InstrKind.Mov, parking, Reg(register, _wordSize)));
                 _borrowedScratch[borrow] = (register, parking, true);
                 _owner._scratchBorrowed = true;
@@ -7861,8 +8513,8 @@ public sealed class X86CodeGenerator
         private X86Register BorrowScratch(bool vector)
         {
             var frame = _allocation.Frame;
-            var slot = _borrowedScratch.Count * 16;
-            if (slot + 16 > frame.ScratchBorrowSize)
+            var slot = _borrowedScratch.Count * _vectorWidth;
+            if (slot + _vectorWidth > frame.ScratchBorrowSize)
                 throw new InvalidOperationException(
                     $"'{_functionLabel}' runs out of scratch registers at LIR position {_currentInstructionPosition}.");
 
@@ -7872,7 +8524,7 @@ public sealed class X86CodeGenerator
             {
                 if (candidate == FrameBase || Array.IndexOf(_scratchRoles, candidate) >= 0 || referenced.Contains(candidate))
                     continue;
-                _borrowedScratch.Add((candidate, Mem(FrameBase, frame.ScratchBorrowOffset + slot, vector ? 16 : _wordSize), false));
+                _borrowedScratch.Add((candidate, Mem(FrameBase, frame.ScratchBorrowOffset + slot, vector ? _vectorWidth : _wordSize), false));
                 return candidate;
             }
 
@@ -7913,7 +8565,7 @@ public sealed class X86CodeGenerator
                 if (!saved)
                     continue;
                 _owner.Emit(IsXmmRegister(register)
-                    ? X86Instruction.Binary(X86InstrKind.Movdqu, Reg(register, 16), parking)
+                    ? X86Instruction.Binary(parking.Size == 64 ? X86InstrKind.Movups : X86InstrKind.Movdqu, Reg(register, parking.Size), parking)
                     : X86Instruction.Binary(X86InstrKind.Mov, Reg(register, _wordSize), parking));
                 _borrowedScratch[i] = (register, parking, false);
             }

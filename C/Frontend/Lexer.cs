@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using Cnidaria.X86;
 
 namespace Cnidaria.C;
 
@@ -243,6 +244,32 @@ public sealed class PreprocessorEnvironment
                 ? new Dictionary<string, string>(StringComparer.Ordinal)
                 : new Dictionary<string, string>(extraPredefinedMacros, StringComparer.Ordinal));
     }
+    private static readonly (X86IsaFlags Flag, string[] Names)[] X86IsaMacros =
+    [
+        (X86IsaFlags.Sse3, ["__SSE3__"]),
+        (X86IsaFlags.Ssse3, ["__SSSE3__"]),
+        (X86IsaFlags.Sse41, ["__SSE4_1__"]),
+        (X86IsaFlags.Sse42, ["__SSE4_2__"]),
+        (X86IsaFlags.Popcnt, ["__POPCNT__"]),
+        (X86IsaFlags.Lzcnt, ["__LZCNT__"]),
+        (X86IsaFlags.Avx, ["__AVX__"]),
+        (X86IsaFlags.Avx2, ["__AVX2__"]),
+        (X86IsaFlags.Bmi1, ["__BMI__"]),
+        (X86IsaFlags.Bmi2, ["__BMI2__"]),
+        (X86IsaFlags.Fma, ["__FMA__"]),
+        (X86IsaFlags.Avx512F, ["__AVX512F__", "__AVX512VL__"]),
+        (X86IsaFlags.Avx512BW, ["__AVX512BW__"]),
+        (X86IsaFlags.Avx512DQ, ["__AVX512DQ__"]),
+        (X86IsaFlags.Avx512CD, ["__AVX512CD__"]),
+        (X86IsaFlags.Avx512Vbmi, ["__AVX512VBMI__"]),
+        (X86IsaFlags.Avx512Vbmi2, ["__AVX512VBMI2__"]),
+        (X86IsaFlags.Aes, ["__AES__"]),
+        (X86IsaFlags.Pclmulqdq, ["__PCLMUL__"]),
+        (X86IsaFlags.Vpclmulqdq, ["__VPCLMULQDQ__"]),
+        (X86IsaFlags.Gfni, ["__GFNI__"]),
+        (X86IsaFlags.AvxVnni, ["__AVXVNNI__"]),
+    ];
+
     ///<summary>Creates predefined macros from target properties</summary>
     public static PreprocessorEnvironment ForTarget(
         TargetInfo target, IReadOnlyDictionary<string, string>? extraPredefinedMacros = null)
@@ -388,6 +415,19 @@ public sealed class PreprocessorEnvironment
             macros["__SSE__"] = "1";
             macros["__SSE2__"] = "1";
             macros["_M_IX86_FP"] = "2";
+        }
+
+        if (target.IsX86)
+        {
+            X86IsaFlags isa = X86Target.FromTargetInfo(target).Isa;
+            foreach ((X86IsaFlags flag, string[] names) in X86IsaMacros)
+            {
+                if ((isa & flag) == flag)
+                {
+                    foreach (string name in names)
+                        macros[name] = "1";
+                }
+            }
         }
 
         return new PreprocessorEnvironment(operatingSystem, architecture, macros);
@@ -2332,8 +2372,15 @@ public sealed class Lexer
     {
         var index = text.Length;
 
-        while (index > 0 && text[index - 1] is 'u' or 'U' or 'l' or 'L' or 'w' or 'W' or 'b' or 'B')
-            index--;
+        while (index > 0)
+        {
+            if (text[index - 1] is 'u' or 'U' or 'l' or 'L')
+                index--;
+            else if (index >= 2 && text[(index - 2)..index] is "wb" or "WB")
+                index -= 2;
+            else
+                break;
+        }
 
         suffix = text[index..];
         return text[..index];

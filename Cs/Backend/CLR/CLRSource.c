@@ -19,6 +19,25 @@ usize __riscv_vsetvlmax_e8m8(void);
 rh_bytes __riscv_vle8_v_u8m8(const u8* rs1, usize vl);
 void __riscv_vse8_v_u8m8(u8* rs1, rh_bytes vs3, usize vl);
 rh_bytes __riscv_vmv_v_x_u8m8(u8 rs1, usize vl);
+#elif defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+typedef long long __m128i __attribute__((__vector_size__(16)));
+__m128i _mm_loadu_si128(__m128i const* address);
+void _mm_storeu_si128(__m128i* address, __m128i value);
+__m128i _mm_setzero_si128(void);
+#if defined(__AVX__)
+typedef long long __m256i __attribute__((__vector_size__(32)));
+__m256i _mm256_loadu_si256(__m256i const* address);
+void _mm256_storeu_si256(__m256i* address, __m256i value);
+__m256i _mm256_set1_epi8(char value);
+__m256i _mm256_setzero_si256(void);
+#endif
+#if defined(__AVX512F__)
+typedef long long __m512i __attribute__((__vector_size__(64)));
+__m512i _mm512_loadu_si512(void const* address);
+void _mm512_storeu_si512(void* address, __m512i value);
+__m512i _mm512_set1_epi8(char value);
+__m512i _mm512_setzero_si512(void);
+#endif
 #endif
 
 #define SYNC_BLOCK_SIZE __SIZEOF_POINTER__
@@ -1678,6 +1697,49 @@ static void rh_zero(void* address, usize size)
         }
         return;
     }
+#elif defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__AVX512F__)
+    if (size >= 64ul)
+    {
+        __m512i wide = _mm512_setzero_si512();
+        while (size >= 64ul)
+        {
+            _mm512_storeu_si512(bytes, wide);
+            bytes = bytes + 64;
+            size = size - 64ul;
+        }
+    }
+#elif defined(__AVX__)
+    if (size >= 32ul)
+    {
+        __m256i wide = _mm256_setzero_si256();
+        while (size >= 32ul)
+        {
+            _mm256_storeu_si256((__m256i*)bytes, wide);
+            bytes = bytes + 32;
+            size = size - 32ul;
+        }
+    }
+#endif
+    if (size >= 16ul)
+    {
+        __m128i zeros = _mm_setzero_si128();
+        while (size >= 64ul)
+        {
+            _mm_storeu_si128((__m128i*)bytes, zeros);
+            _mm_storeu_si128((__m128i*)(bytes + 16), zeros);
+            _mm_storeu_si128((__m128i*)(bytes + 32), zeros);
+            _mm_storeu_si128((__m128i*)(bytes + 48), zeros);
+            bytes = bytes + 64;
+            size = size - 64ul;
+        }
+        while (size >= 16ul)
+        {
+            _mm_storeu_si128((__m128i*)bytes, zeros);
+            bytes = bytes + 16;
+            size = size - 16ul;
+        }
+    }
 #endif
 
     while (size != 0ul && ((usize)bytes & (word_size - 1ul)) != 0ul)
@@ -1758,31 +1820,55 @@ static void rh_memmove(void* destination, const void* source, usize size)
         size = size - step;
     }
 #else
-#if defined(__x86_64__)
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    // Each block is read before the overlapping store that follows it can reach it
     if (forward)
     {
-        usize destination_arg = (usize)destination_bytes;
-        usize source_arg = (usize)source_bytes;
-        usize length_arg = size;
-        __asm__ volatile(
-            ".byte 0xf3, 0xa4"
-            : [destination] "+{rdi}"(destination_arg), [source] "+{rsi}"(source_arg), [length] "+{rcx}"(length_arg)
-            :
-            : "memory");
-        return;
+#if defined(__AVX512F__)
+        while (size >= 64ul)
+        {
+            _mm512_storeu_si512(destination_bytes, _mm512_loadu_si512(source_bytes));
+            destination_bytes = destination_bytes + 64;
+            source_bytes = source_bytes + 64;
+            size = size - 64ul;
+        }
+#elif defined(__AVX__)
+        while (size >= 32ul)
+        {
+            _mm256_storeu_si256((__m256i*)destination_bytes, _mm256_loadu_si256((__m256i const*)source_bytes));
+            destination_bytes = destination_bytes + 32;
+            source_bytes = source_bytes + 32;
+            size = size - 32ul;
+        }
+#endif
+        while (size >= 16ul)
+        {
+            _mm_storeu_si128((__m128i*)destination_bytes, _mm_loadu_si128((__m128i const*)source_bytes));
+            destination_bytes = destination_bytes + 16;
+            source_bytes = source_bytes + 16;
+            size = size - 16ul;
+        }
     }
-#elif defined(__i386__)
-    if (forward)
+    else
     {
-        usize destination_arg = (usize)destination_bytes;
-        usize source_arg = (usize)source_bytes;
-        usize length_arg = size;
-        __asm__ volatile(
-            ".byte 0xf3, 0xa4"
-            : [destination] "+{edi}"(destination_arg), [source] "+{esi}"(source_arg), [length] "+{ecx}"(length_arg)
-            :
-            : "memory");
-        return;
+#if defined(__AVX512F__)
+        while (size >= 64ul)
+        {
+            size = size - 64ul;
+            _mm512_storeu_si512(destination_bytes + size, _mm512_loadu_si512(source_bytes + size));
+        }
+#elif defined(__AVX__)
+        while (size >= 32ul)
+        {
+            size = size - 32ul;
+            _mm256_storeu_si256((__m256i*)(destination_bytes + size), _mm256_loadu_si256((__m256i const*)(source_bytes + size)));
+        }
+#endif
+        while (size >= 16ul)
+        {
+            size = size - 16ul;
+            _mm_storeu_si128((__m128i*)(destination_bytes + size), _mm_loadu_si128((__m128i const*)(source_bytes + size)));
+        }
     }
 #endif
     {

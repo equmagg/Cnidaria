@@ -270,10 +270,12 @@ public static class RiscVElfWriter
                         RVObjectRelocationKind.AbsolutePointer => pointerSize,
                         RVObjectRelocationKind.Absolute32 => 4,
                         RVObjectRelocationKind.Absolute64 => 8,
+                        RVObjectRelocationKind.PcRelative32 => 4,
                         _ => throw new NotSupportedException($"Unsupported data relocation: {relocation.Kind}"),
                     },
                     SymbolName = relocation.SymbolName,
                     Addend = relocation.Addend,
+                    PcRelative = relocation.Kind == RVObjectRelocationKind.PcRelative32,
                 };
             }
         }

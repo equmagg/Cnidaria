@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Cnidaria.C;
 
@@ -34,6 +35,7 @@ internal static class RedundantBranchOptimization
     private sealed class Optimizer
     {
         private readonly GimpleFunctionAnnotations _function;
+        private readonly TargetInfo _target;
         private readonly ValueNumberingOptions _valueNumberingOptions;
         private readonly ValueRangeTable _constants;
         private readonly Dictionary<ControlFlowBlock, GimpleBlockAnnotations> _blocks = new();
@@ -45,6 +47,7 @@ internal static class RedundantBranchOptimization
         public Optimizer(GimpleFunctionAnnotations function, TargetInfo target, ValueNumberingOptions valueNumberingOptions)
         {
             _function = function;
+            _target = target;
             _valueNumberingOptions = valueNumberingOptions;
             _constants = new ValueRangeTable(target, assertions: null);
             foreach (GimpleBlockAnnotations block in function.Blocks)
@@ -55,11 +58,191 @@ internal static class RedundantBranchOptimization
         {
             foreach (ControlFlowBlock block in DominatorPostOrder())
             {
-                if (TryGetBranch(block, out GimpleCondStatement branch) && !TryResolveFromDominators(block, branch))
+                if (TryGetBranch(block, out GimpleCondStatement branch) && !TryFormSwitch(block, branch) && !TryResolveFromDominators(block, branch))
                     ThreadThroughPhis(block, branch);
             }
 
             return _terminators.Count != 0;
+        }
+
+        private const int MinimumSwitchTests = 3;
+        private const int MaximumRangeCases = 64;
+
+        private readonly record struct CaseTest(GimpleName Subject, GimpleConstantValue? Value, long Low, ulong Width, GimpleLabel Target, GimpleLabel Next);
+
+        // A target reached from several links takes one phi input from the switch, so the links have to agree on it
+        private bool TryFormSwitch(ControlFlowBlock head, GimpleCondStatement branch)
+        {
+            if (!TryReadCaseTest(branch, out CaseTest first) || IsContinuedTest(head, first.Subject))
+                return false;
+
+            GimpleName subject = first.Subject;
+            var links = new List<ControlFlowBlock> { head };
+            var linked = new HashSet<ControlFlowBlock> { head };
+            var tests = new List<CaseTest> { first };
+            ControlFlowBlock current = head;
+            GimpleLabel next = first.Next;
+            while (TryGetSuccessor(next, out ControlFlowBlock link) && link.Predecessors.Length == 1 && ReferenceEquals(link.Predecessors[0].Source, current) &&
+                   !IsLoopHeader(link) && _blocks[link].Phis.Length == 0 && !_terminators.ContainsKey(link) && !_bypassed.Contains(link) &&
+                   !_gainedPredecessors.Contains(link) && TryGetBranch(link, out GimpleCondStatement condition) &&
+                   TryReadCaseTest(condition, out CaseTest test) && ReferenceEquals(test.Subject, subject) && ComputesOnlyItsTest(_blocks[link]))
+            {
+                links.Add(link);
+                linked.Add(link);
+                tests.Add(test);
+                current = link;
+                next = test.Next;
+            }
+            if (links.Count < MinimumSwitchTests || !TryGetSuccessor(next, out ControlFlowBlock fallback) || linked.Contains(fallback))
+                return false;
+
+            var cases = ImmutableArray.CreateBuilder<GimpleSwitchCase>();
+            var values = new List<long>();
+            var taken = new HashSet<long>();
+            var targets = new List<ControlFlowBlock>();
+            var inputs = new Dictionary<GimplePhi, GimpleName>();
+            for (int i = 0; i < tests.Count; i++)
+            {
+                if (!TryGetSuccessor(tests[i].Target, out ControlFlowBlock target) || linked.Contains(target) || !TryMergeInputs(target, links[i], inputs))
+                    return false;
+                for (ulong offset = 0; offset <= tests[i].Width; offset++)
+                {
+                    GimpleConstantValue value = tests[i].Value ?? new GimpleConstantValue(Box(unchecked(tests[i].Low + (long)offset), subject.Type), subject.Type);
+                    if (!ScalarEvolution.TryGetInteger(value.Value, out long raw) || !ScalarEvolution.TryGetInteger(Box(raw, subject.Type), out long number))
+                        return false;
+                    // A value an earlier link already took never reaches this one
+                    if (!taken.Add(number))
+                        continue;
+                    values.Add(number);
+                    cases.Add(new GimpleSwitchCase(value, tests[i].Target));
+                }
+                if (!targets.Contains(target))
+                    targets.Add(target);
+            }
+            if (!TryMergeInputs(fallback, links[^1], inputs) ||
+                !LirSwitchLowering.AvoidsCompareChain(_target, values, targets.Count, _target.SizeOf(subject.Type), GimpleTypes.IsSigned(subject.Type, _target)))
+                return false;
+
+            GimpleStatementAnnotations replaced = CurrentTerminator(head)!;
+            var formed = new GimpleSwitchStatement(subject, cases.ToImmutable(), next, branch.Syntax);
+            ImmutableArray<GimpleOperandInfo> operands = ImmutableArray.Create(new GimpleOperandInfo(subject, subject, ImmutableArray<GimpleOperandInfo>.Empty,
+                readsMemory: false, writesMemory: false, containsCall: false, GimpleOperandRole.Value));
+            _terminators[head] = new GimpleStatementAnnotations(replaced.Ordinal, head, formed, replaced.InputStatement, operands,
+                SsaRewriting.CollectUses(operands, head, formed), ImmutableArray<GimpleDefinition>.Empty, null, null, GimpleStatementFlags.None);
+            foreach ((GimplePhi phi, GimpleName input) in inputs)
+            {
+                if (!_addedInputs.TryGetValue(phi, out Dictionary<ControlFlowBlock, GimpleName>? added))
+                    _addedInputs.Add(phi, added = new Dictionary<ControlFlowBlock, GimpleName>());
+                added[head] = input;
+            }
+            foreach (ControlFlowBlock target in targets)
+                _gainedPredecessors.Add(target);
+            _gainedPredecessors.Add(fallback);
+            for (int i = 1; i < links.Count; i++)
+                _bypassed.Add(links[i]);
+            return true;
+        }
+
+        // An equality, or the unsigned (x - low) <= width the gimplifier makes of a range or of two adjacent equalities
+        private bool TryReadCaseTest(GimpleCondStatement branch, out CaseTest test)
+        {
+            test = default;
+            if (branch.Lhs is not GimpleName name || branch.Rhs is not GimpleConstantValue constant || !GimpleTypes.IsIntegerLike(name.Type) ||
+                ReferenceEquals(branch.WhenTrue, branch.WhenFalse))
+                return false;
+
+            bool inside = branch.Code is GimpleTreeCode.EqExpr or GimpleTreeCode.LeExpr or GimpleTreeCode.LtExpr;
+            GimpleLabel target = inside ? branch.WhenTrue : branch.WhenFalse;
+            GimpleLabel next = inside ? branch.WhenFalse : branch.WhenTrue;
+            if (branch.Code is GimpleTreeCode.EqExpr or GimpleTreeCode.NeExpr)
+            {
+                test = new CaseTest(name, constant, 0, 0, target, next);
+                return true;
+            }
+
+            if (branch.Code is not (GimpleTreeCode.LeExpr or GimpleTreeCode.LtExpr or GimpleTreeCode.GtExpr or GimpleTreeCode.GeExpr) ||
+                GimpleTypes.IsSigned(name.Type, _target) || !ScalarEvolution.TryGetInteger(constant.Value, out long bound))
+                return false;
+            bool exclusive = branch.Code is GimpleTreeCode.LtExpr or GimpleTreeCode.GeExpr;
+            if (bound < (exclusive ? 1 : 0) || bound >= MaximumRangeCases)
+                return false;
+
+            long low = 0;
+            GimpleName shifted = name;
+            if (TryGetDefinition(name, out GimpleAssignStatement? offset) && offset.Subcode is GimpleTreeCode.MinusExpr or GimpleTreeCode.PlusExpr &&
+                offset.Op1 is GimpleName offsetBase && offset.Op2 is GimpleConstantValue amount && ScalarEvolution.TryGetInteger(amount.Value, out long delta))
+            {
+                low = offset.Subcode == GimpleTreeCode.MinusExpr ? delta : unchecked(-delta);
+                shifted = offsetBase;
+            }
+            GimpleName subject = shifted;
+            if (TryGetDefinition(shifted, out GimpleAssignStatement? conversion) && conversion.Subcode is GimpleTreeCode.NopExpr or GimpleTreeCode.ConvertExpr &&
+                conversion.Op1 is GimpleName converted && GimpleTypes.IsIntegerLike(converted.Type) && _target.SizeOf(converted.Type) == _target.SizeOf(shifted.Type))
+                subject = converted;
+
+            test = new CaseTest(subject, null, low, (ulong)(exclusive ? bound - 1 : bound), target, next);
+            return true;
+        }
+
+        private bool TryGetDefinition(GimpleName name, [NotNullWhen(true)] out GimpleAssignStatement? assign)
+        {
+            assign = null;
+            if (!_function.TryGetDefinition(name, out GimpleDefinition? definition) || definition is null ||
+                definition.Statement is not GimpleAssignStatement statement || !ReferenceEquals(statement.Lhs, name))
+                return false;
+
+            assign = statement;
+            return true;
+        }
+
+        private bool IsContinuedTest(ControlFlowBlock block, GimpleName subject)
+            => block.Predecessors.Length == 1 && TryGetBranch(block.Predecessors[0].Source, out GimpleCondStatement previous) &&
+               TryReadCaseTest(previous, out CaseTest test) && ReferenceEquals(test.Subject, subject) && Targets(test.Next, block);
+
+        // A bypassed link takes its statements along, so they may feed nothing but its own test
+        private bool ComputesOnlyItsTest(GimpleBlockAnnotations link)
+        {
+            for (int i = 0; i < link.Statements.Length - 1; i++)
+            {
+                GimpleStatementAnnotations statement = link.Statements[i];
+                if (statement.Statement is GimpleNopStatement || DeclaresRegister(statement.Statement))
+                    continue;
+                if (statement.Statement is not GimpleAssignStatement || statement.Definitions.Length != 1 ||
+                    (statement.Flags & (GimpleStatementFlags.ReadsMemory | GimpleStatementFlags.WritesMemory | GimpleStatementFlags.ContainsCall)) != 0)
+                    return false;
+                foreach (GimpleUse use in _function.GetImmediateUses(statement.Definitions[0].Name))
+                {
+                    if (use.Kind == GimpleUseKind.Phi || !ReferenceEquals(use.Block, link.ControlFlowBlock))
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        private object Box(long value, QualifiedType type)
+        {
+            bool signed = GimpleTypes.IsSigned(type, _target);
+            return _target.SizeOf(type) switch
+            {
+                1 => signed ? (object)unchecked((sbyte)value) : unchecked((byte)value),
+                2 => signed ? (object)unchecked((short)value) : unchecked((ushort)value),
+                4 => signed ? (object)unchecked((int)value) : unchecked((uint)value),
+                _ => signed ? (object)value : unchecked((ulong)value),
+            };
+        }
+
+        private bool TryMergeInputs(ControlFlowBlock target, ControlFlowBlock link, Dictionary<GimplePhi, GimpleName> inputs)
+        {
+            foreach (GimplePhi phi in _blocks[target].Phis)
+            {
+                GimpleName input = Input(phi, link);
+                if (inputs.TryGetValue(phi, out GimpleName? merged) && !ReferenceEquals(merged, input))
+                    return false;
+                inputs[phi] = input;
+            }
+
+            return true;
         }
 
         public bool HasStaleEdges()
@@ -479,7 +662,9 @@ internal static class RedundantBranchOptimization
                         _terminators.TryGetValue(block.ControlFlowBlock, out GimpleStatementAnnotations? replaced)
                         ? replaced
                         : block.Statements[i];
-                    GimpleStatementAnnotations relocated = Relocate(instruction, moved, redefinitions);
+                    GimpleStatementAnnotations relocated = SsaRewriting.Relocate(instruction, moved);
+                    foreach (GimpleDefinition definition in relocated.Definitions)
+                        redefinitions[definition.Name] = definition;
                     statements.Add(relocated);
                     uses.AddRange(relocated.Uses);
                 }
@@ -527,31 +712,14 @@ internal static class RedundantBranchOptimization
                 (GimpleCondStatement branch, GimpleCondStatement before)
                     when !ReferenceEquals(branch.WhenTrue, before.WhenTrue) || !ReferenceEquals(branch.WhenFalse, before.WhenFalse) =>
                     new GimpleCondStatement(before.Code, before.Lhs, before.Rhs, branch.WhenTrue, branch.WhenFalse, before.Syntax),
+                (GimpleSwitchStatement formed, GimpleCondStatement before) => new GimpleSwitchStatement(
+                    before.Lhs is GimpleConstantValue ? before.Rhs : before.Lhs, formed.Cases, formed.DefaultLabel, before.Syntax),
                 _ => null,
             };
 
             return synchronized is null
                 ? basic
                 : new GimpleBasicBlock(basic.Label, basic.Statements.SetItem(basic.Statements.Length - 1, synchronized));
-        }
-
-        private static GimpleStatementAnnotations Relocate(GimpleStatementAnnotations instruction, ControlFlowBlock block,
-            Dictionary<GimpleName, GimpleDefinition?> redefinitions)
-        {
-            var definitions = ImmutableArray.CreateBuilder<GimpleDefinition>(instruction.Definitions.Length);
-            foreach (GimpleDefinition definition in instruction.Definitions)
-            {
-                var redefined = new GimpleDefinition(definition.Name, definition.Kind, block, definition.Statement, definition.Target, definition.Parameter);
-                redefinitions[definition.Name] = redefined;
-                definitions.Add(redefined);
-            }
-
-            var uses = ImmutableArray.CreateBuilder<GimpleUse>(instruction.Uses.Length);
-            foreach (GimpleUse use in instruction.Uses)
-                uses.Add(new GimpleUse(use.Name, use.Kind, block, use.Statement, use.Value));
-
-            return new GimpleStatementAnnotations(instruction.Ordinal, block, instruction.Statement, instruction.InputStatement, instruction.Operands,
-                uses.MoveToImmutable(), definitions.MoveToImmutable(), instruction.MemoryInput, instruction.MemoryOutput, instruction.Flags);
         }
     }
 }

@@ -223,6 +223,12 @@ internal static class RVObjectLinker
                     case RVObjectRelocationKind.Absolute64:
                         WriteAbsolute(image, offset, value, 8, obj.Target.Endianness);
                         break;
+                    case RVObjectRelocationKind.PcRelative32:
+                        long distance = checked(signedValue - (long)(layout.Address + (ulong)relocation.Offset));
+                        if (distance < int.MinValue || distance > int.MaxValue)
+                            throw new OverflowException("RISC-V PC-relative 32-bit relocation overflow.");
+                        WriteAbsolute(image, offset, unchecked((uint)(int)distance), 4, obj.Target.Endianness);
+                        break;
                     default:
                         throw new NotSupportedException($"Unsupported data relocation: {relocation.Kind}");
                 }

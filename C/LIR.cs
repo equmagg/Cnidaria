@@ -93,6 +93,7 @@ public enum LirInstructionKind : ushort
     Return,
     Unreachable,
     ReturnBuffer,
+    Vector,
 }
 
 public enum LirProblemKind : byte
@@ -219,6 +220,8 @@ public sealed class LirFunction
     public ImmutableArray<LirVirtualRegister> VirtualRegisters { get; }
     public ImmutableArray<LirStackSlot> StackSlots { get; }
     public ImmutableArray<LirBlock> Blocks { get; }
+    /// <summary>Index of the first of the blocks that cannot return, which go behind the epilogue</summary>
+    public int ColdBlockStart { get; }
     public ImmutableArray<LirProblem> Problems { get; }
 
     internal LirFunction(
@@ -227,6 +230,7 @@ public sealed class LirFunction
         ImmutableArray<LirVirtualRegister> virtualRegisters,
         ImmutableArray<LirStackSlot> stackSlots,
         ImmutableArray<LirBlock> blocks,
+        int coldBlockStart,
         ImmutableArray<LirProblem> problems)
     {
         GimpleFunctionAnnotations = gimpleFunction ?? throw new ArgumentNullException(nameof(gimpleFunction));
@@ -234,6 +238,7 @@ public sealed class LirFunction
         VirtualRegisters = virtualRegisters.IsDefault ? ImmutableArray<LirVirtualRegister>.Empty : virtualRegisters;
         StackSlots = stackSlots.IsDefault ? ImmutableArray<LirStackSlot>.Empty : stackSlots;
         Blocks = blocks.IsDefault ? ImmutableArray<LirBlock>.Empty : blocks;
+        ColdBlockStart = coldBlockStart;
         Problems = problems.IsDefault ? ImmutableArray<LirProblem>.Empty : problems;
     }
 
@@ -917,10 +922,13 @@ public static class LirJumpTable
 {
     // A handful of compares predicts better than an indirect branch, so the table has to earn its place
     private const int MinimumCaseCount = 5;
-    // Gaps cost a default entry each, so where gcc allows eight times the case count this allows three
-    private const int MaximumSpreadRatio = 3;
+    private const int MaximumSpreadRatio = 8;
     // A backstop against a crafted range that passes the ratio test only because the switch is huge
     private const int MaximumEntryCount = 1024;
+
+    // A selector narrower than 4 bytes would leave the bits above it undefined in the index register
+    public static bool SupportsSelector(TargetInfo target, int selectorSize)
+        => selectorSize >= 4 && selectorSize <= target.PointerSize && target.Architecture != TargetArchitectureKind.Arm32;
 
     /// <summary>Reports whether a table beats a compare chain, and builds it when it does</summary>
     public static bool TryPlan(
@@ -932,33 +940,8 @@ public static class LirJumpTable
         out LirJumpTablePlan plan)
     {
         plan = default;
-        if (defaultTarget is null || cases.IsDefaultOrEmpty || caseValues is null || caseValues.Count != cases.Length)
-            return false;
-        if (cases.Length < MinimumCaseCount || selectorSize <= 0 || selectorSize > 8)
-            return false;
-
-        var bits = selectorSize * 8;
-        var normalized = new long[cases.Length];
-        for (var i = 0; i < normalized.Length; i++)
-            normalized[i] = Normalize(caseValues[i], bits, selectorIsSigned);
-
-        var minimum = normalized[0];
-        var maximum = normalized[0];
-        for (var i = 1; i < normalized.Length; i++)
-        {
-            if (normalized[i] < minimum)
-                minimum = normalized[i];
-            if (normalized[i] > maximum)
-                maximum = normalized[i];
-        }
-
-        // Unsigned so that a range spanning the whole selector width fails the cap instead of overflowing
-        var spread = unchecked((ulong)maximum - (ulong)minimum);
-        if (spread >= MaximumEntryCount)
-            return false;
-
-        var entryCount = (int)spread + 1;
-        if (entryCount < cases.Length || entryCount > (long)cases.Length * MaximumSpreadRatio)
+        if (defaultTarget is null || cases.IsDefaultOrEmpty || caseValues is null || caseValues.Count != cases.Length ||
+            !TryGetSpan(caseValues, selectorSize, selectorIsSigned, out long[] normalized, out long minimum, out int entryCount))
             return false;
 
         var targets = new LirBlock[entryCount];
@@ -977,6 +960,118 @@ public static class LirJumpTable
 
         plan = new LirJumpTablePlan(minimum, ImmutableArray.Create(targets));
         return true;
+    }
+
+    internal static bool IsDense(IReadOnlyList<long> caseValues, int selectorSize, bool selectorIsSigned)
+        => TryGetSpan(caseValues, selectorSize, selectorIsSigned, out _, out _, out _);
+
+    private static bool TryGetSpan(IReadOnlyList<long> caseValues, int selectorSize, bool selectorIsSigned,
+        out long[] normalized, out long minimum, out int entryCount)
+    {
+        normalized = [];
+        minimum = 0;
+        entryCount = 0;
+        if (caseValues.Count < MinimumCaseCount || selectorSize <= 0 || selectorSize > 8)
+            return false;
+
+        normalized = LirSwitchLowering.Normalize(caseValues, selectorSize, selectorIsSigned, out minimum, out long maximum);
+        // Unsigned so that a range spanning the whole selector width fails the cap instead of overflowing
+        var spread = unchecked((ulong)maximum - (ulong)minimum);
+        if (spread >= MaximumEntryCount)
+            return false;
+
+        entryCount = (int)spread + 1;
+        return entryCount >= caseValues.Count && entryCount <= (long)caseValues.Count * MaximumSpreadRatio;
+    }
+}
+
+/// <summary>A switch lowered to a few tests of the bit its selector picks out of one machine word</summary>
+internal readonly struct LirBitTestPlan<T>
+{
+    public long Minimum { get; }
+    public ulong Range { get; }
+    public ImmutableArray<(T Target, ulong Mask)> Groups { get; }
+
+    internal LirBitTestPlan(long minimum, ulong range, ImmutableArray<(T Target, ulong Mask)> groups)
+    {
+        Minimum = minimum;
+        Range = range;
+        Groups = groups;
+    }
+}
+
+internal static class LirBitTests
+{
+    private static bool IsBeneficial(int caseCount, int targetCount)
+        => targetCount == 1 && caseCount >= 3 || targetCount == 2 && caseCount >= 5 || targetCount == 3 && caseCount >= 6;
+
+    public static bool Fits(TargetInfo target, IReadOnlyList<long> caseValues, int targetCount, int selectorSize, bool selectorIsSigned)
+        => TryGetSpan(target, caseValues, targetCount, selectorSize, selectorIsSigned, out _, out _, out _);
+
+    public static bool TryPlan<T>(TargetInfo target, IReadOnlyList<long> caseValues, IReadOnlyList<T> caseTargets, int selectorSize,
+        bool selectorIsSigned, out LirBitTestPlan<T> plan)
+    {
+        plan = default;
+        var targets = new List<T>();
+        foreach (T caseTarget in caseTargets)
+        {
+            if (!targets.Contains(caseTarget))
+                targets.Add(caseTarget);
+        }
+        if (!TryGetSpan(target, caseValues, targets.Count, selectorSize, selectorIsSigned, out long[] normalized, out long minimum, out ulong range))
+            return false;
+
+        var masks = new ulong[targets.Count];
+        var counts = new int[targets.Count];
+        for (int i = 0; i < normalized.Length; i++)
+        {
+            int group = targets.IndexOf(caseTargets[i]);
+            masks[group] |= 1UL << (int)(normalized[i] - minimum);
+            counts[group]++;
+        }
+
+        int[] order = Enumerable.Range(0, targets.Count).OrderByDescending(group => counts[group]).ToArray();
+        plan = new LirBitTestPlan<T>(minimum, range, order.Select(group => (targets[group], masks[group])).ToImmutableArray());
+        return true;
+    }
+
+    private static bool TryGetSpan(TargetInfo target, IReadOnlyList<long> caseValues, int targetCount, int selectorSize, bool selectorIsSigned,
+        out long[] normalized, out long minimum, out ulong range)
+    {
+        normalized = [];
+        minimum = 0;
+        range = 0;
+        int wordBits = target.PointerSize * 8;
+        if (target.IsRegisterBytecode || selectorSize <= 0 || selectorSize > target.PointerSize || !IsBeneficial(caseValues.Count, targetCount))
+            return false;
+
+        normalized = LirSwitchLowering.Normalize(caseValues, selectorSize, selectorIsSigned, out minimum, out long maximum);
+        if (unchecked((ulong)maximum - (ulong)minimum) >= (ulong)wordBits)
+            return false;
+        if (minimum >= 0 && maximum < wordBits)
+            minimum = 0;
+        range = unchecked((ulong)maximum - (ulong)minimum);
+        return true;
+    }
+}
+
+internal static class LirSwitchLowering
+{
+    /// <summary>Reports whether a switch over these cases lowers to anything but a compare a case</summary>
+    public static bool AvoidsCompareChain(TargetInfo target, IReadOnlyList<long> caseValues, int targetCount, int selectorSize, bool selectorIsSigned)
+        => target.IsRegisterBytecode ||
+           LirBitTests.Fits(target, caseValues, targetCount, selectorSize, selectorIsSigned) ||
+           LirJumpTable.SupportsSelector(target, selectorSize) && LirJumpTable.IsDense(caseValues, selectorSize, selectorIsSigned);
+
+    public static long[] Normalize(IReadOnlyList<long> caseValues, int selectorSize, bool selectorIsSigned, out long minimum, out long maximum)
+    {
+        var normalized = new long[caseValues.Count];
+        for (int i = 0; i < normalized.Length; i++)
+            normalized[i] = Normalize(caseValues[i], selectorSize * 8, selectorIsSigned);
+
+        minimum = normalized.Length == 0 ? 0 : normalized.Min();
+        maximum = normalized.Length == 0 ? 0 : normalized.Max();
+        return normalized;
     }
 
     private static long Normalize(long value, int bits, bool signed)
@@ -1001,6 +1096,8 @@ public sealed class LirInstruction
     public string Operator { get; }
     /// <summary>Gets the tree code the instruction was selected from</summary>
     public GimpleTreeCode TreeCode { get; }
+    public VectorOperation VectorOperation { get; }
+    public VectorType? VectorType { get; }
     public GimpleConversionKind? ConversionKind { get; }
     public FunctionType? CallSignature { get; }
     public ImmutableArray<LirParallelCopy> ParallelCopies { get; }
@@ -1033,7 +1130,9 @@ public sealed class LirInstruction
         GimpleValue? sourceValue,
         GimpleStatementAnnotations? sourceInstruction,
         ValueNumber? valueNumber,
-        GimpleTreeCode treeCode = GimpleTreeCode.None)
+        GimpleTreeCode treeCode = GimpleTreeCode.None,
+        VectorOperation vectorOperation = default,
+        VectorType? vectorType = null)
     {
         if (ordinal < 0)
             throw new ArgumentOutOfRangeException(nameof(ordinal));
@@ -1045,6 +1144,8 @@ public sealed class LirInstruction
         Address = address;
         Operator = op ?? string.Empty;
         TreeCode = treeCode;
+        VectorOperation = vectorOperation;
+        VectorType = vectorType;
         ConversionKind = conversionKind;
         CallSignature = callSignature;
         ParallelCopies = parallelCopies.IsDefault ? ImmutableArray<LirParallelCopy>.Empty : parallelCopies;
@@ -1064,7 +1165,7 @@ public sealed class LirInstruction
     internal LirInstruction WithResult(LirVirtualRegister result)
         => new LirInstruction(Ordinal, Kind, result, Operands, Address, Operator, ConversionKind, CallSignature,
             ParallelCopies, SwitchCases, Target, TrueTarget, FalseTarget, SourceStatement, SourceValue,
-            SourceInstruction, ValueNumber, TreeCode);
+            SourceInstruction, ValueNumber, TreeCode, VectorOperation, VectorType);
 }
 
 public sealed class LirProblem
@@ -1246,6 +1347,7 @@ internal static class SoftFloat
 internal sealed class LirFunctionBuilder
 {
     private const int MaxRotatedLoopHeaderInstructions = 8;
+    private const int MaxForwarderSteps = 16;
     private const int MaxLoopValues = 4;
     private const int MaxHoistingLoopAnalysisWork = 100_000;
     private const int MaxSharedSymbolBases = 4;
@@ -1259,12 +1361,16 @@ internal sealed class LirFunctionBuilder
     private readonly HashSet<ControlFlowBlock> _absorbedSelectArms = new();
     private readonly HashSet<GimplePhi> _selectedPhis = new();
     private readonly Dictionary<GimpleStatementAnnotations, SelectPlan> _selectProducers = new();
+    private readonly Dictionary<(ControlFlowBlock Source, ControlFlowBlock Join), ControlFlowBlock?> _threadedJumps = new();
+    private readonly Dictionary<(ControlFlowBlock Source, ControlFlowBlock Join), ImmutableArray<GimplePhi>> _threadedPhis = new();
+    private ValueRangeTable? _threadingConstants;
     private readonly Dictionary<LirVirtualRegister, LirVirtualRegister> _widenedIndices = new();
     private readonly Dictionary<(LirVirtualRegister Base, long High), (LirVirtualRegister Register, ControlFlowBlock Block)> _displacedBases = new();
     private readonly Dictionary<Symbol, (LirVirtualRegister Register, ControlFlowBlock Block)> _symbolBases = new();
     private readonly HashSet<Symbol> _sharedSymbols = new();
     private readonly Dictionary<ControlFlowBlock, NaturalLoop?> _hoistingLoops = new();
     private readonly Dictionary<ControlFlowBlock, int> _loopDepths = new();
+    private readonly Dictionary<LirBlock, bool> _coldBlocks = new();
     private readonly Dictionary<(NaturalLoop Loop, CType Type, object Value), LirVirtualRegister> _loopConstants = new();
     private readonly Dictionary<NaturalLoop, int> _loopValueCounts = new();
     private readonly HashSet<LirBlock> _preheadersWithValues = new();
@@ -1303,6 +1409,9 @@ internal sealed class LirFunctionBuilder
     private readonly Dictionary<(ControlFlowBlock Source, ControlFlowBlock Target), List<LirParallelCopy>> _edgeCopies = new();
     private readonly Dictionary<LirBlock, List<LirInstruction>> _instructions = new();
     private readonly HashSet<GimpleName> _usedGimpleNames = new();
+    private readonly Dictionary<GimpleName, FoldedOffset> _foldedPointers = new();
+    private readonly Dictionary<GimpleName, FoldedOffset> _foldedIndices = new();
+    private readonly Dictionary<GimpleName, LirOperand> _materializedFolds = new();
     private readonly Dictionary<GimpleName, int> _gimpleUseCounts = new();
     private readonly HashSet<ControlFlowBlock> _reachableControlFlowBlocks = new();
     private readonly Dictionary<ControlFlowBlock, GimpleBlockAnnotations> _gimpleBlocksByControlFlowBlock = new();
@@ -1312,6 +1421,7 @@ internal sealed class LirFunctionBuilder
     private LirBlock? _currentBlock;
     private ControlFlowBlock? _currentGimpleBlock;
     private bool _selectPlansSealed;
+    private int _coldBlockStart;
 
     private LirFunctionBuilder(GimpleFunctionAnnotations function, LirOptions options, TargetInfo target)
     {
@@ -1356,6 +1466,7 @@ internal sealed class LirFunctionBuilder
             _wordPairs.Count == 0 ? _registers.ToImmutableArray() : _registers.Where(register => !_wordPairs.ContainsKey(register)).ToImmutableArray(),
             _stackSlots.ToImmutableArray(),
             _blocks.ToImmutableArray(),
+            _coldBlockStart,
             _problems.ToImmutableArray());
 
         return new LoweredLirFunction(function, _problems.ToImmutableArray());
@@ -1455,7 +1566,7 @@ internal sealed class LirFunctionBuilder
         {
             case GimpleGotoStatement gotoStatement:
                 if (_controlFlowFunction.TryGetBlock(gotoStatement.Target, out var gotoTarget) && gotoTarget is not null)
-                    yield return gotoTarget;
+                    yield return ThreadedTarget(block.ControlFlowBlock, gotoTarget) ?? gotoTarget;
                 yield break;
 
             case GimpleCondStatement conditional:
@@ -1491,6 +1602,89 @@ internal sealed class LirFunctionBuilder
             if (!edge.Target.IsExit)
                 yield return edge.Target;
         }
+    }
+
+    // A jump past a loop header would open a second entry into its loop
+    private ControlFlowBlock? ThreadedTarget(ControlFlowBlock source, ControlFlowBlock join)
+    {
+        if (_threadedJumps.TryGetValue((source, join), out ControlFlowBlock? cached))
+            return cached;
+
+        ControlFlowBlock? target = DecideThreadedTarget(source, join);
+        _threadedJumps.Add((source, join), target);
+        return target;
+    }
+
+    private ControlFlowBlock? DecideThreadedTarget(ControlFlowBlock source, ControlFlowBlock join)
+    {
+        if (ReferenceEquals(source, join) || !_gimpleBlocksByControlFlowBlock.TryGetValue(join, out GimpleBlockAnnotations? block) ||
+            block.Phis.Length == 0 || block.Statements.Length == 0 || block.Statements[^1].Statement is not GimpleCondStatement condition ||
+            IsLoopHeader(join) || GetSelectPlan(join) is not null)
+            return null;
+        foreach (GimplePhi phi in block.Phis)
+        {
+            if (_selectedPhis.Contains(phi))
+                return null;
+        }
+        for (int i = 0; i < block.Statements.Length - 1; i++)
+        {
+            if (!LaysOutNothing(block.Statements[i].Statement))
+                return null;
+        }
+
+        if (!TryGetThreadedConstant(block, condition.Lhs, source, out GimpleConstantValue left) ||
+            !TryGetThreadedConstant(block, condition.Rhs, source, out GimpleConstantValue right))
+            return null;
+        _threadingConstants ??= new ValueRangeTable(_target, assertions: null);
+        if (_threadingConstants.Evaluate(null, left, condition.Code, right) is not bool taken ||
+            !_controlFlowFunction.TryGetBlock(taken ? condition.WhenTrue : condition.WhenFalse, out ControlFlowBlock? target) || target is null ||
+            ReferenceEquals(target, join) || IsLoopHeader(target))
+            return null;
+
+        return target;
+    }
+
+    private bool LaysOutNothing(GimpleStatement statement)
+        => statement is GimpleNopStatement ||
+           statement is GimpleDeclarationStatement declaration && declaration.Symbol is Symbol symbol && _promotedSymbols.ContainsKey(symbol);
+
+    private bool TryGetThreadedConstant(GimpleBlockAnnotations join, GimpleValue value, ControlFlowBlock source, out GimpleConstantValue constant)
+    {
+        if (value is GimpleName name)
+        {
+            foreach (GimplePhi phi in join.Phis)
+            {
+                if (ReferenceEquals(phi.Result, name))
+                {
+                    value = FindPhiInput(phi, source) ?? (GimpleValue)name;
+                    break;
+                }
+            }
+        }
+
+        switch (value)
+        {
+            case GimpleConstantValue known:
+                constant = known;
+                return true;
+            case GimpleName input when !input.IsUndefined && _function.ValueNumbering.TryGetConstantValue(input, out object? number):
+                constant = new GimpleConstantValue(number, input.Type);
+                return true;
+            default:
+                constant = null!;
+                return false;
+        }
+    }
+
+    private static bool IsLoopHeader(ControlFlowBlock block)
+    {
+        foreach (ControlFlowBlock predecessor in block.UniquePredecessors)
+        {
+            if (predecessor.IsReachable && block.Dominates(predecessor))
+                return true;
+        }
+
+        return false;
     }
 
     private static bool TryGetSoleStatement(GimpleBlockAnnotations block, out GimpleStatementAnnotations terminator)
@@ -1928,6 +2122,7 @@ internal sealed class LirFunctionBuilder
 
     private void IndexUsedGimpleNames()
     {
+        var folds = new AddressFolds();
         foreach (var block in _function.Blocks)
         {
             if (_reachableControlFlowBlocks.Count != 0 && !_reachableControlFlowBlocks.Contains(block.ControlFlowBlock) &&
@@ -1952,7 +2147,262 @@ internal sealed class LirFunctionBuilder
                     if (use.Kind != GimpleUseKind.Memory && !use.Name.IsUndefined && use.Name.Variable.Kind != GimpleVariableKind.Memory)
                         RecordGimpleUse(use.Name);
                 }
+                folds.Collect(this, block.ControlFlowBlock, instruction);
             }
+        }
+
+        IndexThreadedPhiInputs();
+        folds.Resolve(this);
+    }
+
+    /// <summary>Offset arithmetic whose every use is an access in its own block, which addresses past the operands instead of through the sum</summary>
+    private readonly record struct FoldedOffset(GimpleName Base, GimpleName? Index, int Scale, long Displacement);
+
+    private sealed class AddressFolds
+    {
+        private readonly Dictionary<GimpleName, (ControlFlowBlock Block, FoldedOffset Offset)> _pointers = new();
+        private readonly Dictionary<GimpleName, (ControlFlowBlock Block, FoldedOffset Offset)> _indices = new();
+        private readonly Dictionary<(GimpleName Name, ControlFlowBlock Block), int> _pointerUses = new();
+        private readonly Dictionary<(GimpleName Name, ControlFlowBlock Block), int> _indexUses = new();
+        private readonly Dictionary<GimpleName, List<GimpleName>> _aliases = new();
+
+        public void Collect(LirFunctionBuilder builder, ControlFlowBlock block, GimpleStatementAnnotations instruction)
+        {
+            if (instruction.Statement is GimpleAssignStatement assign && builder.GetPrimaryDefinition(instruction) is GimpleDefinition definition &&
+                (instruction.Flags & GimpleStatementFlags.WritesMemory) == 0)
+                CollectDefinition(builder, block, assign, definition.Name, instruction);
+
+            bool intrinsic = instruction.Statement is GimpleCallStatement call && call.Function is GimpleSymbolValue callee &&
+                             builder._target.IsX86 && TargetRegisterInfo.IsInlineVectorIntrinsic(builder._target, callee.Symbol);
+            foreach (GimpleOperandInfo operand in instruction.Operands)
+            {
+                if (intrinsic && operand.Name is GimpleName argument && !operand.IsAddress && argument.Type.Type is PointerType)
+                    Count(_pointerUses, argument, block);
+                else
+                    Visit(operand, block);
+            }
+        }
+
+        private void Visit(GimpleOperandInfo node, ControlFlowBlock block)
+        {
+            switch (node.Original)
+            {
+                case GimpleIndirectExpression when node.Children.Length == 1:
+                    CountPointer(node.Children[0], block);
+                    return;
+                case GimpleMemberAccessExpression member when member.ThroughPointer && node.Children.Length == 1:
+                    CountPointer(node.Children[0], block);
+                    return;
+                case GimpleElementAccessExpression element when element.Expression.Type.Type is PointerType && node.Children.Length >= 1:
+                    CountPointer(node.Children[0], block);
+                    if (node.Children.Length == 2 && node.Children[1].Name is GimpleName index && !node.Children[1].IsAddress)
+                        Count(_indexUses, index, block);
+                    else if (node.Children.Length == 2)
+                        Visit(node.Children[1], block);
+                    return;
+                case GimpleElementAccessExpression when node.Children.Length == 2 && node.Children[1].Name is GimpleName arrayIndex && !node.Children[1].IsAddress:
+                    Visit(node.Children[0], block);
+                    Count(_indexUses, arrayIndex, block);
+                    return;
+            }
+            foreach (GimpleOperandInfo child in node.Children)
+                Visit(child, block);
+        }
+
+        private void CountPointer(GimpleOperandInfo pointer, ControlFlowBlock block)
+        {
+            if (pointer.Name is GimpleName name && !pointer.IsAddress)
+                Count(_pointerUses, name, block);
+            else
+                Visit(pointer, block);
+        }
+
+        private static void Count(Dictionary<(GimpleName, ControlFlowBlock), int> uses, GimpleName name, ControlFlowBlock block)
+        {
+            uses.TryGetValue((name, block), out int count);
+            uses[(name, block)] = count + 1;
+        }
+
+        private void CollectDefinition(LirFunctionBuilder builder, ControlFlowBlock block, GimpleAssignStatement assign, GimpleName name, GimpleStatementAnnotations instruction)
+        {
+            ImmutableArray<GimpleOperandInfo> operands = instruction.Operands;
+            if (name.Type.Type is PointerType && operands.Length == 1 && assign.Subcode is GimpleTreeCode.NopExpr or GimpleTreeCode.ConvertExpr &&
+                operands[0].Name is GimpleName source && !operands[0].IsAddress && source.Type.Type is PointerType)
+            {
+                _pointers[name] = (block, new FoldedOffset(source, null, 0, 0));
+                if (!_aliases.TryGetValue(source, out List<GimpleName>? aliases))
+                    _aliases[source] = aliases = [];
+                aliases.Add(name);
+                return;
+            }
+            if (operands.Length != 2 || assign.Subcode is not (GimpleTreeCode.PlusExpr or GimpleTreeCode.PointerPlusExpr or GimpleTreeCode.MinusExpr))
+                return;
+            bool subtract = assign.Subcode == GimpleTreeCode.MinusExpr;
+
+            if (name.Type.Type is PointerType)
+            {
+                int pointerSide = operands[0].Original.Type.Type is PointerType ? 0 : subtract ? -1 : 1;
+                if (pointerSide < 0 || operands[pointerSide].Name is not GimpleName pointer || operands[pointerSide].IsAddress || pointer.Type.Type is not PointerType pointerType)
+                    return;
+                GimpleOperandInfo offset = operands[1 - pointerSide];
+                int scale = Math.Max(1, builder._target.SizeOf(pointerType.PointeeType));
+                if (offset.Original is GimpleConstantValue constant && constant.Value is not string &&
+                    ScalarEvolution.TryGetInteger(constant.Value, out long elements) && GimpleTypes.IsIntegerLike(constant.Type))
+                {
+                    long displacement = (subtract ? -elements : elements) * scale;
+                    if (displacement is >= int.MinValue and <= int.MaxValue)
+                        _pointers[name] = (block, new FoldedOffset(pointer, null, scale, displacement));
+                }
+                else if (!subtract && offset.Name is GimpleName index && !offset.IsAddress && GimpleTypes.IsIntegerLike(index.Type))
+                    _pointers[name] = (block, new FoldedOffset(pointer, index, scale, 0));
+                return;
+            }
+
+            // An unsigned index narrower than a pointer wraps where the address does not, a signed one never overflows
+            if (!GimpleTypes.IsIntegerLike(name.Type) || !GimpleTypes.IsSigned(name.Type, builder._target) && builder._target.SizeOf(name.Type) < builder._target.PointerSize ||
+                operands[0].Name is not GimpleName value || operands[0].IsAddress || operands[1].Original is not GimpleConstantValue step || step.Value is string ||
+                !ScalarEvolution.TryGetInteger(step.Value, out long amount) || !ReferenceEquals(value.Type.Type, name.Type.Type))
+                return;
+            _indices[name] = (block, new FoldedOffset(value, null, 0, subtract ? -amount : amount));
+        }
+
+        public void Resolve(LirFunctionBuilder builder)
+        {
+            var accesses = new Dictionary<GimpleName, int>();
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                foreach ((GimpleName name, (ControlFlowBlock block, FoldedOffset offset)) in _pointers)
+                {
+                    if (builder._foldedPointers.ContainsKey(name) || !builder._gimpleUseCounts.TryGetValue(name, out int uses))
+                        continue;
+                    int direct = _pointerUses.GetValueOrDefault((name, block));
+                    int folded = direct;
+                    int reached = direct;
+                    if (_aliases.TryGetValue(name, out List<GimpleName>? aliases))
+                    {
+                        foreach (GimpleName alias in aliases)
+                        {
+                            if (!accesses.TryGetValue(alias, out int through) || _pointers[alias].Block != block)
+                                continue;
+                            folded++;
+                            reached += through;
+                        }
+                    }
+                    if (folded != uses || !Fits(builder, offset, reached))
+                        continue;
+                    builder._foldedPointers.Add(name, offset);
+                    accesses.Add(name, reached);
+                    changed = true;
+                }
+            }
+            foreach ((GimpleName name, (ControlFlowBlock block, FoldedOffset offset)) in _indices)
+            {
+                if (builder._gimpleUseCounts.TryGetValue(name, out int uses) && _indexUses.GetValueOrDefault((name, block)) == uses)
+                    builder._foldedIndices.Add(name, offset);
+            }
+            foreach (GimpleName name in builder._foldedPointers.Keys.Concat(builder._foldedIndices.Keys))
+                builder._usedGimpleNames.Remove(name);
+        }
+
+        // x86 carries base, scaled index and displacement in every access, elsewhere a sum shared by several accesses stays in a register
+        private static bool Fits(LirFunctionBuilder builder, FoldedOffset offset, int accesses)
+        {
+            if (offset.Scale == 0 || accesses == 1)
+                return true;
+            if (TargetRegisterInfo.IsX86(builder._target))
+                return offset.Index is null || TargetRegisterInfo.ScalesIndex(builder._target, offset.Scale);
+
+            return offset.Index is null && !builder._target.IsArm;
+        }
+    }
+
+    private LirAddress PointerTarget(LirBlock block, GimpleValue original, GimpleOperandInfo? rewritten, QualifiedType type)
+    {
+        GimpleName? name = rewritten is null ? original as GimpleName : rewritten.IsAddress ? null : rewritten.Name;
+        if (name is not null && _foldedPointers.TryGetValue(name, out FoldedOffset offset))
+            return ShareDisplacedBase(block, FoldedAddress(block, offset, type));
+
+        return LirAddress.Indirect(rewritten is null ? EmitValue(block, original) : EmitValue(block, rewritten), type);
+    }
+
+    private LirAddress FoldedAddress(LirBlock block, FoldedOffset offset, QualifiedType type)
+    {
+        LirAddress address = _foldedPointers.TryGetValue(offset.Base, out FoldedOffset inner)
+            ? FoldedAddress(block, inner, type)
+            : LirAddress.Indirect(GetOperand(offset.Base), type);
+        if (offset.Index is GimpleName index)
+        {
+            LirOperand? indexOperand = GetOperand(index);
+            if (_sharedAddressKeys.Contains(AddressIndexKey(index)!))
+                indexOperand = WidenAddressIndex(block, indexOperand);
+            address = LirAddress.Element(address, indexOperand, type, offset.Scale);
+        }
+        if (offset.Displacement != 0)
+            address = LirAddress.ForField(address, null, type, checked((int)offset.Displacement));
+
+        return address;
+    }
+
+    private LirOperand MaterializeFold(GimpleName name)
+    {
+        if (_materializedFolds.TryGetValue(name, out LirOperand? cached))
+            return cached;
+        LirBlock block = _currentBlock ?? throw new InvalidOperationException($"'{name}' was folded into its accesses outside a block.");
+        LirVirtualRegister result = NewVirtualRegister(name.Type, name, valueNumber: null);
+        if (_foldedPointers.TryGetValue(name, out FoldedOffset offset))
+        {
+            Emit(block, LirInstructionKind.AddressOf, result, ImmutableArray<LirOperand>.Empty, FoldedAddress(block, offset, ((PointerType)name.Type.Type).PointeeType),
+                op: string.Empty, conversionKind: null, callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null,
+                falseTarget: null, sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
+        }
+        else
+        {
+            FoldedOffset index = _foldedIndices[name];
+            Emit(block, LirInstructionKind.Binary, result, ImmutableArray.Create(GetOperand(index.Base), LirOperand.ImmediateValue(index.Displacement, name.Type)),
+                address: null, op: "+", conversionKind: null, callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null,
+                falseTarget: null, sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null, treeCode: GimpleTreeCode.PlusExpr);
+        }
+        LirOperand operand = LirOperand.ForRegister(result);
+        _materializedFolds[name] = operand;
+
+        return operand;
+    }
+
+    // Every jump settles its copied phis before any input counts as used, as an input may itself be a skipped phi
+    private void IndexThreadedPhiInputs()
+    {
+        var copied = new List<(ControlFlowBlock Source, GimplePhi Phi)>();
+        foreach (KeyValuePair<(ControlFlowBlock Source, ControlFlowBlock Join), ControlFlowBlock?> threaded in _threadedJumps)
+        {
+            (ControlFlowBlock source, ControlFlowBlock join) = threaded.Key;
+            if (threaded.Value is null || !_reachableControlFlowBlocks.Contains(source))
+                continue;
+
+            GimpleBlockAnnotations block = _gimpleBlocksByControlFlowBlock[join];
+            var condition = (GimpleCondStatement)block.Statements[^1].Statement;
+            bool tested = _reachableControlFlowBlocks.Contains(join);
+            ImmutableArray<GimplePhi>.Builder phis = ImmutableArray.CreateBuilder<GimplePhi>();
+            foreach (GimplePhi phi in block.Phis)
+            {
+                if (phi.Result.Variable.Kind == GimpleVariableKind.Memory || !_gimpleUseCounts.TryGetValue(phi.Result, out int uses))
+                    continue;
+                int testUses = !tested ? 0 : (ReferenceEquals(condition.Lhs, phi.Result) ? 1 : 0) + (ReferenceEquals(condition.Rhs, phi.Result) ? 1 : 0);
+                if (uses <= testUses)
+                    continue;
+                phis.Add(phi);
+                copied.Add((source, phi));
+            }
+
+            _threadedPhis.Add((source, join), phis.ToImmutable());
+        }
+
+        foreach ((ControlFlowBlock source, GimplePhi phi) in copied)
+        {
+            GimpleName input = RequirePhiInput(phi, source);
+            if (!input.IsUndefined)
+                RecordGimpleUse(input);
         }
     }
 
@@ -2167,7 +2617,9 @@ internal sealed class LirFunctionBuilder
                 continue;
             foreach (var instruction in gimpleBlock.Statements)
             {
-                if ((instruction.Flags & GimpleStatementFlags.ContainsCall) != 0)
+                if ((instruction.Flags & GimpleStatementFlags.ContainsCall) != 0 &&
+                    !(instruction.Statement is GimpleCallStatement call && call.Function is GimpleSymbolValue callee &&
+                      TargetRegisterInfo.IsInlineVectorIntrinsic(_target, callee.Symbol)))
                     return true;
             }
         }
@@ -2352,13 +2804,27 @@ internal sealed class LirFunctionBuilder
                 TranslateAssign(block, instruction, assign);
                 break;
 
+            case GimpleVectorStatement vector:
+                Emit(block, LirInstructionKind.Vector, vector.Result is null ? null : GetRegister(vector.Result),
+                    instruction.Operands.Select(operand => EmitValue(block, operand)).ToImmutableArray(),
+                    address: null, op: string.Empty, conversionKind: null, callSignature: null,
+                    parallelCopies: default, switchCases: default, target: null, trueTarget: null, falseTarget: null,
+                    sourceStatement: vector, sourceValue: null, sourceInstruction: instruction, valueNumber: null, treeCode: vector.Code,
+                    vectorOperation: vector.Operation, vectorType: vector.VectorType);
+                break;
+
             case GimpleCallStatement call:
                 TranslateCall(block, instruction, call);
                 break;
 
             case GimpleGotoStatement gotoStatement:
                 if (_controlFlowFunction.TryGetBlock(gotoStatement.Target, out var gotoTarget) && gotoTarget is not null)
-                    EmitJumpToControlFlowTarget(block, instruction.Block, gotoTarget, gotoStatement, instruction);
+                {
+                    if (ThreadedTarget(instruction.Block, gotoTarget) is ControlFlowBlock threaded)
+                        EmitThreadedJump(block, instruction.Block, gotoTarget, threaded, gotoStatement, instruction);
+                    else
+                        EmitJumpToControlFlowTarget(block, instruction.Block, gotoTarget, gotoStatement, instruction);
+                }
                 else
                     EmitJump(block, instruction.Block, gotoStatement.Target, gotoStatement);
                 break;
@@ -3038,7 +3504,84 @@ internal sealed class LirFunctionBuilder
         }
 
         var defaultTarget = ResolveTarget(instruction.Block, switchStatement.DefaultLabel, switchStatement);
+        if (TryEmitBitTests(block, instruction, switchStatement, value, cases, defaultTarget))
+            return;
         Emit(block, LirInstructionKind.Switch, null, ImmutableArray.Create(value), address: null, op: string.Empty, conversionKind: null, callSignature: null, parallelCopies: default, switchCases: cases.ToImmutable(), target: defaultTarget, trueTarget: null, falseTarget: null, sourceStatement: switchStatement, sourceValue: switchStatement.Expression, sourceInstruction: instruction, valueNumber: null);
+    }
+
+    private bool TryEmitBitTests(LirBlock block, GimpleStatementAnnotations instruction, GimpleSwitchStatement switchStatement, LirOperand selector,
+        ImmutableArray<LirSwitchCase>.Builder cases, LirBlock defaultTarget)
+    {
+        QualifiedType selectorType = switchStatement.Expression.Type;
+        int selectorSize = _target.SizeOf(selectorType);
+        var values = new long[cases.Count];
+        var targets = new LirBlock[cases.Count];
+        for (int i = 0; i < cases.Count; i++)
+        {
+            if (!ScalarEvolution.TryGetInteger(cases[i].Value.Immediate, out values[i]))
+                return false;
+            targets[i] = SkipForwarders(cases[i].Target);
+        }
+        if (!LirBitTests.TryPlan(_target, values, targets, selectorSize, GimpleTypes.IsSigned(selectorType, _target), out LirBitTestPlan<LirBlock> plan))
+            return false;
+
+        QualifiedType unsignedSelector = UnsignedOfSize(selectorSize);
+        QualifiedType word = plan.Range < (ulong)selectorSize * 8 ? unsignedSelector : UnsignedOfSize(_target.PointerSize);
+        LirOperand index = plan.Minimum == 0
+            ? EmitComposedInstruction(block, LirInstructionKind.Convert, unsignedSelector, ImmutableArray.Create(selector), GimpleTreeCode.NopExpr)
+            : EmitComposedInstruction(block, LirInstructionKind.Binary, unsignedSelector,
+                ImmutableArray.Create(selector, LirOperand.ImmediateValue(plan.Minimum, unsignedSelector)), GimpleTreeCode.MinusExpr);
+        bool covered = plan.Groups.Length == 1 && plan.Groups[0].Mask == ulong.MaxValue >> (63 - (int)plan.Range);
+        LirBlock test = covered ? plan.Groups[0].Target : NewBlock(block.Name + "_bit_test", block.SourceBlock, isEdgeSplit: false);
+        Emit(block, LirInstructionKind.Branch, null, ImmutableArray.Create(index, LirOperand.ImmediateValue(unchecked((long)plan.Range), unsignedSelector)),
+            address: null, op: GimpleOperators.Spelling(GimpleTreeCode.GtExpr), conversionKind: null, callSignature: null, parallelCopies: default,
+            switchCases: default, target: null, trueTarget: defaultTarget, falseTarget: test, sourceStatement: switchStatement,
+            sourceValue: switchStatement.Expression, sourceInstruction: instruction, valueNumber: null, treeCode: GimpleTreeCode.GtExpr);
+        if (covered)
+            return true;
+
+        // A shift reads only the low bits of its count, which the range check has bounded, so the index is not widened
+        LirOperand bit = EmitComposedInstruction(test, LirInstructionKind.Binary, word,
+            ImmutableArray.Create(LirOperand.ImmediateValue(1L, word), index), GimpleTreeCode.LshiftExpr);
+        for (int i = 0; i < plan.Groups.Length; i++)
+        {
+            (LirBlock target, ulong mask) = plan.Groups[i];
+            LirBlock next = i + 1 < plan.Groups.Length ? NewBlock(block.Name + "_bit_test", block.SourceBlock, isEdgeSplit: false) : defaultTarget;
+            LirOperand hit = EmitComposedInstruction(test, LirInstructionKind.Binary, word,
+                ImmutableArray.Create(bit, LirOperand.ImmediateValue(unchecked((long)mask), word)), GimpleTreeCode.BitAndExpr);
+            Emit(test, LirInstructionKind.Branch, null, ImmutableArray.Create(hit), address: null, op: string.Empty, conversionKind: null,
+                callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: target, falseTarget: next,
+                sourceStatement: switchStatement, sourceValue: switchStatement.Expression, sourceInstruction: instruction, valueNumber: null,
+                treeCode: GimpleTreeCode.NeExpr);
+            test = next;
+        }
+
+        return true;
+    }
+
+    // A preheader gets the loop's hoisted values after translation, so it is never skipped
+    private LirBlock SkipForwarders(LirBlock target)
+    {
+        if (target.IsEdgeSplit || target.SourceBlock is not ControlFlowBlock source)
+            return target;
+
+        ControlFlowBlock forwarded = source;
+        for (int steps = 0; steps < MaxForwarderSteps; steps++)
+        {
+            if (!_gimpleBlocksByControlFlowBlock.TryGetValue(forwarded, out GimpleBlockAnnotations? block) || block.Statements.Length == 0 ||
+                block.Statements[^1].Statement is not GimpleGotoStatement jump ||
+                !_controlFlowFunction.TryGetBlock(jump.Target, out ControlFlowBlock? next) || next is null || ReferenceEquals(next, forwarded) ||
+                IsLoopHeader(next) || _edgeCopies.ContainsKey((forwarded, next)) || ThreadedTarget(forwarded, next) is not null)
+                break;
+            for (int i = 0; i < block.Statements.Length - 1; i++)
+            {
+                if (block.Statements[i].Statement is not GimpleNopStatement)
+                    return GetBaseBlock(forwarded);
+            }
+            forwarded = next;
+        }
+
+        return GetBaseBlock(forwarded);
     }
 
     private void TranslateReturn(LirBlock block, GimpleStatementAnnotations instruction, GimpleReturnStatement returnStatement)
@@ -4222,6 +4765,7 @@ internal sealed class LirFunctionBuilder
         {
             operands.Add(TryEmitComposedArgument(block, call, i) ??
                 TryEmitArgumentInPlace(block, instruction, call, functionIndex + 1 + i, i) ??
+                TryEmitFoldedPointerArgument(block, instruction, functionIndex + 1 + i) ??
                 EmitCallOperand(block, instruction, functionIndex + 1 + i, call.Arguments[i]));
         }
 
@@ -4255,6 +4799,15 @@ internal sealed class LirFunctionBuilder
         }
 
         return TryEmitAggregateInPlace(block, instruction, operandIndex, argument, out var operand) ? operand : null;
+    }
+
+    private LirOperand? TryEmitFoldedPointerArgument(LirBlock block, GimpleStatementAnnotations instruction, int index)
+    {
+        if (!TryGetExpression(instruction, index, out GimpleOperandInfo expression) || expression.IsAddress || expression.Name is not GimpleName name ||
+            !_foldedPointers.TryGetValue(name, out FoldedOffset offset))
+            return null;
+
+        return LirOperand.ForAddress(ShareDisplacedBase(block, FoldedAddress(block, offset, ((PointerType)name.Type.Type).PointeeType)));
     }
 
     private LirOperand EmitCallOperand(LirBlock block, GimpleStatementAnnotations instruction, int index, GimpleValue original)
@@ -4427,12 +4980,7 @@ internal sealed class LirFunctionBuilder
                 return LirAddress.ForStackSlot(GetOrCreateStackSlot(temporary));
 
             case GimpleIndirectExpression indirect:
-                {
-                    var pointer = GetChild(expression, 0) is { } child
-                        ? EmitValue(block, child)
-                        : EmitValue(block, indirect.Address);
-                    return LirAddress.Indirect(pointer, indirect.Type);
-                }
+                return PointerTarget(block, indirect.Address, GetChild(expression, 0), indirect.Type);
 
             case GimpleElementAccessExpression elementAccess:
                 return EmitElementAddress(block, elementAccess, expression);
@@ -4459,8 +5007,7 @@ internal sealed class LirFunctionBuilder
         }
         else if (elementAccess.Expression.Type.Type is PointerType)
         {
-            var pointer = EmitPointerElementBaseValue(block, elementAccess.Expression, baseExpression);
-            baseAddress = LirAddress.Indirect(pointer, elementAccess.Type);
+            baseAddress = PointerTarget(block, elementAccess.Expression, baseExpression, elementAccess.Type);
         }
         else if (baseExpression is not null && baseExpression.IsAddress)
         {
@@ -4477,16 +5024,29 @@ internal sealed class LirFunctionBuilder
 
         LirOperand? index = null;
         GimpleOperandInfo? indexExpression = null;
+        GimpleName? indexName = null;
+        long steps = 0;
         if (elementAccess.Index is not null)
         {
             indexExpression = GetChild(expression, 1);
-            index = indexExpression is null ? EmitValue(block, elementAccess.Index) : EmitValue(block, indexExpression);
+            indexName = indexExpression is null ? elementAccess.Index as GimpleName : indexExpression.IsAddress ? null : indexExpression.Name;
+            if (indexName is not null && _foldedIndices.TryGetValue(indexName, out FoldedOffset folded))
+            {
+                indexName = folded.Base;
+                steps = folded.Displacement;
+                index = GetOperand(folded.Base);
+            }
+            else
+                index = indexExpression is null ? EmitValue(block, elementAccess.Index) : EmitValue(block, indexExpression);
         }
 
         var scale = _target.SizeOf(elementAccess.Type);
-        if (AddressIndexKey(indexExpression?.Name) is { } indexKey && _sharedAddressKeys.Contains(indexKey))
+        if (AddressIndexKey(indexName) is object indexKey && _sharedAddressKeys.Contains(indexKey))
             index = WidenAddressIndex(block, index);
-        return ShareDisplacedBase(block, LirAddress.Element(baseAddress, index, elementAccess.Type, scale));
+        LirAddress element = LirAddress.Element(baseAddress, index, elementAccess.Type, scale);
+        if (steps != 0)
+            element = LirAddress.ForField(element, null, elementAccess.Type, checked((int)(steps * scale)));
+        return ShareDisplacedBase(block, element);
     }
 
     // A displacement past what a memory operand carries is added to the base ahead of the access, once for the accesses near it
@@ -4685,7 +5245,7 @@ internal sealed class LirFunctionBuilder
             CountDisplacedKeys(child, counts);
     }
 
-    private static void CountStatementAddressKeys(GimpleStatement statement, Dictionary<object, int> counts)
+    private void CountStatementAddressKeys(GimpleStatement statement, Dictionary<object, int> counts)
     {
         switch (statement)
         {
@@ -4713,11 +5273,16 @@ internal sealed class LirFunctionBuilder
     }
 
     // An unrecognized node only hides accesses, which leaves the sharing out and changes nothing else
-    private static void CountValueAddressKeys(GimpleValue? value, Dictionary<object, int> counts)
+    private void CountValueAddressKeys(GimpleValue? value, Dictionary<object, int> counts)
     {
         switch (value)
         {
             case null:
+                return;
+            case GimpleName name when _foldedPointers.TryGetValue(name, out FoldedOffset folded):
+                CountValueAddressKeys(folded.Base, counts);
+                if (folded.Index is GimpleName foldedIndex)
+                    CountIndexKey(foldedIndex, counts);
                 return;
             case GimpleSymbolValue symbolValue:
                 counts.TryGetValue(symbolValue.Symbol, out var symbolCount);
@@ -4726,11 +5291,8 @@ internal sealed class LirFunctionBuilder
             case GimpleElementAccessExpression element:
                 CountValueAddressKeys(element.Expression, counts);
                 CountValueAddressKeys(element.Index, counts);
-                if (element.Index is GimpleName indexName && AddressIndexKey(indexName) is { } key)
-                {
-                    counts.TryGetValue(key, out var count);
-                    counts[key] = count + 1;
-                }
+                if (element.Index is GimpleName indexName)
+                    CountIndexKey(_foldedIndices.TryGetValue(indexName, out FoldedOffset steps) ? steps.Base : indexName, counts);
                 return;
             case GimpleMemberAccessExpression member:
                 CountValueAddressKeys(member.Expression, counts);
@@ -4755,6 +5317,13 @@ internal sealed class LirFunctionBuilder
                 CountValueAddressKeys(cast.Operand, counts);
                 return;
         }
+    }
+
+    private static void CountIndexKey(GimpleName index, Dictionary<object, int> counts)
+    {
+        object key = AddressIndexKey(index)!;
+        counts.TryGetValue(key, out int count);
+        counts[key] = count + 1;
     }
 
     private static object? AddressIndexKey(GimpleName? index)
@@ -4836,8 +5405,7 @@ internal sealed class LirFunctionBuilder
         LirAddress baseAddress;
         if (memberAccess.ThroughPointer)
         {
-            var pointer = baseExpression is null ? EmitValue(block, memberAccess.Expression) : EmitValue(block, baseExpression);
-            baseAddress = LirAddress.Indirect(pointer, memberAccess.Expression.Type);
+            baseAddress = PointerTarget(block, memberAccess.Expression, baseExpression, memberAccess.Expression.Type);
         }
         else if (baseExpression is not null && baseExpression.IsAddress)
         {
@@ -4941,6 +5509,42 @@ internal sealed class LirFunctionBuilder
 
         EmitEdgeCopies(block, source, target);
         EmitJumpToBlock(block, GetBaseBlock(target), statement, sourceInstruction);
+    }
+
+    // The skipped block's phis go first, the target's phis may read them
+    private void EmitThreadedJump(LirBlock block, ControlFlowBlock source, ControlFlowBlock join, ControlFlowBlock target,
+        GimpleStatement statement, GimpleStatementAnnotations sourceInstruction)
+    {
+        EmitPhiCopies(block, _threadedPhis[(source, join)], source);
+        if (_gimpleBlocksByControlFlowBlock.TryGetValue(target, out GimpleBlockAnnotations? targetBlock))
+        {
+            var targetPhis = new List<GimplePhi>(targetBlock.Phis.Length);
+            foreach (GimplePhi phi in targetBlock.Phis)
+            {
+                if (phi.Result.Variable.Kind != GimpleVariableKind.Memory && IsGimpleNameUsed(phi.Result) && !_selectedPhis.Contains(phi))
+                    targetPhis.Add(phi);
+            }
+            EmitPhiCopies(block, targetPhis, join);
+        }
+
+        EmitJumpToBlock(block, GetBaseBlock(target), statement, sourceInstruction);
+    }
+
+    private void EmitPhiCopies(LirBlock block, IReadOnlyList<GimplePhi> phis, ControlFlowBlock predecessor)
+    {
+        var copies = new List<LirParallelCopy>(phis.Count);
+        foreach (GimplePhi phi in phis)
+        {
+            LirVirtualRegister destination = GetRegister(phi.Result);
+            LirOperand source = GetOperand(RequirePhiInput(phi, predecessor));
+            if (!source.ReferencesSameRegister(destination))
+                copies.Add(new LirParallelCopy(destination, source));
+        }
+
+        if (copies.Count != 0)
+            Emit(block, LirInstructionKind.ParallelCopy, null, ImmutableArray<LirOperand>.Empty, address: null, op: string.Empty, conversionKind: null,
+                callSignature: null, parallelCopies: copies.ToImmutableArray(), switchCases: default, target: null, trueTarget: null, falseTarget: null,
+                sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
     }
 
     private void EmitJumpToBlock(
@@ -5126,6 +5730,7 @@ internal sealed class LirFunctionBuilder
 
     private void LayoutBlocks()
     {
+        _coldBlockStart = _blocks.Count;
         if (_blocks.Count <= 1)
             return;
 
@@ -5169,14 +5774,22 @@ internal sealed class LirFunctionBuilder
             }
 
             LirBlock? fallback = RotatedHeaderExit(current, placed);
+            if (fallback is not null && IsColdBlock(fallback) && !IsColdBlock(current))
+                fallback = null;
+            LirBlock? coldFallback = null;
             foreach (var block in original)
             {
                 if (fallback is not null)
                     break;
-                if (!placed.Contains(block))
+                if (placed.Contains(block))
+                    continue;
+                if (IsColdBlock(block))
+                    coldFallback ??= block;
+                else
                     fallback = block;
             }
 
+            fallback ??= coldFallback;
             if (fallback is null)
                 break;
             current = fallback;
@@ -5185,6 +5798,9 @@ internal sealed class LirFunctionBuilder
         RotateLoopHeaders(layout);
         _blocks.Clear();
         _blocks.AddRange(layout);
+        _coldBlockStart = _blocks.Count;
+        while (_coldBlockStart > 1 && IsColdBlock(_blocks[_coldBlockStart - 1]))
+            _coldBlockStart--;
     }
 
     // A loop laid out test first pays two taken branches an iteration, the conditional one at the top
@@ -5376,7 +5992,7 @@ internal sealed class LirFunctionBuilder
         HashSet<LirBlock> placed,
         Dictionary<LirBlock, int> predecessorCounts)
     {
-        if (target is null || placed.Contains(target))
+        if (target is null || placed.Contains(target) || IsColdBlock(target) && !IsColdBlock(source))
             return int.MinValue;
 
         var score = target.IsEdgeSplit ? 300 : 0;
@@ -5388,7 +6004,8 @@ internal sealed class LirFunctionBuilder
         if (sourceBlock is not null && targetBlock is not null)
         {
             var delta = targetBlock.Ordinal - sourceBlock.Ordinal;
-            if (delta == 1)
+            // A block of the same source that is no edge split continues lowering one statement, as a switch does
+            if (delta == 1 || delta == 0 && !target.IsEdgeSplit)
                 score += 500;
             else if (delta > 1)
                 score += Math.Max(0, 120 - delta);
@@ -5400,6 +6017,33 @@ internal sealed class LirFunctionBuilder
         if (LoopDepth(target) < LoopDepth(source))
             score -= 1000;
         return score;
+    }
+
+    private bool IsColdBlock(LirBlock block)
+    {
+        if (_coldBlocks.TryGetValue(block, out bool cold))
+            return cold;
+
+        var chain = new List<LirBlock>();
+        for (LirBlock current = block; ;)
+        {
+            if (_coldBlocks.TryGetValue(current, out cold))
+                break;
+            _coldBlocks[current] = false;
+            chain.Add(current);
+            LirInstruction? terminator = current.Instructions.Length == 0 ? null : current.Instructions[^1];
+            if (terminator is not null && terminator.Kind == LirInstructionKind.Jump && terminator.Target is LirBlock target)
+            {
+                current = target;
+                continue;
+            }
+            cold = terminator is not null && terminator.Kind == LirInstructionKind.Unreachable;
+            break;
+        }
+
+        foreach (LirBlock member in chain)
+            _coldBlocks[member] = cold;
+        return cold;
     }
 
     private int LoopDepth(LirBlock block)
@@ -5420,7 +6064,7 @@ internal sealed class LirFunctionBuilder
         HashSet<LirBlock> placed,
         Dictionary<LirBlock, int> predecessorCounts)
     {
-        if (target is null || placed.Contains(target))
+        if (target is null || placed.Contains(target) || IsColdBlock(target) && !IsColdBlock(source))
             return false;
         if (!predecessorCounts.TryGetValue(target, out var predecessors) || predecessors <= 1)
             return true;
@@ -5496,13 +6140,16 @@ internal sealed class LirFunctionBuilder
         GimpleValue? sourceValue,
         GimpleStatementAnnotations? sourceInstruction,
         ValueNumber? valueNumber,
-        GimpleTreeCode treeCode = GimpleTreeCode.None)
+        GimpleTreeCode treeCode = GimpleTreeCode.None,
+        VectorOperation vectorOperation = default,
+        VectorType? vectorType = null)
     {
-        if (kind is LirInstructionKind.Binary or LirInstructionKind.Branch or LirInstructionKind.Store or LirInstructionKind.Select && _hoistingLoops.Count != 0)
+        if ((kind is LirInstructionKind.Binary or LirInstructionKind.Branch or LirInstructionKind.Store or LirInstructionKind.Select ||
+             kind == LirInstructionKind.Call && operands.Length != 0 && TargetRegisterInfo.IsInlineVectorIntrinsic(_target, operands[0].Symbol)) && _hoistingLoops.Count != 0)
             operands = HoistLoopConstants(kind, op, operands);
 
         var pending = new PendingInstruction(kind, result, operands, address, op, conversionKind, callSignature, parallelCopies, switchCases,
-            target, trueTarget, falseTarget, sourceStatement, sourceValue, sourceInstruction, valueNumber, treeCode);
+            target, trueTarget, falseTarget, sourceStatement, sourceValue, sourceInstruction, valueNumber, treeCode, vectorOperation, vectorType);
         if (_splitsWideIntegers && TryEmitWordPairs(block, pending))
             return;
         EmitInstruction(block, pending);
@@ -5528,7 +6175,9 @@ internal sealed class LirFunctionBuilder
             pending.SourceValue,
             pending.SourceInstruction,
             pending.ValueNumber,
-            pending.TreeCode);
+            pending.TreeCode,
+            pending.VectorOperation,
+            pending.VectorType);
 
         if (!_instructions.TryGetValue(block, out var list))
         {
@@ -5556,7 +6205,9 @@ internal sealed class LirFunctionBuilder
         GimpleValue? SourceValue,
         GimpleStatementAnnotations? SourceInstruction,
         ValueNumber? ValueNumber,
-        GimpleTreeCode TreeCode);
+        GimpleTreeCode TreeCode,
+        VectorOperation VectorOperation,
+        VectorType? VectorType);
 
     private static QualifiedType LowWord => TypeCatalog.Instance.Builtin(BuiltinTypeKind.UnsignedInt);
 
@@ -6439,6 +7090,8 @@ internal sealed class LirFunctionBuilder
     {
         if (name.IsUndefined)
             return LirOperand.Undefined(name, name.Type);
+        if (_foldedPointers.ContainsKey(name) || _foldedIndices.ContainsKey(name))
+            return MaterializeFold(name);
 
         return LirOperand.ForRegister(GetRegister(name));
     }
@@ -6779,6 +7432,12 @@ public sealed class LirPrinter
         {
             case LirInstructionKind.Nop:
                 line += "nop";
+                break;
+
+            case LirInstructionKind.Vector:
+                line += (instruction.Result is null ? string.Empty : FormatResult(instruction) + " = ") + "vector." + instruction.VectorOperation +
+                    (instruction.TreeCode == GimpleTreeCode.None ? string.Empty : "." + GimpleOperators.Name(instruction.TreeCode)) +
+                    " " + string.Join(", ", instruction.Operands.Select(FormatOperand));
                 break;
 
             case LirInstructionKind.Parameter:

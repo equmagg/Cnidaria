@@ -54,6 +54,13 @@ internal static class TargetRegisterInfo
     public static bool HoistsLoopValues(TargetInfo target)
         => target.Architecture is TargetArchitectureKind.RiscV32 or TargetArchitectureKind.RiscV64;
 
+    // A vector intrinsic becomes instructions in place, it clobbers no registers the way a call does
+    public static bool IsInlineVectorIntrinsic(TargetInfo target, Symbol? symbol)
+        => target.IsRiscV ? IsRiscVVectorIntrinsic(symbol) : target.IsX86 && symbol is FunctionSymbol function && X86Intrinsics.IsIntrinsic(function.Name);
+
+    public static bool IsRiscVVectorIntrinsic(Symbol? symbol)
+        => symbol is FunctionSymbol function && function.Name.StartsWith("__riscv_v", StringComparison.Ordinal);
+
     public static bool MaterializesConstant(TargetInfo target, LirInstructionKind kind, string? op, ImmutableArray<LirOperand> operands, int index)
         => target.Architecture is TargetArchitectureKind.RiscV32 or TargetArchitectureKind.RiscV64 &&
            RiscVCodeGenerator.NeedsRegisterForConstant(target, kind, op, operands, index);

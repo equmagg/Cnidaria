@@ -35,6 +35,15 @@ public static class StandardHeaders
     internal static string SysTypesH { get; } = ReadEmbeddedText("include/sys/types.h");
     internal static string UnistdH { get; } = ReadEmbeddedText("include/unistd.h");
     internal static string RiscVVectorH { get; } = ReadEmbeddedText("include/riscv_vector.h");
+    internal static string XmmintrinH { get; } = ReadEmbeddedText("include/xmmintrin.h");
+    internal static string EmmintrinH { get; } = ReadEmbeddedText("include/emmintrin.h");
+    internal static string PmmintrinH { get; } = ReadEmbeddedText("include/pmmintrin.h");
+    internal static string TmmintrinH { get; } = ReadEmbeddedText("include/tmmintrin.h");
+    internal static string SmmintrinH { get; } = ReadEmbeddedText("include/smmintrin.h");
+    internal static string NmmintrinH { get; } = ReadEmbeddedText("include/nmmintrin.h");
+    internal static string WmmintrinH { get; } = ReadEmbeddedText("include/wmmintrin.h");
+    internal static string ImmintrinH { get; } = ReadEmbeddedText("include/immintrin.h");
+    internal static string X86intrinH { get; } = ReadEmbeddedText("include/x86intrin.h");
     internal static string DirentH { get; } = ReadEmbeddedText("include/dirent.h");
     internal static string SysWaitH { get; } = ReadEmbeddedText("include/sys/wait.h");
     internal static string SysUioH { get; } = ReadEmbeddedText("include/sys/uio.h");
@@ -85,6 +94,15 @@ public static class StandardHeaders
             new IncludeFile("sys/types.h", SysTypesH),
             new IncludeFile("unistd.h", UnistdH),
             new IncludeFile("riscv_vector.h", RiscVVectorH),
+            new IncludeFile("xmmintrin.h", XmmintrinH),
+            new IncludeFile("emmintrin.h", EmmintrinH),
+            new IncludeFile("pmmintrin.h", PmmintrinH),
+            new IncludeFile("tmmintrin.h", TmmintrinH),
+            new IncludeFile("smmintrin.h", SmmintrinH),
+            new IncludeFile("nmmintrin.h", NmmintrinH),
+            new IncludeFile("wmmintrin.h", WmmintrinH),
+            new IncludeFile("immintrin.h", ImmintrinH),
+            new IncludeFile("x86intrin.h", X86intrinH),
             new IncludeFile("dirent.h", DirentH),
             new IncludeFile("sys/wait.h", SysWaitH),
             new IncludeFile("sys/mman.h", SysMmanH),

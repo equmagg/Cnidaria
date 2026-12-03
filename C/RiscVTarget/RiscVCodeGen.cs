@@ -304,7 +304,7 @@ public sealed class RiscVCodeGenerator
 
         private static bool IsZero(LirOperand operand)
             => operand.Kind == LirOperandKind.Immediate && operand.Immediate is not string && !IsFloatType(operand.Type) &&
-               operand.Immediate is IConvertible convertible && convertible.ToDecimal(CultureInfo.InvariantCulture) == 0;
+               operand.Immediate is IConvertible && ConvertIntegerConstant(operand.Immediate) == 0;
 
         private static ScratchClass BranchNeeds(LirInstruction branch)
         {
@@ -357,6 +357,8 @@ public sealed class RiscVCodeGenerator
         {
             foreach (var instruction in block.Instructions)
             {
+                if (instruction.Kind == LirInstructionKind.Vector)
+                    return VectorScratchGroups;
                 if (!IsRiscVVectorIntrinsicCall(instruction))
                 {
                     if (VectorOperandNeedsMaterializing(instruction))
@@ -418,7 +420,7 @@ public sealed class RiscVCodeGenerator
     {
         foreach (var register in function.VirtualRegisters)
         {
-            if (register.Type.Type is RVVectorType { IsMask: true })
+            if (register.Type.Type is RVVectorType { IsMask: true } or VectorType { IsMask: true })
                 return true;
         }
 
@@ -826,11 +828,14 @@ public sealed class RiscVCodeGenerator
     private string CreateJumpTable(IReadOnlyList<string> targetLabels)
     {
         var label = CreateLocalLabel("jump_table");
-        var entrySize = _target.PointerSize;
-        var offset = _rodata.Align(entrySize);
-        _rodata.DefineSymbol(label, offset, targetLabels.Count * entrySize, RVObjectSymbolBinding.Local, _symbols);
-        foreach (var targetLabel in targetLabels)
-            EmitPointerRelocation(_rodata, targetLabel);
+        int offset = _rodata.Align(4);
+        _rodata.DefineSymbol(label, offset, targetLabels.Count * 4, RVObjectSymbolBinding.Local, _symbols);
+        for (int i = 0; i < targetLabels.Count; i++)
+        {
+            _rodata.AddRelocation(_rodata.ByteLength, targetLabels[i], i * 4, RVObjectRelocationKind.PcRelative32);
+            _rodata.EmitZero(4);
+            _text.Reference(targetLabels[i]);
+        }
         return label;
     }
 
@@ -896,7 +901,6 @@ public sealed class RiscVCodeGenerator
         _text.DefineLabel(label);
         context.EmitPrologue();
         context.EmitBlocks();
-        context.EmitSharedEpilogue();
         if (!_text.EndsWithoutFallthrough)
             context.EmitTrap();
         var size = _text.ByteLength - startOffset;
@@ -1017,6 +1021,8 @@ public sealed class RiscVCodeGenerator
                     "<=" or ">" => !FitsImmediate12(index == 1 ? value + 1 : value),
                     _ => false,
                 };
+            case LirInstructionKind.Call:
+                return IsRiscVVectorIntrinsicCall(operands) && IsVectorScalarRegisterOperand(operands, index, value);
             default:
                 return false;
         }
@@ -1081,17 +1087,31 @@ public sealed class RiscVCodeGenerator
         => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;
 
     private static bool IsRiscVVectorType(QualifiedType type)
-        => type.Type is RVVectorType;
+        => type.Type is RVVectorType or VectorType;
 
     private static bool IsRiscVVectorIntrinsicCall(LirInstruction instruction)
+        => instruction.Kind == LirInstructionKind.Call && IsRiscVVectorIntrinsicCall(instruction.Operands);
+
+    private static bool IsRiscVVectorIntrinsicCall(ImmutableArray<LirOperand> operands)
+        => operands.Length != 0 && operands[0].Kind == LirOperandKind.Symbol && TargetRegisterInfo.IsRiscVVectorIntrinsic(operands[0].Symbol);
+
+    // Only the scalar of a vx form, just before vl, goes through a register, and not where a twin carries the value in its instruction
+    private static bool IsVectorScalarRegisterOperand(ImmutableArray<LirOperand> operands, int index, long value)
     {
-        if (instruction.Kind != LirInstructionKind.Call || instruction.Operands.Length == 0)
+        string[] parts = ((FunctionSymbol)operands[0].Symbol!).Name.Substring("__riscv_".Length).Split('_');
+        return index == operands.Length - 2 && parts.Length > 2 && parts[1] is "vx" or "wx" && !VectorImmediateTwin(parts[0], parts[1], value, out _);
+    }
+
+    // A scalar that fits five bits rides in the instruction, signed for arithmetic and compares and unsigned for shift counts
+    private static bool VectorImmediateTwin(string mnemonic, string form, long value, out RVInstrKind twin)
+    {
+        twin = default;
+        bool count = mnemonic is "vsll" or "vsrl" or "vsra" or "vssrl" or "vssra" or "vnsrl" or "vnsra" or "vnclipu" or "vnclip" or "vslidedown" or "vrgather";
+        bool signed = mnemonic is "vadd" or "vrsub" or "vand" or "vor" or "vxor" or "vmseq" or "vmsne" or "vmsleu" or "vmsle" or "vmsgtu" or "vmsgt" or "vsaddu" or "vsadd";
+        if (count ? value is < 0 or > 31 : !signed || value is < -16 or > 15)
             return false;
 
-        var callee = instruction.Operands[0];
-        return callee.Kind == LirOperandKind.Symbol &&
-            callee.Symbol is FunctionSymbol function &&
-            function.Name.StartsWith("__riscv_v", StringComparison.Ordinal);
+        return RVEncodedInstructions.TryGetOpcode(mnemonic + (form == "vx" ? ".vi" : ".wi"), out twin);
     }
 
     /// <summary>Names the element width and length multiplier one vector operation runs at</summary>
@@ -1127,6 +1147,7 @@ public sealed class RiscVCodeGenerator
         public bool MaskAgnostic { get; }
 
         public static VectorPolicy Agnostic => new VectorPolicy(false, false, true, true);
+        public static VectorPolicy Undisturbed => new VectorPolicy(false, true, false, true);
 
         /// <summary>Strips a policy suffix; without one an operation is unmasked and both tail and mask are agnostic</summary>
         public static VectorPolicy Parse(ref string name)
@@ -1520,6 +1541,12 @@ public sealed class RiscVCodeGenerator
                 StoreRegister(FramePointer, Sp, _allocation.Frame.FrameBaseSaveOffset, _owner._target.PointerSize);
                 MoveRegister(FramePointer, Sp);
             }
+            if (_allocation.Frame.ScalableSlotCount != 0)
+            {
+                ScaleVectorBytes(GpScratch0, _allocation.Frame.ScalableSlotCount, GpScratch1);
+                Emit(RVInstruction.R(RVInstrKind.Sub, ToRegister(Sp), ToRegister(Sp), ToRegister(GpScratch0)));
+                AdjustStack(-_allocation.Frame.OutgoingArgumentAreaSize);
+            }
             SaveIncomingVarArgsPointer();
             SaveIncomingHiddenReturnBuffer();
         }
@@ -1530,6 +1557,8 @@ public sealed class RiscVCodeGenerator
             _currentInstructionPosition = 0;
             for (var blockIndex = 0; blockIndex < _function.Blocks.Length; blockIndex++)
             {
+                if (blockIndex == _function.ColdBlockStart)
+                    EmitSharedEpilogue();
                 var block = _function.Blocks[blockIndex];
                 if (_jumpOnlyBlocks.ContainsKey(block))
                 {
@@ -1557,6 +1586,8 @@ public sealed class RiscVCodeGenerator
                 }
             }
             _fallthroughBlock = null;
+            if (_function.ColdBlockStart >= _function.Blocks.Length)
+                EmitSharedEpilogue();
         }
 
         /// <summary>Marks the narrow values whose every use is a store or a bitcast that keeps only their own width</summary>
@@ -1800,7 +1831,8 @@ public sealed class RiscVCodeGenerator
 
         private LirBlock? NextEmittedBlock(int blockIndex)
         {
-            for (var index = blockIndex + 1; index < _function.Blocks.Length; index++)
+            int end = blockIndex < _function.ColdBlockStart ? _function.ColdBlockStart : _function.Blocks.Length;
+            for (int index = blockIndex + 1; index < end; index++)
             {
                 if (!_jumpOnlyBlocks.ContainsKey(_function.Blocks[index]))
                     return _function.Blocks[index];
@@ -1977,6 +2009,9 @@ public sealed class RiscVCodeGenerator
                     break;
                 case LirInstructionKind.Return:
                     EmitReturn(instruction);
+                    break;
+                case LirInstructionKind.Vector:
+                    EmitVector(instruction);
                     break;
                 case LirInstructionKind.ReturnBuffer:
                     EmitReturnBuffer(instruction);
@@ -3672,16 +3707,17 @@ public sealed class RiscVCodeGenerator
                     return true;
                 case "<<":
                 case ">>":
-                    var shiftBits = wordOp ? 32 : _owner._target.RegisterSize * 8;
-                    var shiftAmount = GetShiftImmediate(rightOperand, shiftBits);
                     // A shift takes no usual arithmetic conversions: only the left operand decides
-                    // whether the right shift is arithmetic
+                    // its width and whether the right shift is arithmetic
+                    var shiftWord = _owner._target.Is64Bit && SizeOf(instruction.Operands[0].Type) <= 4;
+                    var shiftBits = shiftWord ? 32 : _owner._target.RegisterSize * 8;
+                    var shiftAmount = GetShiftImmediate(rightOperand, shiftBits);
                     var shiftSigned = IsSignedIntegerType(instruction.Operands[0].Type);
                     var shiftOpcode = op == "<<"
-                        ? (wordOp ? RVInstrKind.Slliw : RVInstrKind.Slli)
+                        ? (shiftWord ? RVInstrKind.Slliw : RVInstrKind.Slli)
                         : shiftSigned
-                            ? (wordOp ? RVInstrKind.Sraiw : RVInstrKind.Srai)
-                            : (wordOp ? RVInstrKind.Srliw : RVInstrKind.Srli);
+                            ? (shiftWord ? RVInstrKind.Sraiw : RVInstrKind.Srai)
+                            : (shiftWord ? RVInstrKind.Srliw : RVInstrKind.Srli);
                     EmitShiftImmediate(shiftOpcode, dst, LoadOperand(leftOperand, GpScratch1), shiftAmount);
                     return true;
                 case "rotr":
@@ -3827,6 +3863,7 @@ public sealed class RiscVCodeGenerator
         {
             var signed = IsSignedIntegerType(instruction.Operands[0].Type) || IsSignedIntegerType(instruction.Operands[1].Type);
             var wordOp = _owner._target.Is64Bit && Math.Max(SizeOf(instruction.Operands[0].Type), SizeOf(instruction.Operands[1].Type)) <= 4;
+            var shiftWord = _owner._target.Is64Bit && SizeOf(instruction.Operands[0].Type) <= 4;
             switch (instruction.Operator)
             {
                 case "+": Emit(RVInstruction.R(wordOp ? RVInstrKind.Addw : RVInstrKind.Add, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
@@ -3843,12 +3880,12 @@ public sealed class RiscVCodeGenerator
                 case "&": Emit(RVInstruction.R(RVInstrKind.And, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
                 case "|": Emit(RVInstruction.R(RVInstrKind.Or, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
                 case "^": Emit(RVInstruction.R(RVInstrKind.Xor, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
-                case "<<": Emit(RVInstruction.R(wordOp ? RVInstrKind.Sllw : RVInstrKind.Sll, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
+                case "<<": Emit(RVInstruction.R(shiftWord ? RVInstrKind.Sllw : RVInstrKind.Sll, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
                 case ">>":
                     // Only the left operand decides whether the right shift is arithmetic
                     Emit(RVInstruction.R(IsSignedIntegerType(instruction.Operands[0].Type)
-                    ? (wordOp ? RVInstrKind.Sraw : RVInstrKind.Sra)
-                    : (wordOp ? RVInstrKind.Srlw : RVInstrKind.Srl), ToRegister(dst), ToRegister(left), ToRegister(right))); return;
+                    ? (shiftWord ? RVInstrKind.Sraw : RVInstrKind.Sra)
+                    : (shiftWord ? RVInstrKind.Srlw : RVInstrKind.Srl), ToRegister(dst), ToRegister(left), ToRegister(right))); return;
                 case "rotl":
                 case "rotr":
                     var rotateWord = _owner._target.Is64Bit && SizeOf(instruction.Operands[0].Type) <= 4;
@@ -4274,8 +4311,7 @@ public sealed class RiscVCodeGenerator
                     continue;
                 }
 
-                var size = Math.Min(SizeOfRegisterType(preservation.Register.Type), SizeOf(preservation.Register.Type));
-                StoreToMemory(preservation.PhysicalRegister, FrameBase, preservation.StackOffset, size);
+                StoreRegisterToFrame(preservation.PhysicalRegister, preservation.StackOffset, preservation.Register.Type);
             }
         }
 
@@ -4291,10 +4327,224 @@ public sealed class RiscVCodeGenerator
                     continue;
                 }
 
-                var size = Math.Min(SizeOfRegisterType(preservation.Register.Type), SizeOf(preservation.Register.Type));
-                LoadFromMemory(preservation.PhysicalRegister, FrameBase, preservation.StackOffset, size, IsCanonicallySignExtended(preservation.Register.Type));
+                LoadRegisterFromFrame(preservation.PhysicalRegister, preservation.StackOffset, preservation.Register.Type);
                 NormalizeScalarRegister(preservation.PhysicalRegister, preservation.Register.Type);
             }
+        }
+
+        private void EmitVector(LirInstruction instruction)
+        {
+            VectorType type = instruction.VectorType ?? throw Unsupported(instruction, "Vector operation requires a shape");
+            var shape = new VectorShape(type.ElementSize * 8, type.RegisterScaleLog2, GimpleTypes.IsFloating(type.ElementType));
+            // One policy throughout the loop lets loads and arithmetic share its length configuration
+            VectorPolicy policy = type.KeepsTail ? VectorPolicy.Undisturbed : VectorPolicy.Agnostic;
+            if (instruction.VectorOperation == VectorOperation.Store)
+            {
+                var address = LoadOperand(instruction.Operands[0], GpScratch0);
+                var source = LoadOperand(instruction.Operands[1], VecScratch0);
+                var length = LoadOperand(instruction.Operands[2], GpScratch1);
+                EmitVectorConfiguration(MachineRegister.X0, length, shape, policy);
+                Emit(RVInstruction.Vs(VectorStoreOpcode(shape.ElementWidth), ToVectorRegister(source), ToRegister(address)));
+                return;
+            }
+            LirVirtualRegister result = instruction.Result ?? throw Unsupported(instruction, "Vector operation requires a result");
+            if (instruction.VectorOperation == VectorOperation.Length)
+            {
+                var destination = GetWritableRegister(result, GpScratch0);
+                // x0 as the requested length of a register result asks for the maximum, and five bits of it fit the instruction
+                if (IsIntegerImmediate(instruction.Operands[0]) && ScalarEvolution.TryGetInteger(instruction.Operands[0].Immediate, out long requested) &&
+                    (requested == -1 || requested is >= 0 and <= 31))
+                {
+                    if (requested == -1)
+                        EmitVectorConfiguration(destination, MachineRegister.X0, shape, policy);
+                    else
+                        EmitImmediateVectorConfiguration(destination, (int)requested, shape, policy);
+                }
+                else
+                {
+                    EmitVectorConfiguration(destination, LoadOperand(instruction.Operands[0], GpScratch1), shape, policy);
+                }
+                StoreWritableRegisterIfSpilled(result, destination);
+                return;
+            }
+            if (instruction.VectorOperation == VectorOperation.Extract)
+            {
+                var source = LoadOperand(instruction.Operands[0], VecScratch0);
+                var index = LoadOperand(instruction.Operands[1], GpScratch0);
+                var length = LoadOperand(instruction.Operands[2], GpScratch1);
+                var lane = ToVectorRegister(VectorScratchAt(1));
+                EmitVectorConfiguration(MachineRegister.X0, length, shape, policy);
+                Emit(RVInstruction.Vx(RVInstrKind.VslidedownVx, lane, ToVectorRegister(source), ToRegister(index)));
+                var destination = GetWritableRegister(result, shape.IsFloating ? FpScratch0 : GpScratch0);
+                Emit(RVInstruction.Vx(shape.IsFloating ? RVInstrKind.VfmvFS : RVInstrKind.VmvXs,
+                    shape.IsFloating ? ToFloatRegister(destination) : ToRegister(destination), lane, RVRegister.X0));
+                if (!shape.IsFloating)
+                {
+                    SetIntegerRepresentation(destination, IntegerRepresentationFact.SignExtended(Math.Min(shape.ElementWidth, _owner._target.RegisterSize * 8)));
+                    NormalizeScalarRegister(destination, result.Type);
+                }
+                StoreWritableRegisterIfSpilled(result, destination);
+                return;
+            }
+            if (instruction.VectorOperation == VectorOperation.Reduce)
+            {
+                var source = LoadOperand(instruction.Operands[0], VecScratch0);
+                var seed = LoadOperand(instruction.Operands[1], GpScratch0);
+                var length = LoadOperand(instruction.Operands[2], GpScratch1);
+                var accumulator = ToVectorRegister(VectorScratchAt(1));
+                EmitVectorConfiguration(MachineRegister.X0, length, shape, policy);
+                Emit(RVInstruction.Vx(RVInstrKind.VmvSx, accumulator, RVRegister.V0, ToRegister(seed)));
+                RVInstrKind opcode = instruction.TreeCode switch
+                {
+                    GimpleTreeCode.PlusExpr => RVInstrKind.VredsumVs,
+                    GimpleTreeCode.BitAndExpr => RVInstrKind.VredandVs,
+                    GimpleTreeCode.BitIorExpr => RVInstrKind.VredorVs,
+                    GimpleTreeCode.BitXorExpr => RVInstrKind.VredxorVs,
+                    _ => throw Unsupported(instruction, "Unsupported vector reduction"),
+                };
+                Emit(RVInstruction.Vv(opcode, accumulator, ToVectorRegister(source), accumulator));
+                var destination = GetWritableRegister(result, GpScratch0);
+                Emit(RVInstruction.Vx(RVInstrKind.VmvXs, ToRegister(destination), accumulator, RVRegister.X0));
+                SetIntegerRepresentation(destination, IntegerRepresentationFact.SignExtended(Math.Min(shape.ElementWidth, _owner._target.RegisterSize * 8)));
+                NormalizeScalarRegister(destination, result.Type);
+                StoreWritableRegisterIfSpilled(result, destination);
+                return;
+            }
+            var dst = GetWritableRegister(result, VectorScratchAt(2));
+            switch (instruction.VectorOperation)
+            {
+                case VectorOperation.Load:
+                    var address = LoadOperand(instruction.Operands[0], GpScratch0);
+                    var loadLength = LoadOperand(instruction.Operands[1], GpScratch1);
+                    EmitVectorConfiguration(MachineRegister.X0, loadLength, shape, policy);
+                    Emit(RVInstruction.Vl(VectorLoadOpcode(shape.ElementWidth), ToVectorRegister(dst), ToRegister(address)));
+                    break;
+                case VectorOperation.Convert:
+                    var inputType = (VectorType)instruction.Operands[0].Type.Type;
+                    var input = LoadOperand(instruction.Operands[0], VecScratch0);
+                    var conversionLength = LoadOperand(instruction.Operands[1], GpScratch1);
+                    var converted = VectorScratchAt(2);
+                    if (type.IsMask || inputType.ElementSize == type.ElementSize)
+                    {
+                        MoveVectorRegister(dst, input);
+                        break;
+                    }
+                    if (inputType.ElementSize < type.ElementSize)
+                    {
+                        bool extendSigned = GimpleTypes.IsSigned(inputType.ElementType, _owner._target);
+                        RVInstrKind extend = (type.ElementSize / inputType.ElementSize, extendSigned) switch
+                        {
+                            (2, true) => RVInstrKind.VsextVf2, (2, false) => RVInstrKind.VzextVf2,
+                            (4, true) => RVInstrKind.VsextVf4, (4, false) => RVInstrKind.VzextVf4,
+                            (8, true) => RVInstrKind.VsextVf8, (8, false) => RVInstrKind.VzextVf8,
+                            _ => throw Unsupported(instruction, "Unsupported vector extension"),
+                        };
+                        EmitVectorConfiguration(MachineRegister.X0, conversionLength, shape, policy);
+                        Emit(RVInstruction.Vv(extend, ToVectorRegister(converted), ToVectorRegister(input), RVRegister.V0));
+                    }
+                    else
+                    {
+                        int scale = inputType.RegisterScaleLog2;
+                        for (int width = inputType.ElementSize / 2; width >= type.ElementSize; width /= 2)
+                        {
+                            EmitVectorConfiguration(MachineRegister.X0, conversionLength, new VectorShape(width * 8, --scale, false), policy);
+                            Emit(RVInstruction.Vi(RVInstrKind.VnsrlWi, ToVectorRegister(converted), ToVectorRegister(input), 0));
+                            input = converted;
+                        }
+                    }
+                    MoveVectorRegister(dst, converted);
+                    break;
+                case VectorOperation.MaskedLoad:
+                    var maskedAddress = LoadOperand(instruction.Operands[0], GpScratch0);
+                    MoveVectorRegister(MaskRegister, LoadOperand(instruction.Operands[1], MaskRegister));
+                    var maskedLength = LoadOperand(instruction.Operands[2], GpScratch1);
+                    EmitVectorConfiguration(MachineRegister.X0, maskedLength, shape, policy);
+                    Emit(RVInstruction.Vl(VectorLoadOpcode(shape.ElementWidth), ToVectorRegister(dst), ToRegister(maskedAddress), unmasked: false));
+                    break;
+                case VectorOperation.Compare:
+                    var compareLeft = LoadOperand(instruction.Operands[0], VecScratch0);
+                    var compareRight = LoadOperand(instruction.Operands[1], VectorScratchAt(1));
+                    var compareLength = LoadOperand(instruction.Operands[2], GpScratch1);
+                    GimpleTreeCode code = instruction.TreeCode;
+                    if (code is GimpleTreeCode.GtExpr or GimpleTreeCode.GeExpr)
+                        (compareLeft, compareRight) = (compareRight, compareLeft);
+                    bool signed = GimpleTypes.IsSigned(type.ElementType, _owner._target);
+                    RVInstrKind compare = code switch
+                    {
+                        GimpleTreeCode.EqExpr => shape.IsFloating ? RVInstrKind.VmfeqVv : RVInstrKind.VmseqVv,
+                        GimpleTreeCode.NeExpr => shape.IsFloating ? RVInstrKind.VmfneVv : RVInstrKind.VmsneVv,
+                        GimpleTreeCode.LtExpr or GimpleTreeCode.GtExpr => shape.IsFloating ? RVInstrKind.VmfltVv : signed ? RVInstrKind.VmsltVv : RVInstrKind.VmsltuVv,
+                        GimpleTreeCode.LeExpr or GimpleTreeCode.GeExpr => shape.IsFloating ? RVInstrKind.VmfleVv : signed ? RVInstrKind.VmsleVv : RVInstrKind.VmsleuVv,
+                        _ => throw Unsupported(instruction, "Unsupported vector comparison"),
+                    };
+                    EmitVectorConfiguration(MachineRegister.X0, compareLength, shape, policy);
+                    Emit(RVInstruction.Vv(compare, ToVectorRegister(dst), ToVectorRegister(compareLeft), ToVectorRegister(compareRight)));
+                    break;
+                case VectorOperation.Select:
+                    MoveVectorRegister(MaskRegister, LoadOperand(instruction.Operands[0], MaskRegister));
+                    var whenTrue = LoadOperand(instruction.Operands[1], VecScratch0);
+                    var whenFalse = LoadOperand(instruction.Operands[2], VectorScratchAt(1));
+                    var selectLength = LoadOperand(instruction.Operands[3], GpScratch1);
+                    EmitVectorConfiguration(MachineRegister.X0, selectLength, shape, policy);
+                    Emit(RVInstruction.Vv(RVInstrKind.VmergeVvm, ToVectorRegister(dst), ToVectorRegister(whenFalse), ToVectorRegister(whenTrue), unmasked: false));
+                    break;
+                case VectorOperation.Broadcast:
+                    var scalar = LoadOperand(instruction.Operands[0], shape.IsFloating ? FpScratch0 : GpScratch0);
+                    var broadcastLength = LoadOperand(instruction.Operands[1], GpScratch1);
+                    EmitVectorConfiguration(MachineRegister.X0, broadcastLength, shape, policy);
+                    Emit(RVInstruction.Vx(shape.IsFloating ? RVInstrKind.VfmvVF : RVInstrKind.VmvVx,
+                        ToVectorRegister(dst), RVRegister.V0, shape.IsFloating ? ToFloatRegister(scalar) : ToRegister(scalar)));
+                    break;
+                case VectorOperation.Binary:
+                    var left = LoadOperand(instruction.Operands[0], VecScratch0);
+                    var right = LoadOperand(instruction.Operands[1], VectorScratchAt(1));
+                    MachineRegister computed = dst;
+                    if (instruction.Operands.Length == 4)
+                    {
+                        // A reduction keeps earlier partial sums in lanes beyond this iteration's vl
+                        var passthrough = LoadOperand(instruction.Operands[3], VectorScratchAt(2));
+                        if (dst != passthrough && (dst == left || dst == right))
+                            computed = VectorScratchAt(2);
+                        MoveVectorRegister(computed, passthrough);
+                    }
+                    var binaryLength = LoadOperand(instruction.Operands[2], GpScratch1);
+                    EmitVectorConfiguration(MachineRegister.X0, binaryLength, shape, policy);
+                    RVInstrKind opcode = instruction.TreeCode switch
+                    {
+                        GimpleTreeCode.PlusExpr => shape.IsFloating ? RVInstrKind.VfaddVv : RVInstrKind.VaddVv,
+                        GimpleTreeCode.MinusExpr => shape.IsFloating ? RVInstrKind.VfsubVv : RVInstrKind.VsubVv,
+                        GimpleTreeCode.MultExpr => shape.IsFloating ? RVInstrKind.VfmulVv : RVInstrKind.VmulVv,
+                        GimpleTreeCode.BitAndExpr => RVInstrKind.VandVv,
+                        GimpleTreeCode.BitIorExpr => RVInstrKind.VorVv,
+                        GimpleTreeCode.BitXorExpr => RVInstrKind.VxorVv,
+                        _ => throw Unsupported(instruction, "Unsupported vector arithmetic"),
+                    };
+                    if (type.IsMask)
+                        opcode = instruction.TreeCode switch
+                        {
+                            GimpleTreeCode.BitAndExpr => RVInstrKind.VmandMm,
+                            GimpleTreeCode.BitIorExpr => RVInstrKind.VmorMm,
+                            GimpleTreeCode.BitXorExpr => RVInstrKind.VmxorMm,
+                            _ => throw Unsupported(instruction, "Unsupported mask arithmetic"),
+                        };
+                    Emit(RVInstruction.Vv(opcode, ToVectorRegister(computed), ToVectorRegister(left), ToVectorRegister(right)));
+                    MoveVectorRegister(dst, computed);
+                    break;
+                case VectorOperation.Unary:
+                    var source = LoadOperand(instruction.Operands[0], VecScratch0);
+                    var unaryLength = LoadOperand(instruction.Operands[1], GpScratch1);
+                    EmitVectorConfiguration(MachineRegister.X0, unaryLength, shape, policy);
+                    if (type.IsMask)
+                        Emit(RVInstruction.Vv(RVInstrKind.VmnandMm, ToVectorRegister(dst), ToVectorRegister(source), ToVectorRegister(source)));
+                    else if (instruction.TreeCode == GimpleTreeCode.BitNotExpr)
+                        Emit(RVInstruction.Vi(RVInstrKind.VxorVi, ToVectorRegister(dst), ToVectorRegister(source), -1));
+                    else
+                        Emit(RVInstruction.Vx(RVInstrKind.VrsubVx, ToVectorRegister(dst), ToVectorRegister(source), RVRegister.X0));
+                    break;
+                default:
+                    throw Unsupported(instruction, "Unsupported scalable vector operation");
+            }
+            StoreWritableRegisterIfSpilled(result, dst);
         }
 
         private bool TryEmitRiscVVectorIntrinsic(LirInstruction instruction)
@@ -4658,6 +4908,11 @@ public sealed class RiscVCodeGenerator
                 undisturbed = LoadOperand(instruction.Operands[index++], VecScratch0);
 
             var vs2 = LoadOperandOrVectorScratch(instruction.Operands[index++], 1);
+            if (form is "vx" or "wx" && TryGetVectorImmediateTwin(mnemonic, form, instruction.Operands[index], out RVInstrKind twin))
+            {
+                opcode = twin;
+                form = form == "vx" ? "vi" : "wi";
+            }
             MachineRegister second;
             if (form is "vv" or "vs" or "mm")
                 second = LoadOperandOrVectorScratch(instruction.Operands[index], 2);
@@ -4682,13 +4937,17 @@ public sealed class RiscVCodeGenerator
                 MoveVectorRegister(MaskRegister, mask);
 
             var group = VectorGroupOf(instruction.Result.Type);
-            var isolated = policy.KeepsDestination || RequiresIsolatedVectorDestination(mnemonic);
             var destination = GetWritableRegister(instruction.Result, VecScratch0);
+            var isolated = policy.KeepsDestination || RequiresIsolatedVectorDestination(mnemonic) &&
+                !MayCompareInto(mnemonic, policy, destination, vs2, form == "vv" ? second : MachineRegister.Invalid, configuration);
             var written = isolated ? VecScratch0 : destination;
             if (policy.KeepsDestination)
                 MoveVectorRegister(written, undisturbed, group);
 
-            EmitVectorConfiguration(MachineRegister.X0, vl, configuration, policy);
+            if (form == "mm")
+                EmitMaskConfiguration(vl, configuration, policy);
+            else
+                EmitVectorConfiguration(MachineRegister.X0, vl, configuration, policy);
             var unmasked = !policy.Masked;
             if (swapped)
                 Emit(RVInstruction.Vv(opcode, ToVectorRegister(written), ToVectorRegister(second), ToVectorRegister(vs2), unmasked));
@@ -5021,7 +5280,7 @@ public sealed class RiscVCodeGenerator
             if (form == "m" && mnemonic is "vcpop" or "vfirst")
             {
                 var counted = GetWritableRegister(instruction.Result, GpScratch0);
-                EmitVectorConfiguration(MachineRegister.X0, vl, shape, policy);
+                EmitMaskConfiguration(vl, shape, policy);
                 Emit(RVInstruction.Vx(opcode, ToRegister(counted), ToVectorRegister(source), RVRegister.X0, !policy.Masked));
                 NormalizeScalarRegister(counted, instruction.Result.Type);
                 StoreWritableRegisterIfSpilled(instruction.Result, counted);
@@ -5138,6 +5397,49 @@ public sealed class RiscVCodeGenerator
             Emit(RVInstruction.Vs(RVInstrKind.VsmV, ToVectorRegister(source), ToRegister(address)));
         }
 
+        private bool TryGetVectorImmediateTwin(string mnemonic, string form, LirOperand operand, out RVInstrKind twin)
+        {
+            twin = default;
+            return IsIntegerImmediate(operand) && VectorImmediateTwin(mnemonic, form, CanonicalImmediate(operand), out twin);
+        }
+
+        // A mask may land on the lowest register of a source group, never inside one
+        private static bool MayCompareInto(string mnemonic, VectorPolicy policy, MachineRegister destination, MachineRegister left, MachineRegister right,
+            VectorShape shape)
+        {
+            if (policy.Masked || !(mnemonic.StartsWith("vms", StringComparison.Ordinal) || mnemonic.StartsWith("vmf", StringComparison.Ordinal)))
+                return false;
+            int written = ToVectorRegister(destination) - RVRegister.V0;
+            foreach (MachineRegister source in new[] { left, right })
+            {
+                if (source == MachineRegister.Invalid)
+                    continue;
+                int first = ToVectorRegister(source) - RVRegister.V0;
+                if (written > first && written < first + shape.GroupRegisters)
+                    return false;
+            }
+
+            return true;
+        }
+
+        // A mask logical operation or count reads only vl, so a configuration of the same VLMAX serves whatever its element width
+        private void EmitMaskConfiguration(MachineRegister avl, VectorShape shape, VectorPolicy policy)
+        {
+            RVRegister length = ToRegister(avl);
+            int requested = VectorTypeImmediate(shape, policy);
+            if (!policy.Masked && _vectorConfigType >= 0 && (length == _vectorConfigLength || length == _vectorConfigResult) &&
+                LengthRatioLog2(_vectorConfigType) == LengthRatioLog2(requested))
+                return;
+
+            EmitVectorConfiguration(MachineRegister.X0, avl, shape, policy);
+        }
+
+        private static int LengthRatioLog2(int vectorType)
+        {
+            int multiplier = vectorType & 7;
+            return 3 + ((vectorType >> 3) & 7) - (multiplier >= 4 ? multiplier - 8 : multiplier);
+        }
+
         /// <summary>An operation whose destination is not shaped like its sources may not overlap them</summary>
         private static bool RequiresIsolatedVectorDestination(string mnemonic)
         {
@@ -5176,6 +5478,8 @@ public sealed class RiscVCodeGenerator
 
         private MachineRegister LoadVectorIntegerScalarOperand(LirOperand operand, MachineRegister scratch, LirInstruction instruction)
         {
+            if (IsIntegerImmediate(operand) && CanonicalImmediate(operand) == 0)
+                return MachineRegister.X0;
             if (IsRv32WideInteger(operand.Type))
             {
                 LoadWideIntegerLowWord(operand, scratch, instruction);
@@ -5254,7 +5558,7 @@ public sealed class RiscVCodeGenerator
             var length = ToRegister(avl);
             if (vectorType == _vectorConfigType &&
                 (result == RVRegister.X0
-                    ? length == _vectorConfigLength || length == _vectorConfigResult
+                    ? length == RVRegister.X0 || length == _vectorConfigLength || length == _vectorConfigResult
                     : result == _vectorConfigResult && length == _vectorConfigLength))
             {
                 return;
@@ -5263,6 +5567,15 @@ public sealed class RiscVCodeGenerator
             Emit(RVInstruction.Vsetvli(result, length, vectorType));
             _vectorConfigType = vectorType;
             _vectorConfigLength = length;
+            _vectorConfigResult = result;
+        }
+
+        private void EmitImmediateVectorConfiguration(MachineRegister destination, int length, VectorShape shape, VectorPolicy policy)
+        {
+            RVRegister result = ToRegister(destination);
+            Emit(RVInstruction.Vsetivli(result, length, VectorTypeImmediate(shape, policy)));
+            _vectorConfigType = VectorTypeImmediate(shape, policy);
+            _vectorConfigLength = RVRegister.Invalid;
             _vectorConfigResult = result;
         }
 
@@ -5901,8 +6214,7 @@ public sealed class RiscVCodeGenerator
 
         private bool TryEmitSwitchTable(LirInstruction instruction, int size)
         {
-            // A narrower selector would leave the bits above it undefined in the index register
-            if (size < 4)
+            if (!LirJumpTable.SupportsSelector(_owner._target, size))
                 return false;
 
             var values = new long[instruction.SwitchCases.Length];
@@ -5942,22 +6254,18 @@ public sealed class RiscVCodeGenerator
             LoadImmediate(GpScratch1, plan.Targets.Length);
             EmitBranch(RVInstrKind.Bgeu, index, GpScratch1, LabelOf(instruction.Target));
 
-            var entryShift = _owner._target.PointerSize == 8 ? 3 : 2;
             MaterializeSymbolAddress(_owner.CreateJumpTable(targetLabels), GpScratch1);
             if (_owner._machineTarget.HasB)
             {
-                Emit(RVInstruction.R(entryShift == 3 ? RVInstrKind.Sh3Add : RVInstrKind.Sh2Add, ToRegister(GpScratch1), ToRegister(index), ToRegister(GpScratch1)));
+                Emit(RVInstruction.R(RVInstrKind.Sh2Add, ToRegister(GpScratch2), ToRegister(index), ToRegister(GpScratch1)));
             }
             else
             {
-                Emit(RVInstruction.I(RVInstrKind.Slli, ToRegister(GpScratch2), ToRegister(index), entryShift));
-                Emit(RVInstruction.R(RVInstrKind.Add, ToRegister(GpScratch1), ToRegister(GpScratch1), ToRegister(GpScratch2)));
+                Emit(RVInstruction.I(RVInstrKind.Slli, ToRegister(GpScratch2), ToRegister(index), 2));
+                Emit(RVInstruction.R(RVInstrKind.Add, ToRegister(GpScratch2), ToRegister(GpScratch1), ToRegister(GpScratch2)));
             }
-            Emit(RVInstruction.I(
-                _owner._target.PointerSize == 8 ? RVInstrKind.Ld : RVInstrKind.Lw,
-                ToRegister(GpScratch2),
-                ToRegister(GpScratch1),
-                0));
+            Emit(RVInstruction.I(RVInstrKind.Lw, ToRegister(GpScratch2), ToRegister(GpScratch2), 0));
+            Emit(RVInstruction.R(RVInstrKind.Add, ToRegister(GpScratch2), ToRegister(GpScratch2), ToRegister(GpScratch1)));
             Emit(RVInstruction.I(RVInstrKind.Jalr, RVRegister.X0, ToRegister(GpScratch2), 0));
             SetIntegerRepresentation(GpScratch2, IntegerRepresentationFact.Unknown);
             return true;
@@ -6134,14 +6442,20 @@ public sealed class RiscVCodeGenerator
                 return;
             }
 
-            if (_allocation.Frame.ParallelCopyTempSize == 0)
+            if (_allocation.Frame.ParallelCopyTempSize == 0 && _allocation.Frame.ScalableCopySlotCount == 0)
                 throw Unsupported(instruction, "Parallel copy requires a temporary frame area.");
 
             var tempOffset = _allocation.Frame.ParallelCopyTempOffset;
             var tempCursor = 0;
+            int scalableCursor = _allocation.Frame.ScalableSpillCount;
             foreach (var copy in copies)
             {
-                if (RequiresBlockCopyStorage(copy.Destination.Type))
+                if (copy.Destination.Type.Type is VectorType { IsScalable: true })
+                {
+                    var source = LoadOperand(copy.Source, VecScratch0);
+                    StoreRegisterToFrame(source, StackFrameMap.ScalableOffset(scalableCursor++), copy.Destination.Type);
+                }
+                else if (RequiresBlockCopyStorage(copy.Destination.Type))
                 {
                     var sourceAddress = IsAggregateType(copy.Destination.Type)
                         ? MaterializeAnyStorageAddress(copy.Source, GpScratch0, instruction)
@@ -6159,9 +6473,16 @@ public sealed class RiscVCodeGenerator
             }
 
             tempCursor = 0;
+            scalableCursor = _allocation.Frame.ScalableSpillCount;
             foreach (var copy in copies)
             {
-                if (RequiresBlockCopyStorage(copy.Destination.Type))
+                if (copy.Destination.Type.Type is VectorType { IsScalable: true })
+                {
+                    var destination = GetWritableRegister(copy.Destination, VecScratch0);
+                    LoadRegisterFromFrame(destination, StackFrameMap.ScalableOffset(scalableCursor++), copy.Destination.Type);
+                    StoreWritableRegisterIfSpilled(copy.Destination, destination);
+                }
+                else if (RequiresBlockCopyStorage(copy.Destination.Type))
                 {
                     var dest = MaterializeVirtualRegisterStorageAddress(copy.Destination, GpScratch0);
                     AddImmediate(GpScratch1, FrameBase, tempOffset + tempCursor);
@@ -6422,8 +6743,7 @@ public sealed class RiscVCodeGenerator
                         preferred = VecScratch0;
                     else if (UsesHardwareFloating(register.Type) && !IsFloatRegister(preferred))
                         preferred = FpScratch0;
-                    var size = Math.Min(SizeOfRegisterType(register.Type), SizeOf(register.Type));
-                    LoadFromMemory(preferred, FrameBase, preservation.StackOffset, size, IsCanonicallySignExtended(register.Type));
+                    LoadRegisterFromFrame(preferred, preservation.StackOffset, register.Type);
                     NormalizeScalarRegister(preferred, register.Type);
                     return preferred;
                 }
@@ -6437,7 +6757,7 @@ public sealed class RiscVCodeGenerator
                 preferred = VecScratch0;
             else if (UsesHardwareFloating(register.Type) && !IsFloatRegister(preferred))
                 preferred = FpScratch0;
-            LoadFromMemory(preferred, FrameBase, alloc.StackOffset, SizeOfRegisterType(register.Type), IsCanonicallySignExtended(register.Type));
+            LoadRegisterFromFrame(preferred, alloc.StackOffset, register.Type);
             NormalizeScalarRegister(preferred, register.Type);
             return preferred;
         }
@@ -6461,7 +6781,7 @@ public sealed class RiscVCodeGenerator
             var alloc = _allocation[register];
             if (!alloc.IsSpilled)
                 return;
-            StoreToMemory(source, FrameBase, alloc.StackOffset, Math.Min(SizeOfRegisterType(register.Type), SizeOf(register.Type)));
+            StoreRegisterToFrame(source, alloc.StackOffset, register.Type);
         }
 
         private MachineRegister MaterializeVirtualRegisterStorageAddress(LirVirtualRegister register, MachineRegister destination)
@@ -7116,6 +7436,40 @@ public sealed class RiscVCodeGenerator
             EmitMemory(opcode, source, baseRegister, offset, isStore: true);
         }
 
+        // vlenb is VLEN/8, whole-register accesses neither read nor change vl or vtype
+        private void ScaleVectorBytes(MachineRegister destination, int count, MachineRegister scratch)
+        {
+            Emit(RVInstruction.I(RVInstrKind.Csrrs, ToRegister(destination), RVRegister.X0, (int)RVCsr.VLenB));
+            ScaleIndex(destination, destination, count, scratch);
+        }
+
+        private MachineRegister ScalableSlotAddress(int offset)
+        {
+            int index = StackFrameMap.ScalableIndex(offset);
+            if (index < 0 || index >= _allocation.Frame.ScalableSlotCount)
+                throw new InvalidOperationException("Invalid scalable frame slot");
+            ScaleVectorBytes(GpScratch3, index + 1, GpScratch4);
+            Emit(RVInstruction.R(RVInstrKind.Sub, ToRegister(GpScratch3), ToRegister(FramePointer), ToRegister(GpScratch3)));
+
+            return GpScratch3;
+        }
+
+        private void LoadRegisterFromFrame(MachineRegister destination, int offset, QualifiedType type)
+        {
+            if (type.Type is VectorType { IsScalable: true })
+                Emit(RVInstruction.Vl(RVInstrKind.Vl1re8V, ToVectorRegister(destination), ToRegister(ScalableSlotAddress(offset))));
+            else
+                LoadFromMemory(destination, FrameBase, offset, Math.Min(SizeOfRegisterType(type), SizeOf(type)), IsCanonicallySignExtended(type));
+        }
+
+        private void StoreRegisterToFrame(MachineRegister source, int offset, QualifiedType type)
+        {
+            if (type.Type is VectorType { IsScalable: true })
+                Emit(RVInstruction.Vs(RVInstrKind.Vs1rV, ToVectorRegister(source), ToRegister(ScalableSlotAddress(offset))));
+            else
+                StoreToMemory(source, FrameBase, offset, Math.Min(SizeOfRegisterType(type), SizeOf(type)));
+        }
+
         private void LoadVectorFromMemory(MachineRegister destination, MachineRegister baseRegister, int offset, int size)
         {
             var shape = ByteVectorShape(VectorSpillGroup(size), destination, destination);
@@ -7582,9 +7936,15 @@ public sealed class RiscVCodeGenerator
                 return;
             }
 
-            var shape = ByteVectorShape(groupRegisters, destination, source);
-            EmitVectorMaxConfiguration(shape);
-            Emit(RVInstruction.Vx(RVInstrKind.VaddVx, ToVectorRegister(destination), ToVectorRegister(source), RVRegister.X0));
+            RVInstrKind opcode = groupRegisters switch
+            {
+                1 => RVInstrKind.Vmv1rV,
+                2 => RVInstrKind.Vmv2rV,
+                4 => RVInstrKind.Vmv4rV,
+                8 => RVInstrKind.Vmv8rV,
+                _ => throw new InvalidOperationException("Invalid vector register group"),
+            };
+            Emit(RVInstruction.Vv(opcode, ToVectorRegister(destination), ToVectorRegister(source), RVRegister.V0));
         }
 
         private void ZeroVectorRegister(MachineRegister destination, int groupRegisters = 1)
@@ -7839,10 +8199,12 @@ public sealed class RiscVCodeGenerator
                 return;
             }
 
-            if (RVRegisters.IsInteger(instruction.Rd) && instruction.Rd != RVRegister.X0 &&
-                (instruction.Rd == _vectorConfigLength || instruction.Rd == _vectorConfigResult))
+            if (RVRegisters.IsInteger(instruction.Rd) && instruction.Rd != RVRegister.X0)
             {
-                ClearVectorConfiguration();
+                if (instruction.Rd == _vectorConfigLength)
+                    _vectorConfigLength = RVRegister.Invalid;
+                if (instruction.Rd == _vectorConfigResult)
+                    _vectorConfigResult = RVRegister.Invalid;
             }
         }
 

@@ -132,27 +132,39 @@ internal sealed class LinearScanRegisterAllocator
     private readonly Dictionary<MachineRegister, List<LiveInterval>> _registerOccupants = new();
     private readonly Dictionary<LirInstruction, ParallelCopyCycleRegisters> _parallelCopyCycleRegisters = new();
     private readonly HashSet<LirInstruction> _conservativeAsmSites;
+    private readonly bool _reserveFrameBase;
     private bool _hasRegisterGroups;
     private ImmutableArray<MachineRegister> _generalRegisters;
 
-    private LinearScanRegisterAllocator(LirFunction function, TargetInfo target, LSRAOptions? options, IScratchNeeds? scratchNeeds, HashSet<LirInstruction> conservativeAsmSites)
+    private LinearScanRegisterAllocator(LirFunction function, TargetInfo target, LSRAOptions? options, IScratchNeeds? scratchNeeds, HashSet<LirInstruction> conservativeAsmSites, bool reserveFrameBase)
     {
         _function = function ?? throw new ArgumentNullException(nameof(function));
         _target = target ?? TargetInfo.Default;
         _options = options ?? LSRAOptions.ForTarget(_target);
         _scratchNeeds = scratchNeeds;
         _conservativeAsmSites = conservativeAsmSites;
+        _reserveFrameBase = reserveFrameBase;
     }
 
     public static AllocationResult Allocate(LirFunction function, TargetInfo? target = null, LSRAOptions? options = null,
         IScratchNeeds? scratchNeeds = null)
     {
         var conservativeAsmSites = new HashSet<LirInstruction>();
+        bool reserveFrameBase = HasDynamicStack(function);
         while (true)
         {
-            AllocationResult? result = new LinearScanRegisterAllocator(function, target ?? TargetInfo.Default, options, scratchNeeds, conservativeAsmSites).Allocate();
-            if (result is not null)
-                return result;
+            var allocator = new LinearScanRegisterAllocator(function, target ?? TargetInfo.Default, options, scratchNeeds, conservativeAsmSites, reserveFrameBase);
+            AllocationResult? result = allocator.Allocate();
+            if (result is null)
+                continue;
+            // Scalable values need a frame base only when spills or a copy cycle actually use dynamic storage
+            if (!reserveFrameBase && result.Frame.HasDynamicStack &&
+                allocator._generalRegisters.Contains(TargetRegisterInfo.FrameBaseRegister(allocator._target)))
+            {
+                reserveFrameBase = true;
+                continue;
+            }
+            return result;
         }
     }
 
@@ -173,7 +185,8 @@ internal sealed class LinearScanRegisterAllocator
         _sameBitsSources.Clear();
         _definingInstructions.Clear();
         _generalRegisters = _options.GeneralRegisters;
-        if (HasDynamicStack(_function) && TargetRegisterInfo.FrameBaseRegister(_target) is var frameBase && frameBase != MachineRegister.Invalid)
+        if (_reserveFrameBase &&
+            TargetRegisterInfo.FrameBaseRegister(_target) is var frameBase && frameBase != MachineRegister.Invalid)
             _generalRegisters = _generalRegisters.Remove(frameBase);
         BuildIncomingParameterRegisters();
         var intervals = BuildIntervals();
@@ -364,7 +377,7 @@ internal sealed class LinearScanRegisterAllocator
                 var pos = position;
                 position += 2;
                 RecordInstructionClobbers(instruction, previous, pos);
-                if (instruction.Kind == LirInstructionKind.Call && !IsRiscVVectorIntrinsicCall(instruction))
+                if (instruction.Kind == LirInstructionKind.Call && !IsInlineIntrinsicCall(instruction))
                 {
                     _callPositions.Add(pos);
                     RecordCallArgumentTargets(instruction, pos);
@@ -714,7 +727,7 @@ internal sealed class LinearScanRegisterAllocator
     // Mirrors RequiresBlockCopyStorage in the x86 code generator
     private bool IsX86BlockCopyStorage(QualifiedType type)
         => type.Type.Kind is TypeKind.Struct or TypeKind.Union or TypeKind.Array ||
-           (type.Type.Kind is not (TypeKind.Pointer or TypeKind.Function) &&
+           (type.Type.Kind is not (TypeKind.Pointer or TypeKind.Function or TypeKind.Vector) &&
             Math.Max(1, _target.SizeOf(type)) > Math.Max(1, _target.RegisterSize));
 
     private void RecordCallArgumentTargets(LirInstruction instruction, int position)
@@ -804,7 +817,7 @@ internal sealed class LinearScanRegisterAllocator
             }
         }
 
-        if (instruction.Kind == LirInstructionKind.Call && !IsRiscVVectorIntrinsicCall(instruction) && instruction.Result is not null)
+        if (instruction.Kind == LirInstructionKind.Call && !IsInlineIntrinsicCall(instruction) && instruction.Result is not null)
         {
             var value = CAbi.ClassifyValue(_target, instruction.Result.Type, isReturn: true, isVariadicUnnamedArgument: false);
             if (value.PassingKind != AbiPassingKind.Indirect && value.Segments.Length != 0)
@@ -1152,6 +1165,16 @@ internal sealed class LinearScanRegisterAllocator
             AddCopyPreference(instruction.Result, instruction.Operands[0].Register!);
         }
 
+        if (instruction.Kind == LirInstructionKind.Vector && instruction.Result is LirVirtualRegister vectorResult &&
+            instruction.VectorOperation is VectorOperation.Binary or VectorOperation.Convert)
+        {
+            bool sameBits = instruction.VectorOperation == VectorOperation.Convert &&
+                instruction.Operands[0].Type.Type is VectorType input && vectorResult.Type.Type is VectorType output && input.ElementSize == output.ElementSize;
+            int source = sameBits ? 0 : instruction.VectorOperation == VectorOperation.Convert ? -1
+                : instruction.Operands.Length == 4 ? 3 : _target.IsX86 ? 0 : -1;
+            if (source >= 0 && instruction.Operands[source].Register is LirVirtualRegister value)
+                AddPreferenceEdge(vectorResult, value);
+        }
         RecordFirstOperandPreference(instruction);
         RecordSameBitsSource(instruction);
 
@@ -1277,7 +1300,7 @@ internal sealed class LinearScanRegisterAllocator
     private bool UpdatesFirstOperandInPlace(LirInstruction instruction)
     {
         // Wider than a register is a software sequence over fixed pairs, not an in-place operation
-        if (instruction.Result is null ||
+        if (instruction.Result is null || instruction.Result.Type.Type is VectorType ||
             Math.Max(1, _target.SizeOf(instruction.Result.Type)) > Math.Max(1, _target.RegisterSize))
             return false;
 
@@ -1861,9 +1884,10 @@ internal sealed class LinearScanRegisterAllocator
     {
         if (!TargetRegisterInfo.IsCalleeSaved(target, register))
             return false;
-        if (target.Architecture == TargetArchitectureKind.Arm64 &&
-            interval.Register.RegisterClass == LirRegisterClass.Vector &&
-            Math.Max(1, target.SizeOf(interval.Register.Type)) > 8)
+        // Callee preservation covers only D registers on AArch64 and the low XMM lanes on x86
+        if (interval.Register.RegisterClass == LirRegisterClass.Vector &&
+            (target.Architecture == TargetArchitectureKind.Arm64 && Math.Max(1, target.SizeOf(interval.Register.Type)) > 8 ||
+                target.IsX86 && Math.Max(1, target.SizeOf(interval.Register.Type)) > 16))
         {
             return false;
         }
@@ -2511,7 +2535,7 @@ internal sealed class LinearScanRegisterAllocator
                     continue;
                 }
 
-                if (!allocations.TryGetValue(preservation.Register, out var allocation) || allocation.StackOffset < 0)
+                if (!allocations.TryGetValue(preservation.Register, out var allocation) || allocation.StackOffset == -1)
                     throw new InvalidOperationException("Missing call-preservation spill slot for " + preservation.Register.Name + ".");
                 builder.Add(preservation.WithStackOffset(allocation.StackOffset));
             }
@@ -2528,12 +2552,14 @@ internal sealed class LinearScanRegisterAllocator
     private StackFrameMap LayoutStackFrame(
         Dictionary<LirVirtualRegister, VirtualRegisterAllocation> allocations,
         ImmutableHashSet<MachineRegister> preservationRegisters,
-        Func<MachineRegister, int, bool> isScratchFree)
+        Func<MachineRegister, int, bool> isScratchFree,
+        bool scalableCopies = false)
     {
         var offset = 0;
 
         // Run-time stack allocation addresses the frame from a base register and puts new space above an aligned outgoing area
-        var dynamicStack = HasDynamicStack(_function);
+        var dynamicStack = HasDynamicStack(_function) || scalableCopies ||
+            allocations.Any(static pair => pair.Value.NeedsStackSlot && pair.Key.Type.Type is VectorType { IsScalable: true });
         var outgoingSize = ComputeOutgoingArgumentAreaSize();
         if (dynamicStack)
             outgoingSize = AlignUp(outgoingSize, _options.StackAlignment);
@@ -2578,12 +2604,18 @@ internal sealed class LinearScanRegisterAllocator
 
         var spillOffsets = new Dictionary<LirVirtualRegister, int>();
         var spillAreaOffset = offset;
+        int scalableSpills = 0;
         foreach (var pair in allocations.OrderBy(static p => p.Key.Ordinal))
         {
             // A register whose storage is a named slot needs no spill slot of its own
             if (!pair.Value.NeedsStackSlot || pair.Key.HomeSlot is not null)
                 continue;
 
+            if (pair.Key.Type.Type is VectorType { IsScalable: true })
+            {
+                spillOffsets.Add(pair.Key, StackFrameMap.ScalableOffset(scalableSpills++));
+                continue;
+            }
             offset = AlignUp(offset, SpillSlotAlignmentFor(pair.Key));
             spillOffsets.Add(pair.Key, offset);
             offset = checked(offset + SpillSlotSizeFor(pair.Key));
@@ -2591,7 +2623,12 @@ internal sealed class LinearScanRegisterAllocator
         var spillAreaSize = checked(offset - spillAreaOffset);
 
         var stackAccessScratch = _scratchNeeds?.StackAccessScratch(offset, dynamicStack) ?? 0;
-        var parallelCopyTempSize = ComputeParallelCopyTempSize(allocations, spillOffsets, isScratchFree, stackAccessScratch, out var mayBorrow);
+        var parallelCopyTempSize = ComputeParallelCopyTempSize(allocations, spillOffsets, isScratchFree, stackAccessScratch, out var mayBorrow, out int scalableCopySlots);
+        if (scalableCopySlots != 0 && !dynamicStack)
+        {
+            _parallelCopyCycleRegisters.Clear();
+            return LayoutStackFrame(allocations, preservationRegisters, isScratchFree, scalableCopies: true);
+        }
         offset = AlignUp(offset, _options.StackAlignment);
         var parallelCopyTempOffset = offset;
         offset = checked(offset + parallelCopyTempSize);
@@ -2653,7 +2690,9 @@ internal sealed class LinearScanRegisterAllocator
             savedRegisterOffsets,
             frameBaseSaveOffset,
             scratchBorrowOffset,
-            scratchBorrowSize);
+            scratchBorrowSize,
+            scalableSpills,
+            scalableCopySlots);
     }
 
     private bool RequiresHiddenReturnBuffer()
@@ -2681,7 +2720,7 @@ internal sealed class LinearScanRegisterAllocator
         var maxSize = 0;
         foreach (var instruction in _function.Blocks.SelectMany(static b => b.Instructions))
         {
-            if (instruction.Kind != LirInstructionKind.Call || IsRiscVVectorIntrinsicCall(instruction))
+            if (instruction.Kind != LirInstructionKind.Call || IsInlineIntrinsicCall(instruction))
                 continue;
 
             var size = CAbi.ComputeOutgoingArgumentAreaSize(
@@ -2696,16 +2735,9 @@ internal sealed class LinearScanRegisterAllocator
         return maxSize;
     }
 
-    private bool IsRiscVVectorIntrinsicCall(LirInstruction instruction)
-    {
-        if (!_target.IsRiscV || instruction.Kind != LirInstructionKind.Call || instruction.Operands.Length == 0)
-            return false;
-
-        var callee = instruction.Operands[0];
-        return callee.Kind == LirOperandKind.Symbol &&
-            callee.Symbol is FunctionSymbol function &&
-            function.Name.StartsWith("__riscv_v", StringComparison.Ordinal);
-    }
+    private bool IsInlineIntrinsicCall(LirInstruction instruction)
+        => instruction.Kind == LirInstructionKind.Call && instruction.Operands.Length != 0 &&
+           instruction.Operands[0].Kind == LirOperandKind.Symbol && TargetRegisterInfo.IsInlineVectorIntrinsic(_target, instruction.Operands[0].Symbol);
 
     private int ComputeFloatingImmediateTempSize()
     {
@@ -2842,8 +2874,10 @@ internal sealed class LinearScanRegisterAllocator
         IReadOnlyDictionary<LirVirtualRegister, int> spillOffsets,
         Func<MachineRegister, int, bool> isScratchFree,
         int stackAccessScratch,
-        out bool mayBorrow)
+        out bool mayBorrow,
+        out int scalableCopySlots)
     {
+        scalableCopySlots = 0;
         var maxSize = 0;
         var position = 0;
         mayBorrow = false;
@@ -2881,8 +2915,15 @@ internal sealed class LinearScanRegisterAllocator
             mayBorrow = mayBorrow || _scratchNeeds is not null && MayBorrowScratch(instruction, instructionPosition, allocations, isScratchFree, 2, 0);
 
             var size = 0;
+            int scalable = 0;
             foreach (var copy in copies)
-                size = checked(size + ParallelCopyTempSlotSize(copy));
+            {
+                if (copy.Destination.Type.Type is VectorType { IsScalable: true })
+                    scalable++;
+                else
+                    size = checked(size + ParallelCopyTempSlotSize(copy));
+            }
+            scalableCopySlots = Math.Max(scalableCopySlots, scalable);
             maxSize = Math.Max(maxSize, size);
         }
 
@@ -3320,7 +3361,7 @@ internal sealed class LinearScanRegisterAllocator
         if (!allocations.TryGetValue(destination, out var allocation) || !allocation.IsSpilled)
             return false;
 
-        return spillOffsets.TryGetValue(destination, out stackOffset) && stackOffset >= 0;
+        return spillOffsets.TryGetValue(destination, out stackOffset) && stackOffset != -1;
     }
 
     private static bool TryGetOperandStackOffset(
@@ -3336,7 +3377,7 @@ internal sealed class LinearScanRegisterAllocator
         if (!allocations.TryGetValue(operand.Register, out var allocation) || !allocation.IsSpilled)
             return false;
 
-        return spillOffsets.TryGetValue(operand.Register, out stackOffset) && stackOffset >= 0;
+        return spillOffsets.TryGetValue(operand.Register, out stackOffset) && stackOffset != -1;
     }
 
     private int ParallelCopyTempSlotSize(LirParallelCopy copy)
@@ -3829,7 +3870,7 @@ internal sealed class AllocationResult
             return false;
 
         stackOffset = allocation.StackOffset;
-        return stackOffset >= 0;
+        return stackOffset != -1;
     }
 
     public bool TryGetStackOffset(LirOperand operand, out int stackOffset)
@@ -4129,6 +4170,12 @@ internal sealed class VirtualRegisterAllocation
 
 internal sealed class StackFrameMap
 {
+    // Nonnegative offsets are bytes from the frame base, -1 is absent, smaller values index scalable slots
+    public static int ScalableOffset(int index) => -2 - index;
+    public static int ScalableIndex(int offset) => -2 - offset;
+    public int ScalableSpillCount { get; }
+    public int ScalableCopySlotCount { get; }
+    public int ScalableSlotCount => ScalableSpillCount + ScalableCopySlotCount;
     public int FrameSize { get; }
     public int FrameAlignment { get; }
     public int OutgoingArgumentAreaOffset { get; }
@@ -4181,9 +4228,13 @@ internal sealed class StackFrameMap
         IReadOnlyDictionary<MachineRegister, int> savedRegisterOffsets,
         int frameBaseSaveOffset = -1,
         int scratchBorrowOffset = -1,
-        int scratchBorrowSize = 0)
+        int scratchBorrowSize = 0,
+        int scalableSpillCount = 0,
+        int scalableCopySlotCount = 0)
     {
         FrameSize = frameSize;
+        ScalableSpillCount = scalableSpillCount;
+        ScalableCopySlotCount = scalableCopySlotCount;
         FrameBaseSaveOffset = frameBaseSaveOffset;
         ScratchBorrowOffset = scratchBorrowOffset;
         ScratchBorrowSize = scratchBorrowSize;

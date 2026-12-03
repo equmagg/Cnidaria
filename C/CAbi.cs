@@ -26,7 +26,7 @@ internal static class CAbi
             };
         }
 
-        if (type.Type is RVVectorType)
+        if (type.Type is RVVectorType or VectorType)
             return LirRegisterClass.Vector;
 
         return type.Type.Kind switch
@@ -472,7 +472,26 @@ internal static class CAbi
         if (IsIntegerLike(type) || IsFloating(type))
             return ClassifyX86Scalar(target, type, size, alignment, isReturn);
 
+        if (type.Type is VectorType vector && !vector.IsScalable)
+            return ClassifyX86Vector(target, type, size, alignment, isReturn);
+
         return AbiValue.Unsupported(type);
+    }
+
+    private static AbiValue ClassifyX86Vector(TargetInfo target, QualifiedType type, int size, int alignment, bool isReturn)
+    {
+        if (target.Architecture == TargetArchitectureKind.X86_64)
+        {
+            bool inRegister = TargetRegisterInfo.IsWindowsX64(target)
+                ? isReturn && size == 16
+                : size == 16 || size == 32 && target.HasFeature(TargetArchitectureFeatures.X86Avx) || size == 64 && target.HasFeature(TargetArchitectureFeatures.X86Avx512);
+            if (inRegister)
+                return ScalarForTarget(target, type, AbiRegisterClass.Vector, size, alignment);
+            if (TargetRegisterInfo.IsWindowsX64(target))
+                return IndirectForTarget(target, type, size, alignment);
+        }
+
+        return isReturn ? IndirectForTarget(target, type, size, alignment) : AbiValue.Stack(type, size, alignment);
     }
 
     private static AbiValue ClassifyX86Scalar(TargetInfo target, QualifiedType type, int size, int alignment, bool isReturn)
@@ -1041,6 +1060,36 @@ internal static class CAbi
         if (target is null)
             throw new ArgumentNullException(nameof(target));
 
+        int maxByte = ArgumentAreaEnd(instruction, startOperand, target, stackSlotSize, includeVariadicHomeArea);
+        foreach ((int _, int offset, int size) in IndirectVectorCopies(instruction, startOperand, target, stackSlotSize))
+            maxByte = Math.Max(maxByte, offset + size);
+
+        return AlignUp(maxByte, stackSlotSize);
+    }
+
+    /// <summary>Caller copies of vectors passed by reference above the stack arguments, operand 0 being the returned vector</summary>
+    public static IEnumerable<(int Operand, int Offset, int Size)> IndirectVectorCopies(LirInstruction instruction, int startOperand, TargetInfo target, int stackSlotSize)
+    {
+        if (!target.IsX86)
+            yield break;
+        int offset = -1;
+        for (int i = startOperand - 1; i < instruction.Operands.Length; i++)
+        {
+            bool isReturn = i < startOperand;
+            QualifiedType type = isReturn ? instruction.Result?.Type ?? default : instruction.Operands[i].Type;
+            if (type.Type is not VectorType vector || vector.IsScalable ||
+                ClassifyValue(target, type, isReturn, isVariadicUnnamedArgument: false).PassingKind != AbiPassingKind.Indirect)
+                continue;
+            if (offset < 0)
+                offset = AlignUp(ArgumentAreaEnd(instruction, startOperand, target, stackSlotSize, includeVariadicHomeArea: true), 16);
+            int size = target.SizeOf(type);
+            yield return (isReturn ? 0 : i, offset, size);
+            offset += size;
+        }
+    }
+
+    private static int ArgumentAreaEnd(LirInstruction instruction, int startOperand, TargetInfo target, int stackSlotSize, bool includeVariadicHomeArea)
+    {
         var cursor = new AbiCursor();
         var maxByte = TargetRegisterInfo.MinimumOutgoingArgumentAreaSize(target, stackSlotSize);
         if (instruction.Result is not null && RequiresHiddenReturnBuffer(target, instruction.Result.Type))
@@ -1075,7 +1124,7 @@ internal static class CAbi
             maxByte = checked(AlignUp(Math.Max(maxByte, cursor.Stack * stackSlotSize), homeSlotSize) + variadicCount * homeSlotSize);
         }
 
-        return AlignUp(maxByte, stackSlotSize);
+        return maxByte;
     }
 
     public static int VariadicHomeSlotSize(TargetInfo target, int stackSlotSize)

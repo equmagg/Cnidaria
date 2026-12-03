@@ -1194,12 +1194,24 @@ internal static class RiscVAssemblyWriter
             }
         }
 
+        // The instruction holds only the symbol, a field offset folded into the address rides on the relocation
+        var highAddends = new Dictionary<int, int>();
+        foreach (RVObjectRelocation relocation in text.Relocations)
+        {
+            if (relocation.Kind == RVObjectRelocationKind.PcrelHi20 && relocation.Addend != 0)
+                highAddends[relocation.Offset] = relocation.Addend;
+        }
+
         var pc = 0;
         for (var i = 0; i < text.Instructions.Length; i++)
         {
             WriteLabels(sb, labelsByPc, pc);
             WritePcrelLabel(sb, text.Instructions[i], pc);
-            sb.Append("    ").AppendLine(WriteInstruction(text.Instructions[i], options, pc));
+            string line = WriteInstruction(text.Instructions[i], options, pc);
+            if (highAddends.TryGetValue(pc, out int addend) && text.Instructions[i].Symbol is string symbol)
+                line = line.Replace("%pcrel_hi(" + symbol + ")", "%pcrel_hi(" + symbol + (addend > 0 ? " + " : " - ") +
+                    Math.Abs((long)addend).ToString(CultureInfo.InvariantCulture) + ")");
+            sb.Append("    ").AppendLine(line);
             pc = checked(pc + RVInstructionTable.GetEncodedSize(text.Instructions[i].Opcode));
         }
 
@@ -1323,6 +1335,8 @@ internal static class RiscVAssemblyWriter
             sb.Append(" + ").Append(relocation.Addend.ToString(CultureInfo.InvariantCulture));
         else if (relocation.Addend < 0)
             sb.Append(" - ").Append((-(long)relocation.Addend).ToString(CultureInfo.InvariantCulture));
+        if (relocation.Kind == RVObjectRelocationKind.PcRelative32)
+            sb.Append(" - .");
         sb.AppendLine();
     }
 
@@ -1332,6 +1346,7 @@ internal static class RiscVAssemblyWriter
             RVObjectRelocationKind.AbsolutePointer => target.XLen / 8,
             RVObjectRelocationKind.Absolute32 => 4,
             RVObjectRelocationKind.Absolute64 => 8,
+            RVObjectRelocationKind.PcRelative32 => 4,
             _ => throw new NotSupportedException($"Unsupported RISC-V data relocation kind: {kind}"),
         };
 

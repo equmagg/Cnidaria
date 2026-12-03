@@ -370,6 +370,9 @@ internal static class X86ObjectLinker
             case X86ObjectRelocationKind.Absolute64:
                 WriteUnsigned(image, imageOffset, checked((ulong)value), 8);
                 break;
+            case X86ObjectRelocationKind.PcRelative32:
+                WriteSigned(image, imageOffset, checked(value - (long)(sectionAddress + (ulong)sectionOffset)), 4);
+                break;
             default:
                 throw new NotSupportedException($"Unsupported relocation: {relocation.Kind}");
         }

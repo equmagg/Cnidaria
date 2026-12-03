@@ -45,6 +45,7 @@ public sealed class SsaOptimizationOptions
     public bool EnableInductionVariables { get; }
     public bool EnableAssertionPropagation { get; }
     public bool EnableRangeAnalysis { get; }
+    public bool EnableAutoVectorization { get; }
     public int MaxLoopHoistsPerLoop { get; }
     public int MaxLoopAnalysisWork { get; }
     public int MaxIterations { get; }
@@ -61,7 +62,8 @@ public sealed class SsaOptimizationOptions
         int maxLoopAnalysisWork = 100_000,
         bool enableInductionVariables = true,
         bool enableAssertionPropagation = true,
-        bool enableRangeAnalysis = true)
+        bool enableRangeAnalysis = true,
+        bool enableAutoVectorization = true)
     {
         EnableConstantFolding = enableConstantFolding;
         EnableCopyPropagation = enableCopyPropagation;
@@ -72,6 +74,7 @@ public sealed class SsaOptimizationOptions
         EnableInductionVariables = enableInductionVariables;
         EnableAssertionPropagation = enableAssertionPropagation;
         EnableRangeAnalysis = enableRangeAnalysis;
+        EnableAutoVectorization = enableAutoVectorization;
         MaxLoopHoistsPerLoop = Math.Max(0, maxLoopHoistsPerLoop);
         MaxLoopAnalysisWork = Math.Max(0, maxLoopAnalysisWork);
         MaxIterations = maxIterations < 1 ? 1 : maxIterations;
@@ -681,6 +684,9 @@ internal static class GimpleNameMaterializer
         var definition = GetPrimaryDefinition(definitions);
         switch (statement)
         {
+            case GimpleVectorStatement vector:
+                return vector.WithOperands(expressions.Select(MaterializeValue).ToImmutableArray());
+
             case GimpleAssignStatement assign:
                 {
                     var lhs = definition?.Name ?? MaterializePlace(expressions, 0, assign.Lhs);
@@ -842,9 +848,268 @@ internal static class GimpleNameMaterializer
 }
 
 
-/// <summary>Rebuilds statement annotations after operands inside them are replaced</summary>
+/// <summary>Rebuilds SSA statements and graphs while preserving definition and use links</summary>
 internal static class SsaRewriting
 {
+    /// <summary>Edits SSA blocks by label, then rebuilds edges and relocates definitions once</summary>
+    internal sealed class GraphEditor
+    {
+        internal sealed class Phi
+        {
+            public readonly int Ordinal;
+            public readonly GimpleName Result;
+            public readonly Dictionary<GimpleLabel, GimpleName> Inputs = new();
+
+            public Phi(int ordinal, GimpleName result)
+            {
+                Ordinal = ordinal;
+                Result = result;
+            }
+        }
+
+        internal sealed class Block
+        {
+            public readonly GimpleLabel Label;
+            public readonly List<Phi> Phis = new();
+            public readonly List<GimpleStatementAnnotations> Statements = new();
+
+            public Block(GimpleLabel label) => Label = label;
+        }
+
+        private readonly GimpleFunctionAnnotations _function;
+        private readonly ValueNumberingOptions _valueNumberingOptions;
+        private readonly List<Block> _blocks = new();
+        private readonly Dictionary<GimpleLabel, Block> _byLabel = new();
+        private readonly List<GimpleVariable> _variables;
+        private readonly Dictionary<GimpleVariable, GimpleName> _undefined = new();
+        private int _nextTemporary;
+        private int _nextVariable;
+        private int _nextStatement;
+        private int _nextPhi;
+        private int _nextMemory;
+
+        public GraphEditor(GimpleFunctionAnnotations function, ValueNumberingOptions valueNumberingOptions)
+        {
+            _function = function;
+            _valueNumberingOptions = valueNumberingOptions;
+            _variables = function.Variables.ToList();
+            foreach (GimpleVariable variable in function.Variables)
+            {
+                _nextVariable = Math.Max(_nextVariable, variable.Ordinal + 1);
+                if (variable.Temporary is GimpleTemporaryValue temporary)
+                    _nextTemporary = Math.Max(_nextTemporary, temporary.Ordinal + 1);
+                _undefined.Add(variable, function.GetUndefinedName(variable));
+            }
+            foreach (GimpleTemporaryValue temporary in function.InputFunction.Temporaries)
+                _nextTemporary = Math.Max(_nextTemporary, temporary.Ordinal + 1);
+            foreach (GimpleDefinition definition in function.Definitions)
+            {
+                if (definition.Name.Variable.Kind == GimpleVariableKind.Memory)
+                    _nextMemory = Math.Max(_nextMemory, definition.Name.Version + 1);
+            }
+            foreach (GimpleBlockAnnotations original in function.Blocks)
+            {
+                if (original.ControlFlowBlock.Label is not GimpleLabel label)
+                    continue;
+                Block block = AddBlock(label);
+                block.Statements.AddRange(original.Statements);
+                foreach (GimpleStatementAnnotations instruction in original.Statements)
+                    _nextStatement = Math.Max(_nextStatement, instruction.Ordinal + 1);
+                foreach (GimplePhi originalPhi in original.Phis)
+                {
+                    var phi = new Phi(originalPhi.Ordinal, originalPhi.Result);
+                    foreach (GimplePhiOperand operand in originalPhi.Operands)
+                    {
+                        if (operand.Predecessor.Label is GimpleLabel predecessor)
+                            phi.Inputs[predecessor] = operand.Value;
+                    }
+                    block.Phis.Add(phi);
+                    _nextPhi = Math.Max(_nextPhi, originalPhi.Ordinal + 1);
+                }
+            }
+        }
+
+        public Block Get(ControlFlowBlock block) => _byLabel[block.GimpleBlock!.Label];
+
+        public Block NewBlock(string name)
+            => AddBlock(new GimpleLabel(name + "_" + _blocks.Count));
+
+        private Block AddBlock(GimpleLabel label)
+        {
+            var block = new Block(label);
+            _blocks.Add(block);
+            _byLabel.Add(label, block);
+
+            return block;
+        }
+
+        public GimpleName Name(QualifiedType type)
+        {
+            var temporary = new GimpleTemporaryValue(_nextTemporary++, type);
+            var variable = new GimpleVariable(_nextVariable++, GimpleVariableKind.Temporary, null, temporary, type, temporary.Name);
+            _variables.Add(variable);
+            _undefined.Add(variable, new GimpleName(variable, 0, true));
+
+            return new GimpleName(variable, 1, false);
+        }
+
+        public GimpleName? Memory()
+            => _function.MemoryVariable is GimpleVariable memory ? new GimpleName(memory, _nextMemory++, false) : null;
+
+        public Phi AddPhi(Block block, GimpleName result, params (Block Block, GimpleName Value)[] inputs)
+        {
+            var phi = new Phi(_nextPhi++, result);
+            foreach (var input in inputs)
+                phi.Inputs.Add(input.Block.Label, input.Value);
+            block.Phis.Add(phi);
+
+            return phi;
+        }
+
+        public void Jump(Block block, Block target)
+            => Emit(block, new GimpleGotoStatement(target.Label));
+
+        public void Branch(Block block, GimpleTreeCode code, GimpleValue left, GimpleValue right, Block whenTrue, Block whenFalse)
+            => Emit(block, new GimpleCondStatement(code, left, right, whenTrue.Label, whenFalse.Label));
+
+        public GimpleName Assign(Block block, QualifiedType type, GimpleTreeCode code, params GimpleValue[] operands)
+        {
+            GimpleName result = Name(type);
+            Emit(block, new GimpleAssignStatement(result, code, operands.ToImmutableArray()));
+
+            return result;
+        }
+
+        public GimpleName Copy(Block block, QualifiedType type, GimpleValue value)
+        {
+            GimpleName result = Name(type);
+            Emit(block, GimpleAssignStatement.Single(result, value));
+
+            return result;
+        }
+
+        public void Emit(Block block, GimpleStatement statement, GimpleName? memoryInput = null, GimpleName? memoryOutput = null)
+        {
+            GimpleName? result = statement switch
+            {
+                GimpleAssignStatement { Lhs: GimpleName name } => name,
+                GimpleVectorStatement vector => vector.Result,
+                _ => null,
+            };
+            ImmutableArray<GimpleValue> values = statement switch
+            {
+                GimpleAssignStatement assign => assign.Operands,
+                GimpleVectorStatement vector => vector.Operands,
+                GimpleCondStatement branch => ImmutableArray.Create(branch.Lhs, branch.Rhs),
+                _ => ImmutableArray<GimpleValue>.Empty,
+            };
+            ImmutableArray<GimpleOperandInfo> operands = values.Select(static value => SsaRewriting.Build(value, GimpleOperandRole.Value, false)).ToImmutableArray();
+            // These annotations are relocated after connectivity exists, no analysis observes the provisional block
+            ControlFlowBlock provisional = _function.ControlFlowFunction.Entry;
+            var definitions = ImmutableArray.CreateBuilder<GimpleDefinition>();
+            if (result is not null)
+                definitions.Add(new GimpleDefinition(result, GimpleDefinitionKind.Statement, provisional, statement, result, null));
+            if (memoryOutput is not null)
+                definitions.Add(new GimpleDefinition(memoryOutput, GimpleDefinitionKind.MemoryStatement, provisional, statement, null, null));
+            GimpleStatementFlags flags = statement is GimpleVectorStatement operation
+                ? operation.Operation is VectorOperation.Load or VectorOperation.MaskedLoad ? GimpleStatementFlags.ReadsMemory
+                    : operation.Operation == VectorOperation.Store ? GimpleStatementFlags.WritesMemory : GimpleStatementFlags.None
+                : GimpleStatementFlags.None;
+            block.Statements.Add(new GimpleStatementAnnotations(_nextStatement++, provisional, statement, statement, operands,
+                CollectUses(operands, provisional, statement).AddRange(memoryInput is null ? ImmutableArray<GimpleUse>.Empty
+                    : ImmutableArray.Create(new GimpleUse(memoryInput, GimpleUseKind.Memory, provisional, statement, null))),
+                definitions.ToImmutable(), memoryInput, memoryOutput, flags));
+        }
+
+        public void Rename(Block block, IReadOnlyDictionary<GimpleName, GimpleName> replacements)
+        {
+            GimpleName RenameName(GimpleName name) => replacements.TryGetValue(name, out GimpleName? replacement) ? replacement : name;
+            for (int i = 0; i < block.Phis.Count; i++)
+            {
+                Phi original = block.Phis[i];
+                var phi = new Phi(original.Ordinal, RenameName(original.Result));
+                foreach (var input in original.Inputs)
+                    phi.Inputs.Add(input.Key, RenameName(input.Value));
+                block.Phis[i] = phi;
+            }
+            for (int i = 0; i < block.Statements.Count; i++)
+            {
+                GimpleStatementAnnotations original = block.Statements[i];
+                ImmutableArray<GimpleOperandInfo> operands = original.Operands.Select(operand => Replace(operand, node =>
+                    node.Name is GimpleName name && replacements.TryGetValue(name, out GimpleName? replacement)
+                        ? Build(replacement, node.Role, node.ReadsMemory) : null)).ToImmutableArray();
+                ImmutableArray<GimpleDefinition> definitions = original.Definitions.Select(definition =>
+                    new GimpleDefinition(RenameName(definition.Name), definition.Kind, original.Block, null,
+                        definition.Target is GimpleName name ? RenameName(name) : definition.Target, definition.Parameter)).ToImmutableArray();
+                GimpleStatement statement = GimpleNameMaterializer.MaterializeStatement(original.Statement, operands, definitions);
+                foreach (GimpleDefinition definition in definitions)
+                    definition.BindStatement(statement);
+                GimpleName? memoryInput = original.MemoryInput is GimpleName input ? RenameName(input) : null;
+                GimpleName? memoryOutput = original.MemoryOutput is GimpleName output ? RenameName(output) : null;
+                ImmutableArray<GimpleUse> uses = CollectUses(operands, original.Block, statement);
+                if (memoryInput is not null)
+                    uses = uses.Add(new GimpleUse(memoryInput, GimpleUseKind.Memory, original.Block, statement, null));
+                block.Statements[i] = new GimpleStatementAnnotations(original.Ordinal, original.Block, statement, original.InputStatement,
+                    operands, uses, definitions, memoryInput, memoryOutput, original.Flags);
+            }
+        }
+
+        public GimpleFunctionAnnotations Finish()
+        {
+            ImmutableArray<GimpleBasicBlock> basic = _blocks.Select(static block => new GimpleBasicBlock(block.Label,
+                block.Statements.Select(static instruction => instruction.Statement).ToImmutableArray())).ToImmutableArray();
+            ControlFlowFunction flow = _function.ControlFlowFunction.Rebuild(basic);
+            var definitions = ImmutableArray.CreateBuilder<GimpleDefinition>();
+            var uses = ImmutableArray.CreateBuilder<GimpleUse>();
+            var blocks = ImmutableArray.CreateBuilder<GimpleBlockAnnotations>(_blocks.Count);
+            foreach (var pair in _undefined)
+                definitions.Add(new GimpleDefinition(pair.Value, GimpleDefinitionKind.Undefined, null, null, null, null));
+            foreach (GimpleDefinition definition in _function.Definitions)
+            {
+                if (definition.Kind == GimpleDefinitionKind.Entry)
+                    definitions.Add(new GimpleDefinition(definition.Name, definition.Kind, flow.Entry, definition.Statement, definition.Target, definition.Parameter));
+            }
+            for (int i = 0; i < _blocks.Count; i++)
+            {
+                Block original = _blocks[i];
+                ControlFlowBlock moved = flow.Blocks[i];
+                var phis = ImmutableArray.CreateBuilder<GimplePhi>(original.Phis.Count);
+                foreach (Phi phi in original.Phis)
+                {
+                    definitions.Add(new GimpleDefinition(phi.Result, GimpleDefinitionKind.Phi, moved, null, phi.Result, null));
+                    ImmutableArray<GimplePhiOperand> inputs = moved.Predecessors.Where(static edge => edge.Source.IsReachable).Select(edge =>
+                        new GimplePhiOperand(edge, phi.Inputs[edge.Source.GimpleBlock!.Label])).ToImmutableArray();
+                    phis.Add(new GimplePhi(phi.Ordinal, moved, phi.Result.Variable, phi.Result, inputs));
+                }
+                var statements = ImmutableArray.CreateBuilder<GimpleStatementAnnotations>(original.Statements.Count);
+                foreach (GimpleStatementAnnotations instruction in original.Statements)
+                {
+                    GimpleStatementAnnotations relocated = Relocate(instruction, moved);
+                    definitions.AddRange(relocated.Definitions);
+                    uses.AddRange(relocated.Uses);
+                    statements.Add(relocated);
+                }
+                blocks.Add(new GimpleBlockAnnotations(moved, phis.MoveToImmutable(), statements.MoveToImmutable()));
+            }
+
+            return new GimpleFunctionAnnotations(flow, _function.MemoryVariable, _variables.ToImmutableArray(), blocks.MoveToImmutable(),
+                definitions.ToImmutable(), uses.ToImmutable(), _function.Problems, _undefined, _valueNumberingOptions, _function.Target);
+        }
+    }
+
+    public static GimpleStatementAnnotations Relocate(GimpleStatementAnnotations instruction, ControlFlowBlock block)
+    {
+        var definitions = ImmutableArray.CreateBuilder<GimpleDefinition>(instruction.Definitions.Length);
+        foreach (GimpleDefinition definition in instruction.Definitions)
+            definitions.Add(new GimpleDefinition(definition.Name, definition.Kind, block, instruction.Statement, definition.Target, definition.Parameter));
+        var uses = ImmutableArray.CreateBuilder<GimpleUse>(instruction.Uses.Length);
+        foreach (GimpleUse use in instruction.Uses)
+            uses.Add(new GimpleUse(use.Name, use.Kind, block, instruction.Statement, use.Value));
+
+        return new GimpleStatementAnnotations(instruction.Ordinal, block, instruction.Statement, instruction.InputStatement, instruction.Operands,
+            uses.MoveToImmutable(), definitions.MoveToImmutable(), instruction.MemoryInput, instruction.MemoryOutput, instruction.Flags);
+    }
+
     public static GimpleStatementAnnotations Rewrite(GimpleStatementAnnotations instruction, Func<GimpleOperandInfo, GimpleOperandInfo?> replace,
         Dictionary<GimpleDefinition, GimpleDefinition> redefinitions)
     {

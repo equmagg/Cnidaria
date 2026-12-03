@@ -162,6 +162,15 @@ internal static partial class X86Forms
         Def(X86InstrKind.Pdep, "VEX.LZ.F2.0F38 F5 /r", "ry, vry, rmy", X86IsaFlags.Bmi2);
         Def(X86InstrKind.Pext, "VEX.LZ.F3.0F38 F5 /r", "ry, vry, rmy", X86IsaFlags.Bmi2);
         Def(X86InstrKind.Mulx, "VEX.LZ.F2.0F38 F6 /r", "ry, vry, rmy", X86IsaFlags.Bmi2);
+        Def(X86InstrKind.Rdrand, "0F C7 /6", "rrv");
+        Def(X86InstrKind.Rdseed, "0F C7 /7", "rrv");
+        Def(X86InstrKind.Rdtsc, "0F 31", "");
+        Def(X86InstrKind.Clflush, "NP 0F AE /7", "m8", Sse2);
+        Def(X86InstrKind.Clflushopt, "66 0F AE /7", "m8");
+        Def(X86InstrKind.Clwb, "66 0F AE /6", "m8");
+        Def(X86InstrKind.Stmxcsr, "NP 0F AE /3", "m32", Sse);
+        Def(X86InstrKind.Ldmxcsr, "NP 0F AE /2", "m32", Sse);
+        Def(X86InstrKind.Bswap, "0F C8+r", "ov");
     }
 
     private static void BuildScalarSse()
@@ -171,11 +180,17 @@ internal static partial class X86Forms
         Def(X86InstrKind.Movss, "VEX.LIG.F3.0F.WIG 10 /r", "x, m32", Avx);
         Def(X86InstrKind.Movss, "VEX.LIG.F3.0F.WIG 11 /r", "m32, x", Avx);
         Def(X86InstrKind.Movss, "VEX.LIG.F3.0F.WIG 10 /r", "x, vx, xr", Avx);
+        Def(X86InstrKind.Movss, "EVEX.LIG.F3.0F.W0 10 /r", "x, m32", F, X86FormFlags.Masking, X86Tuple.Scalar, 4);
+        Def(X86InstrKind.Movss, "EVEX.LIG.F3.0F.W0 11 /r", "m32, x", F, X86FormFlags.Masking, X86Tuple.Scalar, 4);
+        Def(X86InstrKind.Movss, "EVEX.LIG.F3.0F.W0 10 /r", "x, vx, xr", F, X86FormFlags.Masking);
         Def(X86InstrKind.Movsd, "F2 0F 10 /r", "x, xm64", Sse2);
         Def(X86InstrKind.Movsd, "F2 0F 11 /r", "m64, x", Sse2);
         Def(X86InstrKind.Movsd, "VEX.LIG.F2.0F.WIG 10 /r", "x, m64", Avx);
         Def(X86InstrKind.Movsd, "VEX.LIG.F2.0F.WIG 11 /r", "m64, x", Avx);
         Def(X86InstrKind.Movsd, "VEX.LIG.F2.0F.WIG 10 /r", "x, vx, xr", Avx);
+        Def(X86InstrKind.Movsd, "EVEX.LIG.F2.0F.W1 10 /r", "x, m64", F, X86FormFlags.Masking, X86Tuple.Scalar, 8);
+        Def(X86InstrKind.Movsd, "EVEX.LIG.F2.0F.W1 11 /r", "m64, x", F, X86FormFlags.Masking, X86Tuple.Scalar, 8);
+        Def(X86InstrKind.Movsd, "EVEX.LIG.F2.0F.W1 10 /r", "x, vx, xr", F, X86FormFlags.Masking);
 
         foreach (var (single, dbl, op, rounding) in new[]
         {
@@ -185,12 +200,12 @@ internal static partial class X86Forms
             (X86InstrKind.Maxss, X86InstrKind.Maxsd, "5F", false),
         })
         {
-            ScalarBinary(single, "F3 0F " + op, Sse, 32, evex: rounding ? new Evex("W0", F, 4, Flags: Rounded) : null);
-            ScalarBinary(dbl, "F2 0F " + op, Sse2, 64, evex: rounding ? new Evex("W1", F, 8, Flags: Rounded) : null);
+            ScalarBinary(single, "F3 0F " + op, Sse, 32, evex: new Evex("W0", F, 4, Flags: rounding ? Rounded : X86FormFlags.Masking));
+            ScalarBinary(dbl, "F2 0F " + op, Sse2, 64, evex: new Evex("W1", F, 8, Flags: rounding ? Rounded : X86FormFlags.Masking));
         }
         ScalarBinary(X86InstrKind.Rcpss, "F3 0F 53", Sse, 32);
         ScalarBinary(X86InstrKind.Rsqrtss, "F3 0F 52", Sse, 32);
-        ScalarBinary(X86InstrKind.Cvtss2sd, "F3 0F 5A", Sse2, 32);
+        ScalarBinary(X86InstrKind.Cvtss2sd, "F3 0F 5A", Sse2, 32, evex: new Evex("W0", F, 4));
         ScalarBinary(X86InstrKind.Cvtsd2ss, "F2 0F 5A", Sse2, 64, evex: new Evex("W1", F, 8, Flags: Rounded));
         ScalarBinary(X86InstrKind.Cmpss, "F3 0F C2", Sse, 32, ", ib");
         ScalarBinary(X86InstrKind.Cmpsd, "F2 0F C2", Sse2, 64, ", ib");
@@ -427,11 +442,11 @@ internal static partial class X86Forms
         Unary(X86InstrKind.Cvttps2dq, "F3 0F 5B", Sse2, Avx, evex: new Evex("W0", F, 4));
         Unary(X86InstrKind.Sqrtpd, "66 0F 51", Sse2, Avx, evex: new Evex("W1", F, 8, Flags: Rounded));
         Unary(X86InstrKind.Cvtps2dq, "66 0F 5B", Sse2, Avx, evex: new Evex("W0", F, 4, Flags: Rounded));
-        Unary(X86InstrKind.Cvtps2pd, "NP 0F 5A", Sse2, Avx, "xm64", "y, xm128", evex: new Evex("W0", F, 4, Operands: "z, ym/b4", Tuple: X86Tuple.Half));
-        Unary(X86InstrKind.Cvtdq2pd, "F3 0F E6", Sse2, Avx, "xm64", "y, xm128", evex: new Evex("W0", F, 4, Operands: "z, ym/b4", Tuple: X86Tuple.Half));
-        Unary(X86InstrKind.Cvtpd2ps, "66 0F 5A", Sse2, Avx, "xm", "x, ym", evex: new Evex("W1", F, 8, Flags: Rounded, Operands: "y, zm/b8"));
-        Unary(X86InstrKind.Cvttpd2dq, "66 0F E6", Sse2, Avx, "xm", "x, ym", evex: new Evex("W1", F, 8, Operands: "y, zm/b8"));
-        Unary(X86InstrKind.Cvtpd2dq, "F2 0F E6", Sse2, Avx, "xm", "x, ym", evex: new Evex("W1", F, 8, Flags: Rounded, Operands: "y, zm/b8"));
+        Unary(X86InstrKind.Cvtps2pd, "NP 0F 5A", Sse2, Avx, "xm64", "y, xm128", evex: new Evex("W0", F, 4, Operands: "V, HM/b4", Tuple: X86Tuple.Half));
+        Unary(X86InstrKind.Cvtdq2pd, "F3 0F E6", Sse2, Avx, "xm64", "y, xm128", evex: new Evex("W0", F, 4, Operands: "V, HM/b4", Tuple: X86Tuple.Half));
+        Unary(X86InstrKind.Cvtpd2ps, "66 0F 5A", Sse2, Avx, "xm", "x, ym", evex: new Evex("W1", F, 8, Flags: Rounded, Operands: "H, VM/b8"));
+        Unary(X86InstrKind.Cvttpd2dq, "66 0F E6", Sse2, Avx, "xm", "x, ym", evex: new Evex("W1", F, 8, Operands: "H, VM/b8"));
+        Unary(X86InstrKind.Cvtpd2dq, "F2 0F E6", Sse2, Avx, "xm", "x, ym", evex: new Evex("W1", F, 8, Flags: Rounded, Operands: "H, VM/b8"));
         Unary(X86InstrKind.Movddup, "F2 0F 12", Sse3, Avx, "xm64", evex: new Evex("W1", F, Tuple: X86Tuple.MoveDup));
         Unary(X86InstrKind.Movshdup, "F3 0F 16", Sse3, Avx, evex: new Evex("W0", F));
         Unary(X86InstrKind.Movsldup, "F3 0F 12", Sse3, Avx, evex: new Evex("W0", F));
@@ -446,9 +461,9 @@ internal static partial class X86Forms
             (X86InstrKind.Pmovzxwd, "33", 64, "WIG", F), (X86InstrKind.Pmovzxwq, "34", 32, "WIG", F), (X86InstrKind.Pmovzxdq, "35", 64, "W0", F),
         })
         {
-            string source = bits switch { 64 => "ym", 32 => "xm", _ => "xm64" };
+            string source = bits switch { 64 => "HM", 32 => "QM", _ => "EM" };
             var tuple = bits switch { 64 => X86Tuple.HalfMemory, 32 => X86Tuple.QuarterMemory, _ => X86Tuple.EighthMemory };
-            Unary(kind, "66 0F38 " + op, Sse41, Avx2, $"xm{bits}", $"y, xm{bits * 2}", evex: new Evex(w, isa, Operands: "z, " + source, Tuple: tuple));
+            Unary(kind, "66 0F38 " + op, Sse41, Avx2, $"xm{bits}", $"y, xm{bits * 2}", evex: new Evex(w, isa, Operands: "V, " + source, Tuple: tuple));
         }
         Unary(X86InstrKind.Phminposuw, "66 0F38 41", Sse41, NoYmm);
         Unary(X86InstrKind.Ptest, "66 0F38 17", Sse41, Avx);
@@ -496,8 +511,8 @@ internal static partial class X86Forms
             Def(kind, $"VEX.128.66.0F.WIG {immediate} /{n}", "vx, xr, ib", Avx);
             Def(kind, $"VEX.256.66.0F.WIG {count} /r", "y, vy, xm", Avx2);
             Def(kind, $"VEX.256.66.0F.WIG {immediate} /{n}", "vy, yr, ib", Avx2);
-            Def(kind, EvexOpcode("512", $"66 0F {count} /r", evex.W), "z, vz, xm", evex.Isa, X86FormFlags.Masking, X86Tuple.Mem128);
-            Def(kind, EvexOpcode("512", $"66 0F {immediate} /{n}", evex.W), "vz, " + Wide(evex) + ", ib", evex.Isa, X86FormFlags.Masking, TupleOf(evex), evex.Element);
+            Vl(kind, EvexOpcode("L", $"66 0F {count} /r", evex.W), "V, vV, xm", evex.Isa, X86Tuple.Mem128);
+            Vl(kind, EvexOpcode("L", $"66 0F {immediate} /{n}", evex.W), "vV, " + Wide(evex) + ", ib", evex.Isa, TupleOf(evex), evex.Element);
         }
         foreach (var (kind, n) in new[] { (X86InstrKind.Pslldq, 7), (X86InstrKind.Psrldq, 3) })
         {
@@ -715,11 +730,6 @@ internal static partial class X86Forms
             bool full = element >= 4;
             Vl(kind, $"EVEX.L.66.0F3A.{w} {op} /r", full ? $"k, vV, VM/b{element}, ib" : "k, vV, VM, ib", isa, full ? Full : FullMemory, element);
         }
-        foreach (var (kind, pp, w, element) in new[] { (X86InstrKind.Cmpps, "NP", "W0", 4), (X86InstrKind.Cmppd, "66", "W1", 8) })
-        {
-            foreach (int bits in new[] { 128, 256 })
-                Def(kind, $"EVEX.{bits}.{pp}.0F.{w} C2 /r", Resize($"k, vV, VM/b{element}, ib", bits), F, X86FormFlags.Masking, Full, element);
-        }
         foreach (var (test, testNot, op, w, isa, element) in new[]
         {
             (X86InstrKind.Vptestmb, X86InstrKind.Vptestnmb, "26", "W0", BW, 0), (X86InstrKind.Vptestmw, X86InstrKind.Vptestnmw, "26", "W1", BW, 0),
@@ -922,6 +932,77 @@ internal static partial class X86Forms
         Def(X86InstrKind.Vmovw, "EVEX.128.F3.MAP5.W0 6E /r", "x, xm16", Avx10v2, Plain, Scalar, 2);
         Def(X86InstrKind.Vmovw, "EVEX.128.F3.MAP5.W0 7E /r", "xm16, x", Avx10v2, Plain, Scalar, 2);
         Vl(X86InstrKind.Mpsadbw, "EVEX.L.F3.0F3A.W0 42 /r", "V, vV, VM, ib", Avx10v2, FullMemory);
+
+        Def(X86InstrKind.Vcvtph2ps, "VEX.128.66.0F38.W0 13 /r", "x, xm64", X86IsaFlags.F16c);
+        Def(X86InstrKind.Vcvtph2ps, "VEX.256.66.0F38.W0 13 /r", "y, xm", X86IsaFlags.F16c);
+        Vl(X86InstrKind.Vcvtph2ps, "EVEX.L.66.0F38.W0 13 /r", "V, HM", F, X86Tuple.HalfMemory);
+        Def(X86InstrKind.Vcvtps2ph, "VEX.128.66.0F3A.W0 1D /r", "xm64, x, ib", X86IsaFlags.F16c);
+        Def(X86InstrKind.Vcvtps2ph, "VEX.256.66.0F3A.W0 1D /r", "xm, y, ib", X86IsaFlags.F16c);
+        Vl(X86InstrKind.Vcvtps2ph, "EVEX.L.66.0F3A.W0 1D /r", "HM, V, ib", F, X86Tuple.HalfMemory);
+
+        Vl(X86InstrKind.Vpopcntb, "EVEX.L.66.0F38.W0 54 /r", "V, VM", X86IsaFlags.Avx512Bitalg, FullMemory);
+        Vl(X86InstrKind.Vpopcntw, "EVEX.L.66.0F38.W1 54 /r", "V, VM", X86IsaFlags.Avx512Bitalg, FullMemory);
+        Vl(X86InstrKind.Vpopcntd, "EVEX.L.66.0F38.W0 55 /r", "V, VM/b4", X86IsaFlags.Avx512Vpopcntdq, Full, 4);
+        Vl(X86InstrKind.Vpopcntq, "EVEX.L.66.0F38.W1 55 /r", "V, VM/b8", X86IsaFlags.Avx512Vpopcntdq, Full, 8);
+        Vl(X86InstrKind.Vpshufbitqmb, "EVEX.L.66.0F38.W0 8F /r", "k, vV, VM", X86IsaFlags.Avx512Bitalg, FullMemory);
+        foreach ((X86InstrKind immediate, X86InstrKind variable, string op, string w, int element) in new[]
+        {
+            (X86InstrKind.Vpshldw, X86InstrKind.Vpshldvw, "70", "W1", 0), (X86InstrKind.Vpshldd, X86InstrKind.Vpshldvd, "71", "W0", 4),
+            (X86InstrKind.Vpshldq, X86InstrKind.Vpshldvq, "71", "W1", 8), (X86InstrKind.Vpshrdw, X86InstrKind.Vpshrdvw, "72", "W1", 0),
+            (X86InstrKind.Vpshrdd, X86InstrKind.Vpshrdvd, "73", "W0", 4), (X86InstrKind.Vpshrdq, X86InstrKind.Vpshrdvq, "73", "W1", 8),
+        })
+        {
+            string source = element == 0 ? "V, vV, VM" : $"V, vV, VM/b{element}";
+            Vl(immediate, $"EVEX.L.66.0F3A.{w} {op} /r", source + ", ib", Vbmi2, element == 0 ? FullMemory : Full, element);
+            Vl(variable, $"EVEX.L.66.0F38.{w} {op} /r", source, Vbmi2, element == 0 ? FullMemory : Full, element);
+        }
+        foreach ((X86InstrKind kind, string op) in new[] { (X86InstrKind.Vpdpbusd, "50"), (X86InstrKind.Vpdpbusds, "51"), (X86InstrKind.Vpdpwssd, "52"), (X86InstrKind.Vpdpwssds, "53") })
+            Vl(kind, $"EVEX.L.66.0F38.W0 {op} /r", "V, vV, VM/b4", X86IsaFlags.Avx512Vnni, Full, 4);
+        Vl(X86InstrKind.Vpmadd52luq, "EVEX.L.66.0F38.W1 B4 /r", "V, vV, VM/b8", X86IsaFlags.Avx512Ifma, Full, 8);
+        Vl(X86InstrKind.Vpmadd52huq, "EVEX.L.66.0F38.W1 B5 /r", "V, vV, VM/b8", X86IsaFlags.Avx512Ifma, Full, 8);
+        Vl(X86InstrKind.Vpbroadcastmb2q, "EVEX.L.F3.0F38.W1 2A /r", "V, kr", CD, X86Tuple.None, flags: Plain);
+        Vl(X86InstrKind.Vpbroadcastmw2d, "EVEX.L.F3.0F38.W0 3A /r", "V, kr", CD, X86Tuple.None, flags: Plain);
+        foreach ((X86InstrKind kind, string op) in new[] { (X86InstrKind.Aesenc, "DC"), (X86InstrKind.Aesenclast, "DD"), (X86InstrKind.Aesdec, "DE"), (X86InstrKind.Aesdeclast, "DF") })
+        {
+            Def(kind, $"VEX.256.66.0F38.WIG {op} /r", "y, vy, ym", X86IsaFlags.Vaes);
+            Vl(kind, $"EVEX.L.66.0F38.WIG {op} /r", "V, vV, VM", X86IsaFlags.Vaes | F, FullMemory, flags: Plain);
+        }
+        Def(X86InstrKind.Cmpss, "EVEX.LIG.F3.0F.W0 C2 /r", "k, vx, xm32, ib", F, Masked, Scalar, 4);
+        Def(X86InstrKind.Cmpsd, "EVEX.LIG.F2.0F.W1 C2 /r", "k, vx, xm64, ib", F, Masked, Scalar, 8);
+
+        foreach ((X86InstrKind gather, X86InstrKind scatter, int op, string w, int element, string[] shapes) in new[]
+        {
+            (X86InstrKind.Vpgatherdd, X86InstrKind.Vpscatterdd, 0x90, "W0", 4, new[] { "x, vm32x", "y, vm32y", "z, vm32z" }),
+            (X86InstrKind.Vpgatherdq, X86InstrKind.Vpscatterdq, 0x90, "W1", 8, new[] { "x, vm32x", "y, vm32x", "z, vm32y" }),
+            (X86InstrKind.Vpgatherqd, X86InstrKind.Vpscatterqd, 0x91, "W0", 4, new[] { "x, vm64x", "x, vm64y", "y, vm64z" }),
+            (X86InstrKind.Vpgatherqq, X86InstrKind.Vpscatterqq, 0x91, "W1", 8, new[] { "x, vm64x", "y, vm64y", "z, vm64z" }),
+            (X86InstrKind.Vgatherdps, X86InstrKind.Vscatterdps, 0x92, "W0", 4, new[] { "x, vm32x", "y, vm32y", "z, vm32z" }),
+            (X86InstrKind.Vgatherdpd, X86InstrKind.Vscatterdpd, 0x92, "W1", 8, new[] { "x, vm32x", "y, vm32x", "z, vm32y" }),
+            (X86InstrKind.Vgatherqps, X86InstrKind.Vscatterqps, 0x93, "W0", 4, new[] { "x, vm64x", "x, vm64y", "y, vm64z" }),
+            (X86InstrKind.Vgatherqpd, X86InstrKind.Vscatterqpd, 0x93, "W1", 8, new[] { "x, vm64x", "y, vm64y", "z, vm64z" }),
+        })
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                int bits = 128 << i;
+                string[] parts = shapes[i].Split(", ");
+                Def(gather, $"EVEX.{bits}.66.0F38.{w} {op:X2} /r", shapes[i], F, Masked, Scalar, element);
+                Def(scatter, $"EVEX.{bits}.66.0F38.{w} {op + 0x10:X2} /r", $"{parts[1]}, {parts[0]}", F, Masked, Scalar, element);
+            }
+        }
+
+        Def(X86InstrKind.Sha1rnds4, "NP 0F3A CC /r", "x, xm, ib", X86IsaFlags.Sha);
+        Def(X86InstrKind.Sha1nexte, "NP 0F38 C8 /r", "x, xm", X86IsaFlags.Sha);
+        Def(X86InstrKind.Sha1msg1, "NP 0F38 C9 /r", "x, xm", X86IsaFlags.Sha);
+        Def(X86InstrKind.Sha1msg2, "NP 0F38 CA /r", "x, xm", X86IsaFlags.Sha);
+        Def(X86InstrKind.Sha256rnds2, "NP 0F38 CB /r", "x, xm, xmm0", X86IsaFlags.Sha);
+        Def(X86InstrKind.Sha256msg1, "NP 0F38 CC /r", "x, xm", X86IsaFlags.Sha);
+        Def(X86InstrKind.Sha256msg2, "NP 0F38 CD /r", "x, xm", X86IsaFlags.Sha);
+        foreach ((X86InstrKind kind, string op) in new[] { (X86InstrKind.Pcmpestrm, "60"), (X86InstrKind.Pcmpestri, "61"), (X86InstrKind.Pcmpistrm, "62"), (X86InstrKind.Pcmpistri, "63") })
+        {
+            Def(kind, $"66 0F3A {op} /r", "x, xm, ib", Sse42);
+            Def(kind, $"VEX.128.66.0F3A.WIG {op} /r", "x, xm, ib", Avx);
+        }
     }
 
     // EVEX forms at every length: V, vV, VM and VR take the length, H and HM half of it, QM a quarter and EM an eighth
@@ -969,7 +1050,7 @@ internal static partial class X86Forms
 
     private const X86FormFlags Rounded = X86FormFlags.Masking | X86FormFlags.Rounding;
 
-    private static string Wide(Evex evex) => evex.Element == 0 ? "zm" : $"zm/b{evex.Element}";
+    private static string Wide(Evex evex) => evex.Element == 0 ? "VM" : $"VM/b{evex.Element}";
 
     private static X86Tuple TupleOf(Evex evex)
         => evex.Tuple != X86Tuple.None ? evex.Tuple : evex.Element == 0 ? X86Tuple.FullMemory : X86Tuple.Full;
@@ -1025,10 +1106,7 @@ internal static partial class X86Forms
         if (ymm != NoYmm)
             Def(kind, Vex("256", legacy) + " /r", "y, vy, ym" + immediate, ymm);
         if (evex is Evex e)
-        {
-            string operands = (e.MaskResult ? "k, vz, " : "z, vz, ") + Wide(e) + immediate;
-            Def(kind, EvexOpcode("512", legacy + " /r", e.W), operands, e.Isa, e.Flags, TupleOf(e), e.Element, e.Mnemonic);
-        }
+            Vl(kind, EvexOpcode("L", legacy + " /r", e.W), (e.MaskResult ? "k, vV, " : "V, vV, ") + Wide(e) + immediate, e.Isa, TupleOf(e), e.Element, e.Flags, mnemonic: e.Mnemonic);
     }
 
     private static void ScalarBinary(X86InstrKind kind, string legacy, X86IsaFlags isa, int bits, string immediate = "", Evex? evex = null)
@@ -1046,6 +1124,6 @@ internal static partial class X86Forms
         if (ymm != NoYmm)
             Def(kind, Vex("256", legacy) + " /r", (ymmOperands ?? "y, ym") + immediate, ymm);
         if (evex is Evex e)
-            Def(kind, EvexOpcode("512", legacy + " /r", e.W), (e.Operands ?? "z, " + Wide(e)) + immediate, e.Isa, e.Flags, TupleOf(e), e.Element, e.Mnemonic);
+            Vl(kind, EvexOpcode("L", legacy + " /r", e.W), (e.Operands ?? "V, " + Wide(e)) + immediate, e.Isa, TupleOf(e), e.Element, e.Flags, mnemonic: e.Mnemonic);
     }
 }

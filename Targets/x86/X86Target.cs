@@ -268,6 +268,8 @@ public enum X86ObjectRelocationKind : byte
     Absolute32,
     Absolute64,
     RipRelative32,
+    /// <summary>The 32-bit distance from the relocated field itself to the symbol</summary>
+    PcRelative32,
 }
 
 [Flags]
@@ -302,6 +304,13 @@ public enum X86IsaFlags : ulong
     AvxVnniInt8 = 1UL << 25,
     AvxVnniInt16 = 1UL << 26,
     Serialize = 1UL << 27,
+    F16c = 1UL << 28,
+    Avx512Ifma = 1UL << 29,
+    Avx512Vnni = 1UL << 30,
+    Avx512Bitalg = 1UL << 31,
+    Avx512Vpopcntdq = 1UL << 32,
+    Vaes = 1UL << 33,
+    Sha = 1UL << 34,
 }
 
 public enum X86AbiKind : byte
@@ -1043,6 +1052,57 @@ public enum X86InstrKind : ushort
     Xadd,
     Xchg,
     Mfence,
+    Vpopcntb, 
+    Vpopcntw, 
+    Vpopcntd, 
+    Vpopcntq, 
+    Vpshufbitqmb,
+    Vpshldw, 
+    Vpshldd,
+    Vpshldq, 
+    Vpshrdw,
+    Vpshrdd, 
+    Vpshrdq, 
+    Vpshldvw, 
+    Vpshldvd, 
+    Vpshldvq, 
+    Vpshrdvw, 
+    Vpshrdvd, 
+    Vpshrdvq,
+    Vpmadd52luq, 
+    Vpmadd52huq, 
+    Vcvtph2ps, 
+    Vcvtps2ph, 
+    Vpbroadcastmb2q, 
+    Vpbroadcastmw2d,
+    Vpscatterdd, 
+    Vpscatterdq, 
+    Vpscatterqd, 
+    Vpscatterqq, 
+    Vscatterdps, 
+    Vscatterdpd, 
+    Vscatterqps, 
+    Vscatterqpd,
+    Sha1rnds4, 
+    Sha1nexte, 
+    Sha1msg1, 
+    Sha1msg2,
+    Sha256rnds2, 
+    Sha256msg1, 
+    Sha256msg2,
+    Pcmpestrm, 
+    Pcmpestri, 
+    Pcmpistrm, 
+    Pcmpistri, 
+    Rdrand,
+    Rdseed, 
+    Rdtsc,
+    Clflush,
+    Clflushopt,
+    Clwb, 
+    Stmxcsr,
+    Ldmxcsr, 
+    Bswap,
 }
 
 public enum X86Register : byte
@@ -1466,15 +1526,15 @@ public sealed class X86Target
         if ((features & TargetArchitectureFeatures.X86Sse41) != 0)
             isa |= X86IsaFlags.Sse41;
         if ((features & TargetArchitectureFeatures.X86Sse42) != 0)
-            isa |= X86IsaFlags.Sse42 | X86IsaFlags.Popcnt;
+            isa |= X86IsaFlags.Sse | X86IsaFlags.Sse2 | X86IsaFlags.Sse3 | X86IsaFlags.Ssse3 | X86IsaFlags.Sse41 | X86IsaFlags.Sse42 | X86IsaFlags.Popcnt;
         if ((features & TargetArchitectureFeatures.X86Lzcnt) != 0)
             isa |= X86IsaFlags.Lzcnt;
         if ((features & TargetArchitectureFeatures.X86Avx) != 0)
             isa |= X86IsaFlags.Avx;
         if ((features & TargetArchitectureFeatures.X86Avx2) != 0)
-            isa |= X86IsaFlags.Avx | X86IsaFlags.Avx2 | X86IsaFlags.Bmi1 | X86IsaFlags.Bmi2 | X86IsaFlags.Fma;
+            isa |= X86IsaFlags.Avx | X86IsaFlags.Avx2 | X86IsaFlags.Bmi1 | X86IsaFlags.Bmi2 | X86IsaFlags.Fma | X86IsaFlags.F16c;
         if ((features & TargetArchitectureFeatures.X86Avx512) != 0)
-            isa |= X86IsaFlags.Avx512F | X86IsaFlags.Avx512BW | X86IsaFlags.Avx512DQ | X86IsaFlags.Avx512CD;
+            isa |= X86IsaFlags.Avx | X86IsaFlags.Avx2 | X86IsaFlags.Avx512F | X86IsaFlags.Avx512BW | X86IsaFlags.Avx512DQ | X86IsaFlags.Avx512CD;
         if ((features & TargetArchitectureFeatures.X86Avx512Vbmi) != 0)
             isa |= X86IsaFlags.Avx512Vbmi;
         if ((features & TargetArchitectureFeatures.X86Avx512Vbmi2) != 0)
@@ -1495,6 +1555,12 @@ public sealed class X86Target
             isa |= X86IsaFlags.Gfni;
         if ((features & TargetArchitectureFeatures.X86Serialize) != 0)
             isa |= X86IsaFlags.Serialize;
+        if ((features & TargetArchitectureFeatures.X86Avx512Icl) != 0)
+            isa |= X86IsaFlags.Avx512Ifma | X86IsaFlags.Avx512Vnni | X86IsaFlags.Avx512Bitalg | X86IsaFlags.Avx512Vpopcntdq;
+        if ((features & TargetArchitectureFeatures.X86Vaes) != 0)
+            isa |= X86IsaFlags.Vaes;
+        if ((features & TargetArchitectureFeatures.X86Sha) != 0)
+            isa |= X86IsaFlags.Sha;
 
         if (architecture == TargetArchitectureKind.I386)
             return new X86Target(32, X86AbiKind.Cdecl, isa, endianness, operatingSystem);

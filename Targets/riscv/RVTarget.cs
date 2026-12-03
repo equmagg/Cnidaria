@@ -272,6 +272,8 @@ public enum RVObjectRelocationKind : byte
     AbsolutePointer,
     Absolute32,
     Absolute64,
+    /// <summary>The 32-bit distance from the relocated field to the symbol</summary>
+    PcRelative32,
 }
 
 [Flags]

@@ -686,7 +686,7 @@ internal sealed class DeclarationCollector
         return false;
     }
 
-    private static bool TryParseEnumIntegerLiteral(string text, out long value)
+    internal static bool TryParseEnumIntegerLiteral(string text, out long value)
     {
         value = 0;
         if (string.IsNullOrWhiteSpace(text))
@@ -739,7 +739,8 @@ internal sealed class DeclarationCollector
             return;
 
         var name = identifier.Value.Text;
-        var declaredType = DeclaratorTypeBuilder.Build(initDeclarator.Declarator, specifiers.BaseType, _types, scope, _context);
+        QualifiedType baseType = DeclarationTypeParser.ApplyTrailingAttributes(specifiers.BaseType, initDeclarator.TrailingAttributeTokens, _types, _context);
+        QualifiedType declaredType = DeclaratorTypeBuilder.Build(initDeclarator.Declarator, baseType, _types, scope, _context);
         // An initializer completes an otherwise unspecified array bound
         declaredType = CompleteArrayTypeFromInitializer(declaredType, initDeclarator.Initializer, scope);
 
@@ -1353,6 +1354,8 @@ internal sealed class DeclarationTypeParser
         var tagNamePending = false;
         // Tokens inside a tag body belong to field declarations
         var braceDepth = 0;
+        int vectorAttribute = -1;
+        long vectorSize = 0;
 
         for (var i = 0; i < _tokens.Length; i++)
         {
@@ -1377,7 +1380,13 @@ internal sealed class DeclarationTypeParser
 
             if (token.Kind is SyntaxKind.AttributeKeyword or SyntaxKind.DeclspecKeyword)
             {
+                int start = i;
                 functionSpecifiers |= ReadAttributeSpecifiers(_tokens, ref i);
+                if (TryFindVectorSize(_tokens, start, i, out long size))
+                {
+                    vectorAttribute = start;
+                    vectorSize = size;
+                }
                 continue;
             }
 
@@ -1504,21 +1513,83 @@ internal sealed class DeclarationTypeParser
             }
         }
 
-        if (namedBaseType.HasValue)
-        {
-            var named = namedBaseType.Value;
-            return new DeclarationSpecifiers(
-                new QualifiedType(named.Type, named.Qualifiers | qualifiers),
-                storageClass,
-                qualifiers,
-                functionSpecifiers);
-        }
+        QualifiedType baseType = namedBaseType.HasValue
+            ? new QualifiedType(namedBaseType.Value.Type, namedBaseType.Value.Qualifiers | qualifiers)
+            : _types.Builtin(specified.BuiltinKind, qualifiers);
+        if (vectorAttribute >= 0)
+            baseType = CreateVectorType(baseType, vectorSize, _types, _context, _tokens[vectorAttribute]);
 
         return new DeclarationSpecifiers(
-            _types.Builtin(specified.BuiltinKind, qualifiers),
+            baseType,
             storageClass,
             qualifiers,
             functionSpecifiers);
+    }
+
+    public static QualifiedType ApplyTrailingAttributes(QualifiedType baseType, ImmutableArray<SyntaxToken> tokens, TypeCatalog types, DeclarationContext? context)
+    {
+        if (tokens.IsDefaultOrEmpty)
+            return baseType;
+
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            if (tokens[i].Kind is not (SyntaxKind.AttributeKeyword or SyntaxKind.DeclspecKeyword))
+                continue;
+            int start = i;
+            ReadAttributeSpecifiers(tokens, ref i);
+            if (TryFindVectorSize(tokens, start, i, out long size))
+                return CreateVectorType(baseType, size, types, context, tokens[start]);
+        }
+
+        return baseType;
+    }
+
+    private static bool TryFindVectorSize(ImmutableArray<SyntaxToken> tokens, int start, int end, out long size)
+    {
+        size = 0;
+        for (int i = start; i + 3 <= end && i + 3 < tokens.Length; i++)
+        {
+            if (tokens[i].Kind != SyntaxKind.IdentifierToken || tokens[i].Text is not ("vector_size" or "__vector_size__") ||
+                tokens[i + 1].Kind != SyntaxKind.OpenParenToken || tokens[i + 3].Kind != SyntaxKind.CloseParenToken)
+                continue;
+            if (!DeclarationCollector.TryParseEnumIntegerLiteral(tokens[i + 2].Text, out size))
+                size = -1;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static QualifiedType CreateVectorType(QualifiedType elementType, long size, TypeCatalog types, DeclarationContext? context, SyntaxToken attribute)
+    {
+        if (elementType.Type is not BuiltinType element)
+            return ReportVector(context, $"'vector_size' cannot apply to '{elementType.ToDisplayString()}'.", attribute);
+        int elementSize = element.BuiltinKind switch
+        {
+            BuiltinTypeKind.Char or BuiltinTypeKind.SignedChar or BuiltinTypeKind.UnsignedChar => 1,
+            BuiltinTypeKind.Short or BuiltinTypeKind.UnsignedShort => 2,
+            BuiltinTypeKind.Int or BuiltinTypeKind.UnsignedInt or BuiltinTypeKind.Float => 4,
+            BuiltinTypeKind.LongLong or BuiltinTypeKind.UnsignedLongLong or BuiltinTypeKind.Double => 8,
+            // Re-parses carry no target, and only the LLP64 targets narrow long
+            BuiltinTypeKind.Long or BuiltinTypeKind.UnsignedLong => context?.Target.SizeOf(element) ?? 8,
+            _ => 0,
+        };
+        if (elementSize == 0)
+            return ReportVector(context, $"'vector_size' cannot apply to '{elementType.ToDisplayString()}'.", attribute);
+        if (size is not (16 or 32 or 64))
+            return ReportVector(context, $"A vector of {size} bytes is not supported. The size must be 16, 32 or 64.", attribute);
+
+        VectorType vector = types.VectorOf(new QualifiedType(element), elementSize, (int)size);
+
+        return new QualifiedType(vector, elementType.Qualifiers);
+    }
+
+    private static QualifiedType ReportVector(DeclarationContext? context, string message, SyntaxToken attribute)
+    {
+        if (context is not null && !context.Diagnostics.Exists(diagnostic => diagnostic.Position == attribute.Span && diagnostic.Message == message))
+            context.Diagnostics.Add(SemanticDiagnostic.Error(message, attribute.Span));
+
+        return new QualifiedType(CErrorType.Instance);
     }
 
     /// <summary>Reports whether a token is a type specifier, after which a typedef name is the declared identifier instead</summary>

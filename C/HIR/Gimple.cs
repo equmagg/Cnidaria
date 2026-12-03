@@ -119,6 +119,7 @@ public enum GimpleNodeKind : ushort
 
     PhiStatement,
     GimpleName,
+    VectorStatement,
 }
 
 /// <summary>Identifies the semantic conversion preserved by a lowered expression</summary>
@@ -967,6 +968,56 @@ public sealed class GimpleAsmStatement : GimpleStatement
         Clobbers = clobbers.IsDefault ? ImmutableArray<string>.Empty : clobbers;
         GotoLabels = gotoLabels.IsDefault ? ImmutableArray<GimpleLabel>.Empty : gotoLabels;
     }
+}
+
+public enum VectorOperation : byte
+{
+    Length,
+    Broadcast,
+    Load,
+    Store,
+    Unary,
+    Binary,
+    Reduce,
+    Extract,
+    Compare,
+    Select,
+    MaskedLoad,
+    Convert,
+}
+
+/// <summary>One vector operation with an explicit active length and optional inactive-lane value</summary>
+public sealed class GimpleVectorStatement : GimpleStatement
+{
+    public override GimpleNodeKind Kind => GimpleNodeKind.VectorStatement;
+    public VectorOperation Operation { get; }
+    public GimpleTreeCode Code { get; }
+    public VectorType VectorType { get; }
+    public GimpleName? Result { get; }
+    // Length has an AVL operand, all other operations end with their active length
+    // A binary operation may append a passthrough value whose inactive lanes must survive
+    // Integer lane arithmetic wraps at element width, including partial reductions
+    // Masks select active lanes, a masked load leaves inactive lanes unspecified and never accesses their memory
+    // Extract takes a vector and a lane index below the active length
+    public ImmutableArray<GimpleValue> Operands { get; }
+
+    internal GimpleVectorStatement(VectorOperation operation, GimpleTreeCode code, VectorType vectorType,
+        GimpleName? result, ImmutableArray<GimpleValue> operands)
+        : base(result?.Syntax)
+    {
+        Operation = operation;
+        Code = code;
+        VectorType = vectorType;
+        Result = result;
+        Operands = operands;
+    }
+
+    internal GimpleVectorStatement WithOperands(ImmutableArray<GimpleValue> operands)
+        => operands.SequenceEqual(Operands) ? this : new(Operation, Code, VectorType, Result, operands);
+
+    public override string ToString()
+        => (Result is null ? string.Empty : Result + " = ") + "vector_" + Operation.ToString().ToLowerInvariant() +
+            (Code == GimpleTreeCode.None ? string.Empty : "." + GimpleOperators.Name(Code)) + "(" + string.Join(", ", Operands) + ")";
 }
 
 /// <summary>Preserves a statement position without semantic work</summary>

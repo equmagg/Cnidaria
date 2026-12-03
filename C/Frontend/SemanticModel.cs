@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Collections.Immutable;
@@ -804,6 +805,9 @@ public sealed class TargetInfo
             case BuiltinType builtin:
                 return GetPrimitiveLayout(builtin.BuiltinKind).Size;
 
+            case VectorType vector:
+                return vector.IsScalable ? throw new InvalidOperationException("A scalable vector has no static storage size") : vector.FixedSize;
+
             case RVVectorType vector:
                 return Math.Max(1, TargetRegisterInfo.VectorRegisterSize(this) * vector.RegisterCount);
 
@@ -847,6 +851,9 @@ public sealed class TargetInfo
         {
             case BuiltinType builtin:
                 return GetPrimitiveLayout(builtin.BuiltinKind).Alignment;
+
+            case VectorType vector:
+                return vector.IsScalable ? 16 : vector.FixedSize;
 
             case RVVectorType:
                 return Math.Max(1, TargetRegisterInfo.VectorRegisterSize(this));
@@ -1165,6 +1172,36 @@ public sealed class BuiltinType : CType
                 return "<builtin>";
         }
     }
+}
+
+/// <summary>A vector of scalar elements, either a fixed byte width or one scalable register</summary>
+public sealed class VectorType : CType
+{
+    public QualifiedType ElementType { get; }
+    public int ElementSize { get; }
+    public int FixedSize { get; }
+    public bool IsScalable => FixedSize == 0;
+    public bool IsMask { get; }
+    // Mixed-width operations share a lane count by using a fraction of the register for narrower elements
+    public int RegisterScaleLog2 { get; }
+    // An accumulator carried across scalable iterations needs the lanes past a short last vl left as they were
+    public bool KeepsTail { get; }
+    public int PayloadSize => FixedSize >> -RegisterScaleLog2;
+    public override TypeKind Kind => TypeKind.Vector;
+
+    internal VectorType(QualifiedType elementType, int elementSize, int fixedSize, bool isMask = false, int registerScaleLog2 = 0, bool keepsTail = false)
+    {
+        ElementType = elementType;
+        ElementSize = elementSize;
+        FixedSize = fixedSize;
+        IsMask = isMask;
+        RegisterScaleLog2 = registerScaleLog2;
+        KeepsTail = keepsTail;
+    }
+
+    public override string ToDisplayString()
+        => (IsMask ? "mask<" : "vector<") + ElementType.ToDisplayString() + ", " +
+            (IsScalable ? "scalable/" + (1 << -RegisterScaleLog2) : (PayloadSize / ElementSize).ToString()) + ">";
 }
 
 /// <summary>Describes a scalable vector built-in and its element properties</summary>
@@ -1499,6 +1536,12 @@ public sealed class TypeCatalog
     public BuiltinType LongDouble { get; } = new BuiltinType(BuiltinTypeKind.LongDouble);
 
     private TypeCatalog() { }
+
+    private readonly ConcurrentDictionary<(CType Element, int ElementSize, int Size), VectorType> _vectors = new();
+
+    /// <summary>Gets the one fixed-width vector type of an element and byte size</summary>
+    public VectorType VectorOf(QualifiedType elementType, int elementSize, int size)
+        => _vectors.GetOrAdd((elementType.Type, elementSize, size), static key => new VectorType(new QualifiedType(key.Element), key.ElementSize, key.Size));
 
     /// <summary>Creates a pointer type</summary>
     public PointerType PointerTo(QualifiedType pointee)

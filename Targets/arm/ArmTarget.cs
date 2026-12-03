@@ -290,6 +290,8 @@ public enum ArmObjectRelocationKind : byte
     Absolute64,
     ArmMovw16,
     ArmMovt16,
+    /// <summary>The 32-bit distance from the relocated field itself to the symbol</summary>
+    PcRelative32,
 }
 
 public enum ArmRelocationKind : byte
