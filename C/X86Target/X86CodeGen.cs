@@ -161,6 +161,9 @@ public sealed partial class X86CodeGenerator
         public static bool ReadsRegister(LirOperand operand, LirVirtualRegister register)
             => operand.Kind == LirOperandKind.Register && ReferenceEquals(operand.Register, register);
 
+        public LirInstruction? FoldedOperandSource(ImmutableArray<LirInstruction> instructions, int index)
+            => null;
+
         public bool ReadsRightAfterWrite(LirInstruction instruction)
         {
             var target = _target;
@@ -192,6 +195,9 @@ public sealed partial class X86CodeGenerator
 
         public int StackAccessScratch(int spillAreaEnd, bool dynamicStack)
             => 0;
+
+        public bool PassesBitsUnchanged(LirFunction function, LirInstruction conversion)
+            => false;
 
         public static bool IsSameValue(LirOperand left, LirOperand right)
             => left.Kind == LirOperandKind.Register && right.Kind == LirOperandKind.Register &&
@@ -1828,10 +1834,11 @@ public sealed partial class X86CodeGenerator
         {
             FindFoldableLoads();
             FindDivRemPairs();
+            bool reachesEpilogue = ReachesEpilogue();
             _currentInstructionPosition = 0;
             for (var blockIndex = 0; blockIndex < _function.Blocks.Length; blockIndex++)
             {
-                if (blockIndex == _function.ColdBlockStart)
+                if (blockIndex == _function.ColdBlockStart && reachesEpilogue)
                     EmitEpilogue();
                 var block = _function.Blocks[blockIndex];
                 if (_jumpOnlyBlocks.ContainsKey(block))
@@ -1871,7 +1878,7 @@ public sealed partial class X86CodeGenerator
                 }
             }
             _fallthroughBlock = null;
-            if (_function.ColdBlockStart >= _function.Blocks.Length)
+            if (_function.ColdBlockStart >= _function.Blocks.Length && reachesEpilogue)
                 EmitEpilogue();
         }
 
@@ -2003,6 +2010,12 @@ public sealed partial class X86CodeGenerator
         public void EmitEpilogue()
         {
             _owner.DefineLabel(_epilogueLabel);
+            EmitFrameTeardown();
+            Emit(X86Instruction.Ret());
+        }
+
+        private void EmitFrameTeardown()
+        {
             if (_allocation.Frame.HasDynamicStack)
                 Emit(X86Instruction.Binary(X86InstrKind.Mov, StackPointer(), Reg(X86Register.Rbp, _wordSize)));
             RestoreCalleeSavedVectorRegisters();
@@ -2012,7 +2025,23 @@ public sealed partial class X86CodeGenerator
                 Emit(X86Instruction.Binary(X86InstrKind.Add, StackPointer(), Imm(_frameSize)));
             for (var i = _savedGeneralRegisters.Count - 1; i >= 0; i--)
                 Emit(X86Instruction.Unary(X86InstrKind.Pop, Reg(ToX86Register(_savedGeneralRegisters[i], _owner._machineTarget), _wordSize)));
-            Emit(X86Instruction.Ret());
+        }
+
+        // Only a return or a jump without a target leads there; tail calls leave on their own
+        private bool ReachesEpilogue()
+        {
+            foreach (var block in _function.Blocks)
+            {
+                foreach (var instruction in block.Instructions)
+                {
+                    if (instruction.Kind == LirInstructionKind.Return ||
+                        instruction.Kind == LirInstructionKind.Jump && instruction.Target is null ||
+                        instruction.Kind == LirInstructionKind.Branch && (instruction.TrueTarget is null || instruction.FalseTarget is null))
+                        return true;
+                }
+            }
+
+            return false;
         }
 
         private int ComputeFrameSize()
@@ -2061,7 +2090,7 @@ public sealed partial class X86CodeGenerator
             {
                 foreach (var instruction in block.Instructions)
                 {
-                    if (instruction.Kind == LirInstructionKind.Call ||
+                    if (instruction.Kind == LirInstructionKind.Call && !instruction.IsTailCall ||
                         instruction.Kind == LirInstructionKind.InlineAssembly &&
                         (instruction.SourceStatement is not GimpleAsmStatement asmStatement || InlineAsmConstraints.MayCall(asmStatement, _owner._target)))
                         return false;
@@ -2269,7 +2298,7 @@ public sealed partial class X86CodeGenerator
                     EmitReturnBuffer(instruction);
                     break;
                 case LirInstructionKind.Unreachable:
-                    // The epilogue always follows the blocks, so the return address of a call that cannot return stays inside the function
+                    // Unwinders look a return address up one byte back, so a call that cannot return may end the function
                     break;
                 default:
                     throw Unsupported(instruction, $"Unsupported LIR instruction kind for x86 codegen: {instruction.Kind}.");
@@ -4498,6 +4527,15 @@ public sealed partial class X86CodeGenerator
                     EmitCommutativeBinary(X86InstrKind.Xor, left, right, dst, instruction, size);
                     break;
                 case "*":
+                    if (size == 1)
+                    {
+                        // x86 has no 8-bit two-operand imul; a 32-bit product has the same low byte
+                        LoadOperandInto(left, dst, instruction, size);
+                        X86Operand narrow = LoadOperandForRead(right, Scratch1, instruction, size);
+                        if (narrow.Kind != X86OperandKind.Register) { MoveIntoRegister(Scratch1, narrow, size); narrow = Reg(Scratch1, size); }
+                        Emit(X86Instruction.Binary(X86InstrKind.Imul, Reg(dst, 4), Reg(narrow.Register, 4)));
+                        break;
+                    }
                     if (left.Kind != LirOperandKind.Immediate && right.Kind == LirOperandKind.Immediate && right.Immediate is not string &&
                         FitsSignedInt32(ConvertIntegerConstant(right.Immediate)))
                     {
@@ -5887,7 +5925,11 @@ public sealed partial class X86CodeGenerator
                 LoadVariadicHomePointer(instruction);
 
                 var callee = instruction.Operands[0];
-                if (callee.Kind == LirOperandKind.Symbol && callee.Symbol is not null)
+                if (instruction.IsTailCall)
+                {
+                    EmitTailJump(callee, instruction);
+                }
+                else if (callee.Kind == LirOperandKind.Symbol && callee.Symbol is not null)
                 {
                     Emit(X86Instruction.Branch(X86InstrKind.Call, X86Operand.SymbolOperand(_owner.GetSymbolLabel(callee.Symbol), 4, X86ObjectRelocationKind.Relative32)));
                 }
@@ -5910,6 +5952,43 @@ public sealed partial class X86CodeGenerator
             if (instruction.Result is not null)
                 LoadReturnValue(instruction.Result, instruction);
             RestoreCallPreservations(preservations);
+        }
+
+        // The target has to outlive the teardown, which frees the frame and reloads the callee-saved registers
+        private void EmitTailJump(LirOperand callee, LirInstruction instruction)
+        {
+            X86Operand target = callee.Kind == LirOperandKind.Symbol && callee.Symbol is not null
+                ? X86Operand.SymbolOperand(_owner.GetSymbolLabel(callee.Symbol), 4, X86ObjectRelocationKind.Relative32)
+                : LoadOperandForRead(callee, Scratch0, instruction, _wordSize);
+            if (target.Kind == X86OperandKind.Memory || target.Kind == X86OperandKind.Register && IsRestoredByTeardown(target.Register))
+            {
+                Emit(X86Instruction.Binary(X86InstrKind.Mov, Reg(Scratch0, _wordSize), target));
+                target = Reg(Scratch0, _wordSize);
+            }
+
+            EmitVzeroupperBefore(X86InstrKind.Call);
+            EmitFrameTeardown();
+            Emit(X86Instruction.Branch(X86InstrKind.Jmp, target));
+        }
+
+        private bool IsRestoredByTeardown(X86Register register)
+        {
+            if (register == X86Register.Rbp && _allocation.Frame.HasDynamicStack)
+                return true;
+            foreach (var saved in _savedGeneralRegisters)
+            {
+                if (ToX86Register(saved, _owner._machineTarget) == register)
+                    return true;
+            }
+
+            return false;
+        }
+
+        // A tail call hands its stack arguments over in the area this function's own arguments came in
+        private X86Operand OutgoingArgument(LirInstruction instruction, AbiLocation location, int size)
+        {
+            int offset = location.StackByteOffset(_stackArgumentSlotSize);
+            return instruction.IsTailCall ? Mem(FrameBase, IncomingStackOffset(offset), size) : Mem(X86Register.Rsp, offset, size);
         }
 
         private void SaveCallPreservations(ImmutableArray<CallPreservation> preservations)
@@ -6067,7 +6146,7 @@ public sealed partial class X86CodeGenerator
             }
             if (loc.Kind == AbiLocationKind.Stack)
             {
-                Emit(X86Instruction.Binary(X86InstrKind.Mov, Mem(X86Register.Rsp, loc.StackByteOffset(_stackArgumentSlotSize), _wordSize), Reg(address, _wordSize)));
+                Emit(X86Instruction.Binary(X86InstrKind.Mov, OutgoingArgument(instruction, loc, _wordSize), Reg(address, _wordSize)));
                 return;
             }
             throw Unsupported(instruction, "Unsupported hidden return buffer ABI location.");
@@ -6246,7 +6325,7 @@ public sealed partial class X86CodeGenerator
 
             if (location.Kind == AbiLocationKind.Stack)
             {
-                Emit(X86Instruction.Binary(X86InstrKind.Mov, Mem(X86Register.Rsp, location.StackByteOffset(_stackArgumentSlotSize), _wordSize), Reg(address, _wordSize)));
+                Emit(X86Instruction.Binary(X86InstrKind.Mov, OutgoingArgument(instruction, location, _wordSize), Reg(address, _wordSize)));
                 return;
             }
 
@@ -6270,7 +6349,7 @@ public sealed partial class X86CodeGenerator
                 }
                 if (location.Kind == AbiLocationKind.Stack)
                 {
-                    EmitFloatingStore(Mem(X86Register.Rsp, location.StackByteOffset(_stackArgumentSlotSize), FloatingStorageSize(operand.Type)), fpArgumentSource, operand.Type);
+                    EmitFloatingStore(OutgoingArgument(instruction, location, FloatingStorageSize(operand.Type)), fpArgumentSource, operand.Type);
                     return;
                 }
                 throw Unsupported(instruction, "Unsupported floating-point ABI argument location.");
@@ -6286,7 +6365,7 @@ public sealed partial class X86CodeGenerator
                 }
                 if (location.Kind != AbiLocationKind.Stack)
                     throw Unsupported(instruction, "Unsupported vector ABI argument location.");
-                EmitOperandToMemory(operand, Mem(X86Register.Rsp, location.StackByteOffset(_stackArgumentSlotSize), vector.FixedSize), vector.FixedSize, instruction);
+                EmitOperandToMemory(operand, OutgoingArgument(instruction, location, vector.FixedSize), vector.FixedSize, instruction);
                 return;
             }
 
@@ -6308,7 +6387,7 @@ public sealed partial class X86CodeGenerator
 
             if (location.Kind == AbiLocationKind.Stack)
             {
-                var destination = Mem(X86Register.Rsp, location.StackByteOffset(_stackArgumentSlotSize), Math.Max(1, size));
+                var destination = OutgoingArgument(instruction, location, Math.Max(1, size));
                 if (RequiresBlockCopyStorage(operand.Type))
                     EmitMemoryCopy(Displaced(AggregateStorage(operand, Scratch0, instruction), sourceOffset), destination, size);
                 else
@@ -8280,9 +8359,15 @@ public sealed partial class X86CodeGenerator
                 instruction = BindScratchPlaceholders(instruction);
             if (_owner._scratchBorrowed && instruction.Opcode is X86InstrKind.Jmp or X86InstrKind.Jcc or X86InstrKind.Ret or X86InstrKind.Call)
                 RestoreBorrowedScratch();
-            if (_vectorWidth > 16 && instruction.Opcode is X86InstrKind.Call or X86InstrKind.Ret && !PassesWideVector(instruction.Opcode))
-                _owner.Emit(new X86Instruction(X86InstrKind.Vzeroupper));
+            if (instruction.Opcode is X86InstrKind.Call or X86InstrKind.Ret)
+                EmitVzeroupperBefore(instruction.Opcode);
             _owner.Emit(instruction);
+        }
+
+        private void EmitVzeroupperBefore(X86InstrKind opcode)
+        {
+            if (_vectorWidth > 16 && !PassesWideVector(opcode))
+                _owner.Emit(new X86Instruction(X86InstrKind.Vzeroupper));
         }
 
         private bool PassesWideVector(X86InstrKind opcode)

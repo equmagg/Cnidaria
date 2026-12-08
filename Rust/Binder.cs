@@ -4,6 +4,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using System.Text;
 
 namespace Cnidaria.Rust;
 
@@ -31,6 +32,8 @@ internal sealed class Binder
     private readonly BindingScope _externPrelude, _stdPrelude;
     internal readonly Dictionary<string, Symbol> LangItems = new(StringComparer.Ordinal);
     internal readonly List<ImplSymbol> LocalImpls = new();
+    internal readonly Dictionary<object, List<ImplSymbol>> PrimitiveImpls = new();
+    private bool _coherenceIsCore;
     private readonly Dictionary<ImplSymbol, (ImplItemSyntax Syntax, ImmutableArray<ItemSyntax> Items)> _implItems = new();
     private readonly Dictionary<Symbol, ParamEnv> _environments = new();
     private List<(InferenceTypeSymbol Variable, TypeSymbol? Binding, InferenceKind Constraint, bool Never, TypeSymbol? Default)>? _undo;
@@ -55,6 +58,11 @@ internal sealed class Binder
     {
         ModuleSymbol crate = library.Crate;
         foreach (ImplSymbol impl in library.LocalImpls) AddImpl(impl);
+        foreach ((object head, List<ImplSymbol> impls) in library.PrimitiveImpls)
+        {
+            if (!PrimitiveImpls.TryGetValue(head, out List<ImplSymbol>? list)) PrimitiveImpls.Add(head, list = new());
+            list.AddRange(impls);
+        }
         _externCrates.Add(crate.Name, crate);
         _externPrelude.Add(crate.Name, SymbolNamespace.Type, crate);
         foreach (ScopeEntry entry in crate.Scope.Entries)
@@ -100,6 +108,7 @@ internal sealed class Binder
         IndirectTypeSymbol r => new IndirectTypeSymbol(r.Kind, Zonk(r.ElementType), r.IsMutable, r.Lifetime),
         FunctionTypeSymbol f => new FunctionTypeSymbol(f.ParameterTypes.Select(Zonk).ToImmutableArray(), Zonk(f.ReturnType), f.IsUnsafe, f.Abi),
         ProjectionTypeSymbol p => new ProjectionTypeSymbol(p.Item, Zonk(p.SelfType), p.TraitArguments.Select(Zonk).ToImmutableArray()),
+        ClosureTypeSymbol c when !c.TypeArguments.IsEmpty => new ClosureTypeSymbol(c.Closure, c.TypeArguments.Select(Zonk).ToImmutableArray()),
         var resolved => resolved
     };
 
@@ -107,7 +116,7 @@ internal sealed class Binder
     private abstract record Candidate;
     private sealed record EnvironmentCandidate(TraitReference Bound) : Candidate;
     private sealed record ImplCandidate(ImplSymbol Impl) : Candidate;
-    private sealed record BuiltinCandidate(ImmutableArray<TraitReference> Nested) : Candidate;
+    private sealed record BuiltinCandidate(ImmutableArray<TraitReference> Nested, TypeSymbol? Inputs = null) : Candidate;
     // Impls of one trait, grouped by the head of their self type; blanket impls match every head
     private sealed class ImplIndex
     {
@@ -119,7 +128,7 @@ internal sealed class Binder
     private static readonly object ReferenceHead = new(), MutableReferenceHead = new(), PointerHead = new(), MutablePointerHead = new(), FunctionHead = new();
     private readonly Dictionary<TraitSymbol, ImplIndex> _traitImpls = new();
     private readonly List<Obligation> _obligations = new();
-    internal TraitSymbol? SizedTrait, CopyTrait, CloneTrait;
+    internal TraitSymbol? SizedTrait, CopyTrait, CloneTrait, FnOnceTrait, FnMutTrait, FnTrait;
 
     private void AddImpl(ImplSymbol impl)
     {
@@ -144,6 +153,11 @@ internal sealed class Binder
         return ImplCandidates(reference.Trait, TypeHead(reference.Self)).Where(other => index.Order[other] < order);
     }
     // Fast rejection by the outermost type constructor; null matches every type
+    internal IEnumerable<ImplSymbol> InherentImpls(TypeSymbol type) => type.Resolve() switch
+    {
+        NamedTypeSymbol named => named.Definition.InherentImpls,
+        TypeSymbol other => TypeHead(other) is object head && PrimitiveImpls.TryGetValue(head, out List<ImplSymbol>? impls) ? impls : []
+    };
     private static object? TypeHead(TypeSymbol type) => type.Resolve() switch
     {
         NamedTypeSymbol named => named.Definition,
@@ -153,6 +167,7 @@ internal sealed class Binder
         TupleTypeSymbol tuple => tuple.Elements.Length,
         SequenceTypeSymbol sequence => sequence.Kind,
         FunctionTypeSymbol => FunctionHead,
+        ClosureTypeSymbol closure => closure.Closure,
         _ => null
     };
 
@@ -227,9 +242,16 @@ internal sealed class Binder
             if (IsSized(self) && self is not ParameterTypeSymbol { Parameter.IsMaybeSized: true }) candidate = new BuiltinCandidate([]);
             return true;
         }
+        if (IsFnFamily(goal.Trait))
+        {
+            if (!Callable(self, out ImmutableArray<TypeSymbol> inputs, out _, out ClosureKind kind)) return false;
+            if (kind <= FnKind(goal.Trait)) candidate = new BuiltinCandidate([], new TupleTypeSymbol(inputs));
+            return true;
+        }
         if (!ReferenceEquals(goal.Trait, CopyTrait) && !ReferenceEquals(goal.Trait, CloneTrait)) return false;
         switch (self)
         {
+            case ClosureTypeSymbol closure: candidate = new BuiltinCandidate(Types.CaptureTypes(closure).Select(t => goal with { Self = t }).ToImmutableArray()); return true;
             case TupleTypeSymbol tuple: candidate = new BuiltinCandidate(tuple.Elements.Select(e => goal with { Self = e }).ToImmutableArray()); return true;
             case SequenceTypeSymbol { Kind: TypeKind.Array } array: candidate = new BuiltinCandidate([goal with { Self = array.ElementType }]); return true;
             case FunctionTypeSymbol or PrimitiveTypeSymbol { Kind: TypeKind.Never }: candidate = new BuiltinCandidate([]); return true;
@@ -242,7 +264,9 @@ internal sealed class Binder
         switch (candidate)
         {
             case EnvironmentCandidate environment: return Unify(goal, environment.Bound) ? [] : null;
-            case BuiltinCandidate builtin: return builtin.Nested.Select(r => (Predicate)new TraitPredicate(r)).ToList();
+            case BuiltinCandidate builtin:
+                if (builtin.Inputs is not null && !Unify(goal.Arguments[0], builtin.Inputs)) return null;
+                return builtin.Nested.Select(r => (Predicate)new TraitPredicate(r)).ToList();
             case ImplCandidate { Impl: var impl }:
             {
                 Dictionary<TypeParameterSymbol, TypeSymbol> substitution = Instantiate(impl, fresh);
@@ -286,7 +310,8 @@ internal sealed class Binder
                 var nested = new List<Predicate>();
                 TypeSymbol? value = Project(projection.Projection, env, nested, Probing, depth);
                 if (value is null) return Evaluation.Ambiguous;
-                if (!Unify(value, projection.Type)) return Evaluation.Fails;
+                if (value is ProjectionTypeSymbol forwarded && !TypeSystem.Same(forwarded, projection.Projection)) nested.Add(projection with { Projection = forwarded });
+                else if (!Unify(value, projection.Type)) return Evaluation.Fails;
                 return EvaluateNested(nested, env, depth);
             }
         }
@@ -329,6 +354,10 @@ internal sealed class Binder
                 nested.AddRange(impl.Predicates.Select(p => Types.Substitute(p, substitution)));
                 return impl.AssociatedTypes.TryGetValue(projection.Item, out TypeSymbol? value) ? Types.Substitute(value, substitution) : Types.Error;
             }
+            case BuiltinCandidate builtin when ReferenceEquals(projection.Item, FnOutput) && Callable(goal.Self.Resolve(), out _, out TypeSymbol output, out _):
+                if (ConfirmCandidate(builtin, goal, fresh) is not List<Predicate> confirmed) return Types.Error;
+                nested.AddRange(confirmed);
+                return output;
             case EnvironmentCandidate environment:
                 Unify(goal, environment.Bound);
                 foreach (ProjectionPredicate equality in env.Predicates.OfType<ProjectionPredicate>())
@@ -343,6 +372,7 @@ internal sealed class Binder
     }
 
     internal void RegisterObligation(Predicate predicate, ParamEnv env, SyntaxNode syntax, SyntaxTree tree) => _obligations.Add(new Obligation(predicate, env, syntax, tree, 0));
+    internal IEnumerable<Predicate> PendingPredicates => _obligations.Select(o => o.Predicate);
     internal void SelectWherePossible()
     {
         bool progress;
@@ -390,6 +420,11 @@ internal sealed class Binder
                 nested = new List<Predicate>();
                 TypeSymbol? value = Project(projection.Projection, obligation.Env, nested, Fill, obligation.Depth);
                 if (value is null) return Evaluation.Ambiguous;
+                if (value is ProjectionTypeSymbol forwarded && !TypeSystem.Same(forwarded, projection.Projection))
+                {
+                    nested.Add(projection with { Projection = forwarded });
+                    return Evaluation.Holds;
+                }
                 return Unify(value, projection.Type) ? Evaluation.Holds : Evaluation.Fails;
             }
         }
@@ -421,6 +456,29 @@ internal sealed class Binder
     private static bool Contains(TraitReference reference, Func<TypeSymbol, bool> predicate)
         => Contains(reference.Self, predicate) || reference.Arguments.Any(a => Contains(a, predicate));
 
+    internal bool IsFnFamily(TraitSymbol? trait) => trait is not null && (ReferenceEquals(trait, FnTrait) || ReferenceEquals(trait, FnMutTrait) || ReferenceEquals(trait, FnOnceTrait));
+    internal AssociatedTypeSymbol? FnOutput => FnOnceTrait?.AssociatedTypes.FirstOrDefault(a => a.Name == "Output");
+    internal ClosureKind FnKind(TraitSymbol trait) => ReferenceEquals(trait, FnTrait) ? ClosureKind.Fn : ReferenceEquals(trait, FnMutTrait) ? ClosureKind.FnMut : ClosureKind.FnOnce;
+    internal bool Callable(TypeSymbol type, out ImmutableArray<TypeSymbol> inputs, out TypeSymbol output, out ClosureKind kind)
+    {
+        switch (type)
+        {
+            case ClosureTypeSymbol closure:
+                (inputs, output) = Signature(closure);
+                kind = closure.Closure.ClosureKind;
+                return true;
+            case FunctionTypeSymbol function when !function.IsUnsafe && function.Abi == "Rust":
+                (inputs, output, kind) = (function.ParameterTypes, function.ReturnType, ClosureKind.Fn);
+                return true;
+        }
+        (inputs, output, kind) = ([], Types.Error, ClosureKind.Fn);
+        return false;
+    }
+    internal (ImmutableArray<TypeSymbol> Inputs, TypeSymbol Output) Signature(ClosureTypeSymbol closure)
+    {
+        Dictionary<TypeParameterSymbol, TypeSymbol> substitution = TypeSystem.Substitution(closure);
+        return (closure.Closure.ParameterTypes.Select(t => Types.Substitute(t, substitution)).ToImmutableArray(), Types.Substitute(closure.Closure.ReturnType, substitution));
+    }
     internal bool Holds(TraitSymbol? trait, TypeSymbol type, ParamEnv env)
         => trait is not null && Evaluate(new TraitPredicate(new TraitReference(trait, type, [])), env) == Evaluation.Holds;
     // Primitive, shared reference and raw pointer Copy comes from core's impls; this mirrors them without selection
@@ -455,6 +513,27 @@ internal sealed class Binder
         });
     }
 
+    internal (GlobalSymbol Constant, ImmutableArray<TypeSymbol> Arguments) ResolveConstant(GlobalSymbol constant, ImmutableArray<TypeSymbol> arguments)
+    {
+        if (constant.ContainingSymbol is not TraitSymbol trait || arguments.Length != trait.TypeParameters.Length + 1) return (constant, arguments);
+        var goal = new TraitReference(trait, arguments[0], arguments[1..]);
+        return Probe(() =>
+        {
+            List<Candidate> candidates = AssembleCandidates(goal, ParamEnv.Empty, out _);
+            if (candidates is not [ImplCandidate { Impl: ImplSymbol impl }]) return (constant, arguments);
+            Dictionary<TypeParameterSymbol, TypeSymbol> substitution = Instantiate(impl, Probing);
+            if (!Unify(goal, Types.Substitute(impl.Trait!, substitution)) || impl.Constants.FirstOrDefault(c => c.Name == constant.Name) is not GlobalSymbol defined)
+                return (constant, arguments);
+            return (defined, impl.TypeParameters.Select(p => Zonk(substitution[p])).ToImmutableArray());
+        });
+    }
+    internal static ImmutableArray<TypeParameterSymbol> GenericsOf(GlobalSymbol constant) => constant.ContainingSymbol switch
+    {
+        TraitSymbol trait => trait.Generics,
+        ImplSymbol impl => impl.TypeParameters,
+        _ => []
+    };
+
     private bool Overlap(ImplSymbol first, ImplSymbol second) => Probe(() =>
     {
         Dictionary<TypeParameterSymbol, TypeSymbol> left = Instantiate(first, Probing), right = Instantiate(second, Probing);
@@ -473,6 +552,17 @@ internal sealed class Binder
     }
     internal void Unsupported(SyntaxTree tree, SyntaxNode syntax, string feature)
         => Error(tree, syntax, $"{feature} is not supported by semantic binding yet.", "RSEM0002");
+    internal bool Enabled(IEnumerable<AttributeSyntax> attributes, SyntaxTree tree)
+    {
+        foreach (AttributeSyntax attribute in attributes)
+        {
+            if (AttributeName(attribute) != "cfg") continue;
+            if (attribute.Input is not TokenTreeSyntax predicate) { Error(tree, attribute, "The cfg attribute requires a predicate."); continue; }
+            try { if (!MacroExpander.Configuration(predicate, tree, _compilation.Options.PointerWidth, _compilation.Options.TargetArchitecture)) return false; }
+            catch (MacroException e) { Error(tree, attribute, e.Message); }
+        }
+        return true;
+    }
     private static string AttributeName(AttributeSyntax attribute) => attribute.Path?.Segments.FirstOrDefault()?.Identifier.ValueText ?? "";
 
     internal MacroScope? MacrosFor(SyntaxNode? item) => item is null ? _macroScope : _itemMacros.TryGetValue(item, out MacroScope? scope) ? scope : _macroScope;
@@ -497,7 +587,7 @@ internal sealed class Binder
         }
         return new MacroScope(definition, scope);
     }
-    private MacroDefinition? ResolveMacro(MacroExpressionSyntax invocation, MacroScope? scope, SyntaxTree tree, ModuleSymbol module)
+    internal MacroDefinition? ResolveMacro(MacroExpressionSyntax invocation, MacroScope? scope, SyntaxTree tree, ModuleSymbol module, bool diagnose = true)
     {
         PathSegmentSyntax[] segments = invocation.Path?.Segments.ToArray() ?? [];
         Symbol? symbol = null;
@@ -515,7 +605,7 @@ internal sealed class Binder
             RecordSymbol(tree, invocation, macro);
             return macro.Definition;
         }
-        Error(tree, invocation, $"Cannot find macro '{string.Join("::", segments.Select(s => Name(s.Identifier)))}' in this scope.", "RMAC0002");
+        if (diagnose) Error(tree, invocation, $"Cannot find macro '{string.Join("::", segments.Select(s => Name(s.Identifier)))}' in this scope.", "RMAC0002");
         return null;
     }
     private static bool IsGlobal(PathSyntax path) => path.Children.FirstOrDefault().IsToken && path.Children[0].Token.Kind == SyntaxKind.ColonColonToken;
@@ -533,7 +623,7 @@ internal sealed class Binder
         try
         {
             if (definition.Builtin != BuiltinMacro.None)
-                return new MacroExpansion(definition, _expander.ExpandBuiltin(definition.Builtin, input, new BuiltinContext(tree, invocation.Span, mark, module.QualifiedName, _compilation.Options.PointerWidth)));
+                return new MacroExpansion(definition, _expander.ExpandBuiltin(definition.Builtin, input, new BuiltinContext(tree, invocation.Span, mark, module.QualifiedName, _compilation.Options.PointerWidth, _compilation.Options.TargetArchitecture)));
             var match = _expander.Match(definition, input);
             if (match is null) { Error(tree, invocation, $"No rules of macro '{definition.Name}!' match this invocation.", "RMAC0004"); return null; }
             return new MacroExpansion(definition, MacroExpander.Transcribe(match.Value.Rule, match.Value.Bindings, invocation.Span, mark));
@@ -559,6 +649,12 @@ internal sealed class Binder
     {
         if (Expand(invocation, scope, tree, module) is not MacroExpansion value) return null;
         var parser = new Parser(value.Tokens, RustEdition.Rust2024);
+        ExpressionSyntax expression = parser.ParseExpression();
+        return Parsed(parser, expression, invocation, tree) is null ? null : expression;
+    }
+    internal ExpressionSyntax? ParseExpression(ImmutableArray<SyntaxToken> tokens, SyntaxNode invocation, SyntaxTree tree)
+    {
+        var parser = new Parser(tokens, RustEdition.Rust2024);
         ExpressionSyntax expression = parser.ParseExpression();
         return Parsed(parser, expression, invocation, tree) is null ? null : expression;
     }
@@ -619,11 +715,14 @@ internal sealed class Binder
         DeclareItems(_compilation.RootSyntaxTree.Root.Items, Crate, _compilation.RootSyntaxTree, "");
         foreach (var entry in _visibility.ToArray()) BindVisibility(entry.Symbol, entry.Visibility);
         foreach (TraitSymbol trait in _declarations.OfType<TraitSymbol>())
-            foreach (Symbol item in trait.Methods.Cast<Symbol>().Concat(trait.AssociatedTypes)) { item.IsPublic = trait.IsPublic; item.AccessibleWithin = trait.AccessibleWithin; }
+            foreach (Symbol item in trait.Methods.Cast<Symbol>().Concat(trait.AssociatedTypes).Concat(trait.Constants)) { item.IsPublic = trait.IsPublic; item.AccessibleWithin = trait.AccessibleWithin; }
         BindImports();
         SizedTrait = FindLangItem("sized") as TraitSymbol;
         CopyTrait = FindLangItem("copy") as TraitSymbol;
         CloneTrait = FindLangItem("clone") as TraitSymbol;
+        FnOnceTrait = FindLangItem("fn_once") as TraitSymbol;
+        FnMutTrait = FindLangItem("fn_mut") as TraitSymbol;
+        FnTrait = FindLangItem("fn") as TraitSymbol;
         foreach (var entry in _impls) BindImplHeader(entry.Syntax, entry.Module, entry.Tree);
         foreach (Symbol symbol in _declarations.ToArray()) BindSignature(symbol);
         foreach (ImplSymbol impl in _implItems.Keys.ToArray()) BindImplItems(impl);
@@ -680,7 +779,8 @@ internal sealed class Binder
     {
         foreach (ItemSyntax item in items)
         {
-            CheckAttributes(item.Attributes, tree, item is FunctionItemSyntax, item is FunctionItemSyntax or TraitItemSyntax);
+            if (!Enabled(item.Attributes, tree)) continue;
+            CheckAttributes(item.Attributes, tree, item is FunctionItemSyntax, item is FunctionItemSyntax or TraitItemSyntax or EnumItemSyntax);
             _itemMacros[item] = _macroScope;
             string name = Name(item.Identifier);
             Symbol? symbol = null;
@@ -763,6 +863,10 @@ internal sealed class Binder
                         }
                     }
                     break;
+                case UnionItemSyntax:
+                    symbol = new AggregateSymbol(name, TypeKind.Struct, AggregateShape.Named, module, item, tree) { IsUnion = true };
+                    AddMember(module, symbol, SymbolNamespace.Type);
+                    break;
                 case StructItemSyntax syntax:
                     symbol = new AggregateSymbol(name, TypeKind.Struct, Shape(syntax.Fields), module, item, tree);
                     AddMember(module, symbol, SymbolNamespace.Type);
@@ -773,6 +877,8 @@ internal sealed class Binder
                     var aggregate = new AggregateSymbol(name, TypeKind.Enum, AggregateShape.Named, module, item, tree);
                     symbol = aggregate;
                     AddMember(module, symbol, SymbolNamespace.Type);
+                    if (syntax.Attributes.FirstOrDefault(a => AttributeName(a) == "lang") is AttributeSyntax enumLang && LangItem(enumLang, tree) is string enumItem && !LangItems.TryAdd(enumItem, aggregate))
+                        Error(tree, enumLang, $"Duplicate lang item '{enumItem}'.");
                     aggregate.Variants = syntax.Variants.Select(v =>
                     {
                         var variant = new VariantSymbol(Name(v.Identifier), aggregate, v, tree, Shape(v.Fields));
@@ -806,6 +912,7 @@ internal sealed class Binder
                 case MissingItemSyntax: break;
                 default: Unsupported(tree, item, item.Kind.ToString()); break;
             }
+            if (item is not (ModuleItemSyntax or UseItemSyntax or MacroDefinitionItemSyntax or MacroInvocationItemSyntax)) DeclareBlockItems(item, module, tree, modulePath);
             if (symbol is null) continue;
             Declare(symbol, item, tree);
             symbol.AccessibleWithin = module;
@@ -822,10 +929,30 @@ internal sealed class Binder
             }
         }
     }
+    private void DeclareBlockItems(SyntaxNode node, ModuleSymbol module, SyntaxTree tree, string modulePath)
+    {
+        foreach (SyntaxNode child in node.ChildNodes())
+        {
+            if (child is ModuleItemSyntax or ItemStatementSyntax) continue;
+            if (child is not BlockExpressionSyntax block) { DeclareBlockItems(child, module, tree, modulePath); continue; }
+            ItemSyntax[] items = block.Statements.OfType<ItemStatementSyntax>().Select(s => s.Item).OfType<ItemSyntax>()
+                .Where(i => i is not (MacroDefinitionItemSyntax or MacroInvocationItemSyntax) && Enabled(i.Attributes, tree)).ToArray();
+            if (items.Length == 0) { DeclareBlockItems(child, module, tree, modulePath); continue; }
+            var anonymous = new ModuleSymbol("$block" + BlockModules.Count.ToString(CultureInfo.InvariantCulture), module, block, tree, module.Scope) { IsAnonymous = true };
+            module.Add(anonymous);
+            BlockModules.Add(block, anonymous);
+            BlockItems.UnionWith(items);
+            DeclareItems(items, anonymous, tree, modulePath);
+            foreach (SyntaxNode statement in block.ChildNodes()) if (statement is not ItemStatementSyntax) DeclareBlockItems(statement, anonymous, tree, modulePath);
+        }
+    }
+    internal readonly Dictionary<BlockExpressionSyntax, ModuleSymbol> BlockModules = new();
+    internal readonly HashSet<ItemSyntax> BlockItems = new();
     private IEnumerable<ItemSyntax> ExpandMembers(IEnumerable<ItemSyntax> items, MacroScope? macros, ModuleSymbol module, SyntaxTree tree)
     {
         foreach (ItemSyntax item in items)
         {
+            if (!Enabled(item.Attributes, tree)) continue;
             if (item is not MacroInvocationItemSyntax { Invocation: MacroExpressionSyntax invocation }) { yield return item; continue; }
             ImmutableArray<ItemSyntax> expanded = ExpandItems(invocation, macros, tree, module);
             ExpansionDepth++;
@@ -837,6 +964,7 @@ internal sealed class Binder
     {
         var methods = ImmutableArray.CreateBuilder<FunctionSymbol>();
         var types = ImmutableArray.CreateBuilder<AssociatedTypeSymbol>();
+        var constants = ImmutableArray.CreateBuilder<GlobalSymbol>();
         foreach (ItemSyntax item in ExpandMembers(syntax.Body?.Items ?? [], _macroScope, module, tree).ToArray())
         {
             CheckAttributes(item.Attributes, tree, item is FunctionItemSyntax);
@@ -863,13 +991,21 @@ internal sealed class Binder
                     Declare(associated, alias, tree);
                     types.Add(associated);
                     break;
-                case ConstItemSyntax: Unsupported(tree, item, "Associated constants"); break;
+                case ConstItemSyntax:
+                {
+                    if (constants.Any(c => c.Name == name)) Error(tree, item, $"'{name}' is already defined in this trait.");
+                    var constant = new GlobalSymbol(name, false, trait, item, tree, Types.Error, false, trait.Scope) { AccessibleWithin = module };
+                    Declare(constant, item, tree);
+                    constants.Add(constant);
+                    break;
+                }
                 case MissingItemSyntax: break;
                 default: Unsupported(tree, item, item.Kind.ToString()); break;
             }
         }
         trait.Methods = methods.ToImmutable();
         trait.AssociatedTypes = types.ToImmutable();
+        trait.Constants = constants.ToImmutable();
     }
     private static AggregateShape Shape(FieldListSyntax? fields) => fields is null ? AggregateShape.Unit
         : Has(fields, SyntaxKind.OpenParenToken) ? AggregateShape.Tuple : AggregateShape.Named;
@@ -907,7 +1043,9 @@ internal sealed class Binder
                 if (name == "rustc_intrinsic" && !function || name == "lang" && !lang) Unsupported(tree, attribute, $"Attribute '{name}' here");
                 continue;
             }
-            if (name is not ("doc" or "allow" or "warn" or "deny" or "forbid" or "inline" or "cold" or "must_use" or "macro_export" or "macro_use"))
+            if (name == "repr" && attribute.Input?.ChildTokens().Any(t => t.Kind == SyntaxKind.IdentifierToken && Name(t) is "packed" or "align" or "simd") == true)
+                Unsupported(tree, attribute, "This repr");
+            if (name is not ("doc" or "allow" or "warn" or "deny" or "forbid" or "inline" or "cold" or "must_use" or "macro_export" or "macro_use" or "cfg" or "repr"))
                 Unsupported(tree, attribute, $"Attribute '{name}'");
         }
     }
@@ -927,6 +1065,11 @@ internal sealed class Binder
         {
             string name = AttributeName(attribute);
             if (name == "no_core" && !_features.Contains(name)) Error(tree, attribute, "The 'no_core' attribute requires #![feature(no_core)].");
+            else if (name == "rustc_coherence_is_core")
+            {
+                if (!_features.Contains("rustc_attrs")) Error(tree, attribute, "The 'rustc_coherence_is_core' attribute requires #![feature(rustc_attrs)].");
+                _coherenceIsCore = true;
+            }
             else if (name is not ("feature" or "no_core" or "no_std" or "doc" or "allow" or "warn" or "deny" or "forbid")) Unsupported(tree, attribute, $"Crate attribute '{name}'");
         }
     }
@@ -1029,7 +1172,15 @@ internal sealed class Binder
         if (symbol is not TraitSymbol trait) { Error(tree, path, $"'{symbol.Name}' is not a trait."); return null; }
         BindSignature(trait);
         PathSegmentSyntax last = path.Segments.Last();
-        if (last.FunctionParameters is not null) Unsupported(tree, last, "Parenthesized trait arguments");
+        if (last.FunctionParameters is ParameterTypeListSyntax sugar)
+        {
+            if (!IsFnFamily(trait) || last.Arguments is not null) { Error(tree, last, "Parenthesized arguments are only allowed on the Fn traits.", "RTRA0214"); return null; }
+            var tuple = new TupleTypeSymbol(sugar.Types.Select(t => BindType(t, scope, tree)).ToImmutableArray());
+            TypeSymbol output = last.ReturnType?.Type is TypeSyntax result ? BindType(result, scope, tree) : Types.Unit;
+            if (projections is not null && FnOutput is AssociatedTypeSymbol item) projections.Add(new ProjectionPredicate(new ProjectionTypeSymbol(item, self, [tuple]), output));
+            RecordSymbol(tree, path, trait);
+            return new TraitReference(trait, self, [tuple]);
+        }
         var substitution = new Dictionary<TypeParameterSymbol, TypeSymbol> { [trait.SelfParameter] = self };
         var arguments = new List<TypeSymbol>();
         var bindings = new List<(GenericArgumentSyntax Syntax, string Name, TypeSyntax Value)>();
@@ -1094,10 +1245,10 @@ internal sealed class Binder
         if (restriction is ModuleSymbol ancestor && ancestor.Contains(module)) symbol.AccessibleWithin = ancestor;
         else Error(tree, visibility, "Visibility must be restricted to an ancestor module.");
     }
-    internal bool IsAccessible(Symbol symbol, ModuleSymbol from) => symbol.IsPublic || symbol.AccessibleWithin is null || symbol.AccessibleWithin.Contains(from);
+    internal bool IsAccessible(Symbol symbol, ModuleSymbol from) => symbol.IsPublic || symbol.AccessibleWithin is null || ModuleSymbol.Named(symbol.AccessibleWithin)!.Contains(from);
     internal static ModuleSymbol ModuleOf(BindingScope scope)
     {
-        if (scope.Owner is ModuleSymbol module) return module;
+        if (scope.Owner is ModuleSymbol module) return ModuleSymbol.Named(module)!;
         return scope.Owner.DeclaringModule ?? throw new InvalidOperationException("Scope has no module.");
     }
 
@@ -1333,6 +1484,11 @@ internal sealed class Binder
                 BindDefaults(aggregate.TypeParameters, aggregate.Scope, tree);
                 if (aggregate.Declaration is ItemSyntax item) aggregate.Predicates = BindPredicates(item, aggregate.Scope, tree, null, p => aggregate.Predicates = p);
                 if (aggregate.Declaration is StructItemSyntax structure) aggregate.Fields = BindFields(structure.Fields, aggregate, aggregate.Scope, tree);
+                else if (aggregate.Declaration is UnionItemSyntax union)
+                {
+                    aggregate.Fields = BindFields(union.Fields, aggregate, aggregate.Scope, tree);
+                    if (aggregate.Fields.IsEmpty) Error(tree, union, "A union requires at least one field.");
+                }
                 foreach (VariantSymbol variant in aggregate.Variants)
                     if (variant.Declaration is EnumVariantSyntax syntax) variant.Fields = BindFields(syntax.Fields, variant, aggregate.Scope, tree);
                 aggregate.SignatureState = 2;
@@ -1396,7 +1552,7 @@ internal sealed class Binder
                     Error(tree, syntax, "A function with a fixed external name cannot have type parameters.");
                 ParamEnv environment = EnvironmentOf(function);
                 if (Has(syntax, SyntaxKind.AsyncKeyword)) Unsupported(tree, syntax, "Async functions");
-                if (Has(syntax, SyntaxKind.ConstKeyword)) Unsupported(tree, syntax, "Const functions");
+                function.IsConst = Has(syntax, SyntaxKind.ConstKeyword);
                 BindDefaults(function.TypeParameters, function.Scope, tree, true);
                 var parameters = ImmutableArray.CreateBuilder<ParameterSymbol>();
                 foreach (ParameterSyntax parameter in syntax.Parameters?.Parameters ?? [])
@@ -1514,6 +1670,11 @@ internal sealed class Binder
             if (!IsLocal(self.Definition)) Error(tree, syntax, $"Cannot define an inherent impl for '{self}' outside the crate that defines it.", "RTRA0116");
             else self.Definition.InherentImpls = self.Definition.InherentImpls.Add(impl);
         }
+        else if (_coherenceIsCore && TypeHead(impl.SelfType) is object head)
+        {
+            if (!PrimitiveImpls.TryGetValue(head, out List<ImplSymbol>? list)) PrimitiveImpls.Add(head, list = new());
+            list.Add(impl);
+        }
         else if (!impl.SelfType.IsError) Error(tree, syntax, $"An inherent impl requires a nominal type defined in this crate, not '{impl.SelfType}'.", "RTRA0118");
     }
     private void BindImplItems(ImplSymbol impl)
@@ -1523,6 +1684,7 @@ internal sealed class Binder
         var module = (ModuleSymbol)impl.ContainingSymbol!;
         MacroScope? macros = MacrosFor(syntax);
         var methods = ImmutableArray.CreateBuilder<FunctionSymbol>();
+        var constants = ImmutableArray.CreateBuilder<GlobalSymbol>();
         foreach (ItemSyntax item in items)
         {
             switch (item)
@@ -1551,12 +1713,29 @@ internal sealed class Binder
                 }
                 case TypeAliasItemSyntax alias when impl.Trait is null && !impl.SelfType.IsError: Unsupported(tree, alias, "Inherent associated types"); break;
                 case TypeAliasItemSyntax or MissingItemSyntax: break;
-                case ConstItemSyntax: Unsupported(tree, item, "Associated constants"); break;
+                case ConstItemSyntax:
+                {
+                    CheckAttributes(item.Attributes, tree);
+                    string name = Name(item.Identifier);
+                    var constant = new GlobalSymbol(name, false, impl, item, tree, Types.Error, false, impl.Scope) { AccessibleWithin = module };
+                    if (constants.Any(c => c.Name == name)) Error(tree, item, $"Duplicate definition of '{name}'.", "RTRA0201");
+                    Declare(constant, item, tree);
+                    if (impl.Trait is null) BindVisibility(constant, item.Visibility);
+                    else
+                    {
+                        if (item.Visibility is not null) Error(tree, item.Visibility, "Visibility qualifiers are not permitted on trait impl items.");
+                        constant.IsPublic = true; constant.AccessibleWithin = null;
+                    }
+                    constants.Add(constant);
+                    break;
+                }
                 default: Unsupported(tree, item, item.Kind.ToString()); break;
             }
         }
         impl.Methods = methods.ToImmutable();
+        impl.Constants = constants.ToImmutable();
         foreach (FunctionSymbol method in impl.Methods) BindSignature(method);
+        foreach (GlobalSymbol constant in impl.Constants) BindSignature(constant);
     }
     private void CheckImpls()
     {
@@ -1606,9 +1785,21 @@ internal sealed class Binder
                 if (impl.Methods.FirstOrDefault(m => m.Name == required.Name) is FunctionSymbol method) CompareSignatures(reference, required, method, tree);
                 else if (required.Declaration.Body is null) missing.Add(required.Name);
             }
+            foreach (GlobalSymbol required in trait.Constants)
+            {
+                if (impl.Constants.FirstOrDefault(c => c.Name == required.Name) is GlobalSymbol constant)
+                {
+                    TypeSymbol expected = NormalizeIn(Types.Substitute(required.Type, substitution), environment);
+                    if (!TypeSystem.Same(expected, constant.Type) && !expected.IsError && !constant.Type.IsError)
+                        Error(tree, constant.Declaration, $"Constant '{constant.Name}' has an incompatible type for its trait: expected '{expected}', found '{constant.Type}'.", "RTRA0326");
+                }
+                else if (ConstantInitializer(required) is null) missing.Add(required.Name);
+            }
             if (missing.Count != 0) Error(tree, syntax, $"Not all trait items are implemented; missing: {string.Join(", ", missing.Select(m => "'" + m + "'"))}.", "RTRA0046");
             foreach (FunctionSymbol method in impl.Methods.Where(m => !trait.Methods.Any(t => t.Name == m.Name)))
                 Error(tree, method.Declaration, $"Method '{method.Name}' is not a member of trait '{trait.Name}'.", "RTRA0407");
+            foreach (GlobalSymbol constant in impl.Constants.Where(c => !trait.Constants.Any(t => t.Name == c.Name)))
+                Error(tree, constant.Declaration, $"Constant '{constant.Name}' is not a member of trait '{trait.Name}'.", "RTRA0438");
             if (ReferenceEquals(trait, CopyTrait))
             {
                 if (impl.SelfType is not NamedTypeSymbol copied) { if (!impl.SelfType.IsError && !IsLocal(trait)) Error(tree, syntax, $"The trait 'Copy' cannot be implemented for '{impl.SelfType}'.", "RTRA0206"); continue; }
@@ -1665,6 +1856,7 @@ internal sealed class Binder
             SequenceTypeSymbol s => new SequenceTypeSymbol(s.Kind, NormalizeIn(s.ElementType, environment), s.Length, s.RangeForm),
             IndirectTypeSymbol r => new IndirectTypeSymbol(r.Kind, NormalizeIn(r.ElementType, environment), r.IsMutable, r.Lifetime),
             FunctionTypeSymbol f => new FunctionTypeSymbol(f.ParameterTypes.Select(t => NormalizeIn(t, environment)).ToImmutableArray(), NormalizeIn(f.ReturnType, environment), f.IsUnsafe, f.Abi),
+            ClosureTypeSymbol c => new ClosureTypeSymbol(c.Closure, c.TypeArguments.Select(t => NormalizeIn(t, environment)).ToImmutableArray()),
             var other => other
         };
     }
@@ -1856,21 +2048,30 @@ internal sealed class Binder
         }
         global.BindingState = 1;
         BindSignature(global);
-        ExpressionSyntax? initializer = (syntax switch { ConstItemSyntax c => c.Value, StaticItemSyntax s => s.Value, _ => null })?.Value as ExpressionSyntax;
+        ExpressionSyntax? initializer = ConstantInitializer(global);
         BoundExpression? value = initializer is null ? null : new BodyBinder(this, global.Scope, null, tree, syntax).Expression(initializer, global.Type);
-        if (value is null) Error(tree, syntax, "An initializer is required.");
-        else if (!IsConstant(value, initializer: true) && !value.HasErrors) Unsupported(tree, initializer ?? (SyntaxNode)syntax, "This constant initializer");
+        if (value is null && global.ContainingSymbol is not TraitSymbol) Error(tree, syntax, "An initializer is required.");
+        else if (value is not null && !IsConstant(value, initializer: true) && !value.HasErrors)
+        {
+            if (global.Kind == SymbolKind.Constant && Evaluable(value)) global.CallsConstFunctions = true;
+            else Unsupported(tree, initializer ?? (SyntaxNode)syntax, "This constant initializer");
+        }
         if (global.Kind == SymbolKind.Constant) global.ConstantValue = value?.ConstantValue ?? default;
         bound = new BoundGlobal(syntax, global, value);
         _globals.Add(global, bound); global.BindingState = 2; Data(tree).BoundNodes[syntax] = bound;
         return bound;
     }
 
+    private static ExpressionSyntax? ConstantInitializer(GlobalSymbol global)
+        => (global.Declaration switch { ConstItemSyntax c => c.Value, StaticItemSyntax s => s.Value, _ => null })?.Value as ExpressionSyntax;
+
     // Consts and statics hold constant expressions, and shared borrows of them get the static lifetime; initializers may also borrow statics
     internal static bool IsConstant(BoundExpression expression, bool initializer = false) => expression switch
     {
         _ when expression.ConstantValue.HasValue => true,
-        BoundFunctionReference or BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } } => true,
+        BoundFunctionReference or BoundConstantReference or BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant, CallsConstFunctions: false } } => true,
+        BoundBinaryExpression binary when initializer => IsConstant(binary.Left, initializer) && IsConstant(binary.Right, initializer),
+        BoundUnaryExpression { Operator: SyntaxKind.MinusToken or SyntaxKind.BangToken } unary when initializer => IsConstant(unary.Operand, initializer),
         BoundTupleExpression tuple => tuple.Elements.All(e => IsConstant(e, initializer)),
         BoundArrayExpression array => array.Elements.All(e => IsConstant(e, initializer)),
         BoundConstructionExpression construction => construction.Fields.All(f => IsConstant(f.Value, initializer)) && (construction.Base is null || IsConstant(construction.Base, initializer)),
@@ -1879,6 +2080,19 @@ internal sealed class Binder
             IsConstant(borrow.Operand, initializer) || initializer && borrow.Operand is BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Static } },
         BoundFieldExpression field => IsConstant(field.Receiver, initializer),
         BoundIndexExpression { Index.ConstantValue.HasValue: true } element => initializer && IsConstant(element.Receiver, initializer),
+        _ => false
+    };
+    // Constants calling const functions are evaluated where they are used, which only differs from rustc's compile-time evaluation when they panic
+    private static bool Evaluable(BoundExpression expression) => IsConstant(expression, initializer: true) || expression switch
+    {
+        BoundCallExpression { Target: BoundFunctionReference { Function.IsConst: true } } call => call.Arguments.All(Evaluable),
+        BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } } => true,
+        BoundBinaryExpression binary => Evaluable(binary.Left) && Evaluable(binary.Right),
+        BoundUnaryExpression { Operator: SyntaxKind.MinusToken or SyntaxKind.BangToken } unary => Evaluable(unary.Operand),
+        BoundTupleExpression tuple => tuple.Elements.All(Evaluable),
+        BoundArrayExpression array => array.Elements.All(Evaluable),
+        BoundConstructionExpression construction => construction.Base is null && construction.Fields.All(f => Evaluable(f.Value)),
+        BoundConversionExpression conversion => Evaluable(conversion.Operand),
         _ => false
     };
     internal BoundExpression? Initializer(GlobalSymbol global) => (IsLocal(global) ? BindGlobal(global) : _compilation.BoundGlobal(global)).Initializer;
@@ -1964,6 +2178,7 @@ internal sealed class Binder
             (IndirectTypeSymbol a, IndirectTypeSymbol b) => a.IsMutable == b.IsMutable && Unify(a.ElementType, b.ElementType),
             (FunctionTypeSymbol a, FunctionTypeSymbol b) => a.Abi == b.Abi && a.IsUnsafe == b.IsUnsafe && UnifyList(a.ParameterTypes, b.ParameterTypes) && Unify(a.ReturnType, b.ReturnType),
             (ProjectionTypeSymbol a, ProjectionTypeSymbol b) => ReferenceEquals(a.Item, b.Item) && Unify(a.SelfType, b.SelfType) && UnifyList(a.TraitArguments, b.TraitArguments),
+            (ClosureTypeSymbol a, ClosureTypeSymbol b) => ReferenceEquals(a.Closure, b.Closure) && UnifyList(a.TypeArguments, b.TypeArguments),
             _ => false
         };
     }
@@ -1998,6 +2213,7 @@ internal sealed class Binder
             IndirectTypeSymbol r => Contains(r.ElementType, predicate),
             FunctionTypeSymbol f => Contains(f.ReturnType, predicate) || f.ParameterTypes.Any(t => Contains(t, predicate)),
             ProjectionTypeSymbol p => Contains(p.SelfType, predicate) || p.TraitArguments.Any(t => Contains(t, predicate)),
+            ClosureTypeSymbol c => c.TypeArguments.Any(t => Contains(t, predicate)),
             _ => false
         };
     }
@@ -2114,6 +2330,11 @@ internal sealed class BodyBinder
     private int _depth;
     private readonly List<LoopContext> _loops = new();
     private MacroScope? _macros;
+    private ClosureSymbol? _closure;
+    private int _closureOrdinal;
+    // Variables declared inside each closure being bound, innermost last; every other local a closure body names is a capture
+    private readonly List<HashSet<VariableSymbol>> _closureLocals = new();
+    private TypeSymbol? ReturnType => _closure?.ReturnType ?? _function?.ReturnType;
     private sealed class LoopContext(LabelSymbol label, string key, TypeSymbol type, bool values, HashSet<VariableSymbol> outer)
     {
         internal readonly LabelSymbol Label = label;
@@ -2139,7 +2360,7 @@ internal sealed class BodyBinder
     {
         _binder = binder; _scope = scope; _function = function; _tree = tree ?? scope.Tree;
         _macros = binder.MacrosFor(item ?? function?.Declaration ?? scope.Owner.Declaration);
-        _environment = function is not null ? binder.EnvironmentOf(function) : ParamEnv.Empty;
+        _environment = function is not null ? binder.EnvironmentOf(function) : scope.Owner is ImplSymbol or TraitSymbol ? binder.EnvironmentOf(scope.Owner) : ParamEnv.Empty;
     }
     private void Error(SyntaxNode syntax, string message, string code = "RSEM0001") => _binder.Error(_tree, syntax, message, code);
     private void Require(Predicate predicate, SyntaxNode syntax) => _binder.RegisterObligation(predicate, _environment, syntax, _tree);
@@ -2158,6 +2379,7 @@ internal sealed class BodyBinder
             SequenceTypeSymbol s => new SequenceTypeSymbol(s.Kind, Normalize(s.ElementType, syntax), s.Length, s.RangeForm),
             IndirectTypeSymbol r => new IndirectTypeSymbol(r.Kind, Normalize(r.ElementType, syntax), r.IsMutable, r.Lifetime),
             FunctionTypeSymbol f => new FunctionTypeSymbol(f.ParameterTypes.Select(t => Normalize(t, syntax)).ToImmutableArray(), Normalize(f.ReturnType, syntax), f.IsUnsafe, f.Abi),
+            ClosureTypeSymbol c => new ClosureTypeSymbol(c.Closure, c.TypeArguments.Select(t => Normalize(t, syntax)).ToImmutableArray()),
             var other => other
         };
     }
@@ -2255,6 +2477,8 @@ internal sealed class BodyBinder
                 LoopExpressionSyntax loop => Loop(loop, expected),
                 ControlFlowExpressionSyntax control => Control(control),
                 MatchExpressionSyntax match => Match(match, expected),
+                TryExpressionSyntax attempt => Try(attempt),
+                ClosureExpressionSyntax closure => Closure(closure, expected),
                 RangeExpressionSyntax range => Range(range),
                 AttributedExpressionSyntax attributed => Attributed(attributed, expected, place),
                 MacroExpressionSyntax macro => MacroExpression(macro, expected, place),
@@ -2301,6 +2525,7 @@ internal sealed class BodyBinder
                 };
             else kind = ConversionKind.None;
         }
+        else if (source is ClosureTypeSymbol closure && target is FunctionTypeSymbol pointer && CoercesToPointer(closure, pointer)) kind = ConversionKind.ClosureToPointer;
         else kind = ConversionKind.None;
         Data.Types[syntax] = new TypeInfo(source, target);
         Data.Conversions[syntax] = new Conversion(kind);
@@ -2315,6 +2540,12 @@ internal sealed class BodyBinder
         var converted = new BoundConversionExpression(syntax, target, kind, expression) { ConstantValue = expression.ConstantValue };
         Data.BoundNodes[syntax] = converted;
         return converted;
+    }
+    private bool CoercesToPointer(ClosureTypeSymbol closure, FunctionTypeSymbol pointer)
+    {
+        if (!closure.Closure.Captures.IsEmpty || pointer.IsUnsafe || pointer.Abi != "Rust") return false;
+        (ImmutableArray<TypeSymbol> inputs, TypeSymbol output) = _binder.Signature(closure);
+        return _binder.Unify(new FunctionTypeSymbol(inputs, output), pointer);
     }
     private BoundExpression Literal(SyntaxToken token, SyntaxNode syntax, bool negative = false, bool checkRange = true)
     {
@@ -2486,7 +2717,9 @@ internal sealed class BodyBinder
                 if (_binder.BindTraitReference(traitPath, self, _scope, _tree, null) is not TraitReference qualified) return Bad(syntax);
                 if (qualified.Trait.Methods.FirstOrDefault(m => m.Name == name) is FunctionSymbol qualifiedMethod)
                     return TraitMethodReference(qualifiedMethod, self, qualified.Arguments, last.Arguments, syntax);
-                return Bad(syntax, $"Trait '{qualified.Trait.Name}' has no associated function '{name}'.");
+                if (qualified.Trait.Constants.FirstOrDefault(c => c.Name == name) is GlobalSymbol qualifiedConstant)
+                    return TraitConstantReference(qualifiedConstant, self, qualified.Arguments, syntax);
+                return Bad(syntax, $"Trait '{qualified.Trait.Name}' has no associated item '{name}'.");
             }
         }
         else if (path.Qualification is null && _binder.ResolvePath(path, _scope, _tree, SymbolNamespace.Type, false, length: segments.Length - 1) is TraitSymbol trait)
@@ -2499,30 +2732,54 @@ internal sealed class BodyBinder
         else self = Normalize(_binder.BindPathType(path, _scope, _tree, true, segments.Length - 1), syntax);
         if (self.IsError) return Bad(syntax);
         _binder.SelectWherePossible();
-        if (self.Resolve() is NamedTypeSymbol named)
+        if (self.Resolve() is NamedTypeSymbol named && named.Definition.Variants.FirstOrDefault(v => v.Name == name) is VariantSymbol variant)
+            return variant.Shape == AggregateShape.Unit ? UnitVariant(syntax, named, variant) : Bad(syntax, $"Variant '{name}' requires constructor arguments.");
+        foreach (ImplSymbol impl in _binder.InherentImpls(self))
         {
-            if (named.Definition.Variants.FirstOrDefault(v => v.Name == name) is VariantSymbol variant)
-                return variant.Shape == AggregateShape.Unit ? UnitVariant(syntax, named, variant) : Bad(syntax, $"Variant '{name}' requires constructor arguments.");
-            foreach (ImplSymbol impl in named.Definition.InherentImpls)
-            {
-                if (impl.Methods.FirstOrDefault(m => m.Name == name) is not FunctionSymbol method) continue;
-                if (!_binder.Probe(() => _binder.Unify(Types.Substitute(impl.SelfType, Binder.Instantiate(impl, _binder.Probing)), self))) continue;
-                ImmutableArray<TypeSymbol> arguments = impl.TypeParameters.Select(_ => (TypeSymbol)_binder.Fresh(syntax)).ToImmutableArray();
-                _binder.Unify(Types.Substitute(impl.SelfType, impl.TypeParameters.Zip(arguments).ToDictionary(p => p.First, p => p.Second)), self);
-                if (!_binder.IsAccessible(method, Binder.ModuleOf(_scope))) Error(syntax, $"Associated function '{name}' is private.");
-                return FunctionReference(method, syntax, arguments, last.Arguments);
-            }
+            Symbol? item = (Symbol?)impl.Methods.FirstOrDefault(m => m.Name == name) ?? impl.Constants.FirstOrDefault(c => c.Name == name);
+            if (item is null) continue;
+            if (!_binder.Probe(() => _binder.Unify(Types.Substitute(impl.SelfType, Binder.Instantiate(impl, _binder.Probing)), self))) continue;
+            ImmutableArray<TypeSymbol> arguments = impl.TypeParameters.Select(_ => (TypeSymbol)_binder.Fresh(syntax)).ToImmutableArray();
+            _binder.Unify(Types.Substitute(impl.SelfType, impl.TypeParameters.Zip(arguments).ToDictionary(p => p.First, p => p.Second)), self);
+            if (!_binder.IsAccessible(item, Binder.ModuleOf(_scope))) Error(syntax, $"Associated item '{name}' is private.");
+            if (item is GlobalSymbol constant) return ImplConstantReference(constant, impl, arguments, syntax);
+            return FunctionReference((FunctionSymbol)item, syntax, arguments, last.Arguments);
         }
-        var candidates = new List<FunctionSymbol>();
+        var candidates = new List<Symbol>();
         foreach (TraitSymbol candidate in TraitsInScope())
         {
-            if (candidate.Methods.FirstOrDefault(m => m.Name == name) is not FunctionSymbol method) continue;
+            Symbol? item = (Symbol?)candidate.Methods.FirstOrDefault(m => m.Name == name) ?? candidate.Constants.FirstOrDefault(c => c.Name == name);
+            if (item is null) continue;
             var goal = new TraitPredicate(new TraitReference(candidate, self, candidate.TypeParameters.Select(_binder.Probing).ToImmutableArray()));
-            if (_binder.Evaluate(goal, _environment) != Evaluation.Fails) candidates.Add(method);
+            if (_binder.Evaluate(goal, _environment) != Evaluation.Fails) candidates.Add(item);
         }
-        if (candidates.Count == 1) return TraitMethodReference(candidates[0], self, null, last.Arguments, syntax);
-        if (candidates.Count > 1) return Fail(syntax, $"Multiple applicable items named '{name}' for '{self}': {string.Join(", ", candidates.Select(c => c.Trait!.Name))}.", "RTRA0034");
+        if (candidates is [GlobalSymbol traitConstant]) return TraitConstantReference(traitConstant, self, null, syntax);
+        if (candidates is [FunctionSymbol candidateMethod]) return TraitMethodReference(candidateMethod, self, null, last.Arguments, syntax);
+        if (candidates.Count > 1) return Fail(syntax, $"Multiple applicable items named '{name}' for '{self}': {string.Join(", ", candidates.Select(c => c.ContainingSymbol!.Name))}.", "RTRA0034");
         return Fail(syntax, $"No function or associated item named '{name}' found for '{_binder.Zonk(self)}' in the current scope.", "RTRA0599");
+    }
+    private BoundExpression ImplConstantReference(GlobalSymbol constant, ImplSymbol impl, ImmutableArray<TypeSymbol> arguments, SyntaxNode syntax)
+    {
+        if (impl.TypeParameters.IsEmpty) return Value(constant, syntax);
+        if (_binder.IsLocal(constant)) _binder.BindGlobal(constant);
+        TypeSymbol type = Normalize(Types.Substitute(constant.Type, impl.TypeParameters.Zip(arguments).ToDictionary(p => p.First, p => p.Second)), syntax);
+        _binder.RecordSymbol(_tree, syntax, constant);
+        return new BoundConstantReference(syntax, type, constant, arguments);
+    }
+    private BoundExpression TraitConstantReference(GlobalSymbol constant, TypeSymbol self, ImmutableArray<TypeSymbol>? traitArguments, SyntaxNode syntax)
+    {
+        TraitSymbol trait = (TraitSymbol)constant.ContainingSymbol!;
+        ImmutableArray<TypeSymbol> arguments = traitArguments ?? trait.TypeParameters.Select(_ => (TypeSymbol)_binder.Fresh(syntax)).ToImmutableArray();
+        var reference = new TraitReference(trait, self, arguments);
+        Require(new TraitPredicate(reference), syntax);
+        _binder.SelectWherePossible();
+        ImmutableArray<TypeSymbol> all = arguments.Insert(0, self).Select(_binder.Zonk).ToImmutableArray();
+        if (!all.Any(a => Binder.Contains(a, t => t is ParameterTypeSymbol or InferenceTypeSymbol or ProjectionTypeSymbol)) &&
+            _binder.ResolveConstant(constant, all) is (GlobalSymbol { ContainingSymbol: ImplSymbol { TypeParameters.IsEmpty: true } } defined, _))
+            return Value(defined, syntax);
+        TypeSymbol type = Normalize(Types.Substitute(constant.Type, Binder.Substitution(reference)), syntax);
+        _binder.RecordSymbol(_tree, syntax, constant);
+        return new BoundConstantReference(syntax, type, constant, arguments.Insert(0, self));
     }
     private BoundErrorExpression Fail(SyntaxNode syntax, string message, string code, IEnumerable<BoundNode>? children = null)
     {
@@ -2720,6 +2977,20 @@ internal sealed class BodyBinder
             };
             return value is null ? default : ConstantValue.From(value);
         }
+        if (left.Value is float or double && right.Value is float or double)
+        {
+            double p = System.Convert.ToDouble(left.Value, CultureInfo.InvariantCulture), q = System.Convert.ToDouble(right.Value, CultureInfo.InvariantCulture);
+            object? value = op switch
+            {
+                SyntaxKind.PlusToken => p + q, SyntaxKind.MinusToken => p - q, SyntaxKind.StarToken => p * q,
+                SyntaxKind.SlashToken => p / q, SyntaxKind.PercentToken => p % q,
+                SyntaxKind.EqualsEqualsToken => p == q, SyntaxKind.BangEqualsToken => p != q,
+                SyntaxKind.LessThanToken => p < q, SyntaxKind.LessThanEqualsToken => p <= q,
+                SyntaxKind.GreaterThanToken => p > q, SyntaxKind.GreaterThanEqualsToken => p >= q, _ => null
+            };
+            if (value is double result && left.Value is float && right.Value is float) value = (float)result;
+            return value is null ? default : ConstantValue.From(value);
+        }
         if (left.Value is bool x && right.Value is bool y)
         {
             object? value = op switch
@@ -2746,6 +3017,8 @@ internal sealed class BodyBinder
                 EvaluateConstant(unary.Operand);
                 if (unary.Operator == SyntaxKind.BangToken && unary.Type is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer && unary.Operand.ConstantValue.Value is BigInteger bits)
                     unary.ConstantValue = ConstantValue.From(integer.IsSigned ? ~bits : ((BigInteger.One << integer.BitWidth) - 1) ^ bits);
+                else if (unary.Operator == SyntaxKind.MinusToken && unary.Operand.ConstantValue.Value is float single)
+                    unary.ConstantValue = ConstantValue.From(-single);
                 break;
             case BoundBinaryExpression binary:
                 EvaluateConstant(binary.Left); EvaluateConstant(binary.Right);
@@ -2782,7 +3055,18 @@ internal sealed class BodyBinder
             return Bad(syntax, $"Compound assignment is not defined for '{target.Type}'.", [target, operand]);
         }
         bool shift = syntax.OperatorToken.Kind is SyntaxKind.LessThanLessThanEqualsToken or SyntaxKind.GreaterThanGreaterThanEqualsToken;
-        BoundExpression value = Expression(syntax.Right, shift ? null : target.Type);
+        BoundExpression value = Expression(syntax.Right, shift || compound ? null : target.Type);
+        if (compound && !IsBuiltinOperand(value.Type) && !value.Type.IsError && !target.Type.IsError)
+        {
+            if (OverloadedOperator(syntax, CompoundOperator(syntax.OperatorToken.Kind), target, value, true) is BoundExpression call) return call;
+            return Bad(syntax, $"Compound assignment is not defined for '{target.Type}' and '{value.Type}'.", [target, value]);
+        }
+        Assigned(syntax, target);
+        if (compound) _ = BinaryOperation(syntax, CompoundOperator(syntax.OperatorToken.Kind), target, value);
+        return new BoundAssignmentExpression(syntax, Types.Unit, syntax.OperatorToken.Kind, target, value);
+    }
+    private void Assigned(SyntaxNode syntax, BoundExpression target)
+    {
         if (target is BoundVariableExpression { Variable: LocalSymbol or ParameterSymbol } variable)
         {
             if (!variable.Variable.IsMutable && _assigned.Contains(variable.Variable))
@@ -2790,8 +3074,6 @@ internal sealed class BodyBinder
             _initialized.Add(variable.Variable); _assigned.Add(variable.Variable);
         }
         else if (target.ValueCategory != ValueCategory.MutablePlace) Error(syntax, "Assignment requires a mutable place.");
-        if (compound) _ = BinaryOperation(syntax, CompoundOperator(syntax.OperatorToken.Kind), target, value);
-        return new BoundAssignmentExpression(syntax, Types.Unit, syntax.OperatorToken.Kind, target, value);
     }
     private static SyntaxKind CompoundOperator(SyntaxKind kind) => kind switch
     {
@@ -2855,6 +3137,7 @@ internal sealed class BodyBinder
         BoundExpression? receiverArgument = null;
         if (syntax.Target is MemberAccessExpressionSyntax member) target = Method(member, out receiverArgument);
         else target = Expression(syntax.Target);
+        if (receiverArgument is null && target.Type is not FunctionTypeSymbol && OverloadedCall(syntax, target, arguments, expected) is BoundExpression overloaded) return overloaded;
         if (target.Type is not FunctionTypeSymbol signature)
         {
             var invalid = arguments.Select(a => Expression(a)).Prepend(target).ToArray();
@@ -2869,6 +3152,37 @@ internal sealed class BodyBinder
         for (int i = 0; i < arguments.Length; i++)
             boundArguments.Add(Expression(arguments[i], i + offset < signature.ParameterTypes.Length ? signature.ParameterTypes[i + offset] : null));
         return new BoundCallExpression(syntax, signature.ReturnType, target, boundArguments.ToImmutable());
+    }
+    // Callees that are not function pointers are called through the Fn trait their most dereferenced type implements, with the arguments as a tuple
+    private BoundExpression? OverloadedCall(CallExpressionSyntax syntax, BoundExpression target, ExpressionSyntax[] arguments, TypeSymbol? expected)
+    {
+        var steps = new List<BoundExpression> { target };
+        while (steps.Count < 32 && steps[^1].Type is IndirectTypeSymbol { Kind: TypeKind.Reference } reference)
+            steps.Add(new BoundUnaryExpression(target.Syntax, reference.ElementType, SyntaxKind.StarToken, steps[^1], reference.IsMutable ? ValueCategory.MutablePlace : ValueCategory.Place));
+        TraitSymbol?[] traits = [_binder.FnTrait, _binder.FnMutTrait, _binder.FnOnceTrait];
+        var probe = new TupleTypeSymbol(arguments.Select(a => (TypeSymbol)new InferenceTypeSymbol(InferenceKind.Any, a)).ToImmutableArray());
+        for (int i = steps.Count - 1; i >= 0; i--)
+        {
+            BoundExpression callee = steps[i];
+            if (callee.Type is InferenceTypeSymbol) continue;
+            TraitSymbol? trait = traits.FirstOrDefault(t => t is not null && _binder.Evaluate(new TraitPredicate(new TraitReference(t, callee.Type, [probe])), _environment) != Evaluation.Fails);
+            if (trait is null) continue;
+            BoundExpression receiver = callee;
+            if (!ReferenceEquals(trait, _binder.FnOnceTrait))
+            {
+                bool mutable = ReferenceEquals(trait, _binder.FnMutTrait);
+                if (mutable && callee.ValueCategory != ValueCategory.MutablePlace) Error(target.Syntax, "Calling an FnMut closure requires a mutable binding.");
+                receiver = new BoundUnaryExpression(target.Syntax, new IndirectTypeSymbol(TypeKind.Reference, callee.Type, mutable), SyntaxKind.AmpersandToken, callee);
+            }
+            var inputs = new TupleTypeSymbol(arguments.Select(a => (TypeSymbol)_binder.Fresh(a)).ToImmutableArray());
+            BoundFunctionReference method = TraitMethodReference(trait.Methods[0], callee.Type, [inputs], null, syntax);
+            _binder.SelectWherePossible();
+            var signature = (FunctionTypeSymbol)method.Type;
+            if (expected is not null) _binder.Unify(signature.ReturnType, expected);
+            ImmutableArray<BoundExpression> values = arguments.Select((a, j) => Expression(a, inputs.Elements[j])).ToImmutableArray();
+            return new BoundCallExpression(syntax, signature.ReturnType, method, [receiver, new BoundTupleExpression(syntax, inputs, values)]);
+        }
+        return null;
     }
     private enum Adjustment : byte { None, Shared, Mutable }
     private sealed record MethodPick(FunctionSymbol Method, ImplSymbol? Impl, int Step, Adjustment Adjustment);
@@ -2885,17 +3199,19 @@ internal sealed class BodyBinder
         if (receiver.Type.IsError) return Bad(member, children: [receiver]);
         var steps = new List<TypeSymbol> { receiver.Type };
         while (steps.Count < 32 && steps[^1] is IndirectTypeSymbol { Kind: TypeKind.Reference } reference) steps.Add(reference.ElementType.Resolve());
+        int unsize = -1;
+        if (steps[^1] is SequenceTypeSymbol { Kind: TypeKind.Array } array) { unsize = steps.Count; steps.Add(new SequenceTypeSymbol(TypeKind.Slice, array.ElementType)); }
         var inherent = new List<(FunctionSymbol Method, ImplSymbol Impl)>();
         foreach (TypeSymbol step in steps)
-            if (step is NamedTypeSymbol named)
-                foreach (ImplSymbol impl in named.Definition.InherentImpls)
-                    if (impl.Methods.FirstOrDefault(m => m.Name == name && m.HasSelfParameter) is FunctionSymbol method && !inherent.Contains((method, impl))) inherent.Add((method, impl));
+            foreach (ImplSymbol impl in _binder.InherentImpls(step))
+                if (impl.Methods.FirstOrDefault(m => m.Name == name && m.HasSelfParameter) is FunctionSymbol method && !inherent.Contains((method, impl))) inherent.Add((method, impl));
         var traits = TraitsInScope().Select(t => t.Methods.FirstOrDefault(m => m.Name == name && m.HasSelfParameter)).OfType<FunctionSymbol>().ToList();
         MethodPick? pick = null;
         for (int i = 0; i < steps.Count && pick is null; i++)
         {
             foreach (Adjustment adjustment in new[] { Adjustment.None, Adjustment.Shared, Adjustment.Mutable })
             {
+                if (i == unsize && adjustment == Adjustment.None) continue;
                 TypeSymbol adjusted = adjustment == Adjustment.None ? steps[i] : new IndirectTypeSymbol(TypeKind.Reference, steps[i], adjustment == Adjustment.Mutable);
                 var applicable = inherent.Where(c => _binder.Probe(() => InherentApplies(c.Method, c.Impl, adjusted))).ToList();
                 if (applicable.Count == 0)
@@ -2915,7 +3231,7 @@ internal sealed class BodyBinder
         if (pick.Adjustment == Adjustment.None && steps[pick.Step] is IndirectTypeSymbol { Kind: TypeKind.Reference } picked)
             pick = pick with { Step = pick.Step + 1, Adjustment = picked.IsMutable ? Adjustment.Mutable : Adjustment.Shared };
         BoundExpression self = receiver;
-        for (int i = 0; i < pick.Step; i++)
+        for (int i = 0; i < (pick.Step == unsize ? pick.Step - 1 : pick.Step); i++)
         {
             var reference = (IndirectTypeSymbol)self.Type;
             self = new BoundUnaryExpression(receiverSyntax, reference.ElementType, SyntaxKind.StarToken, self, reference.IsMutable ? ValueCategory.MutablePlace : ValueCategory.Place);
@@ -2926,11 +3242,12 @@ internal sealed class BodyBinder
             self = new BoundUnaryExpression(receiverSyntax, new IndirectTypeSymbol(TypeKind.Reference, self.Type, pick.Adjustment == Adjustment.Mutable), SyntaxKind.AmpersandToken, self);
         }
         BoundFunctionReference target;
+        TypeSymbol receiverType = pick.Step == unsize ? new IndirectTypeSymbol(TypeKind.Reference, steps[unsize], pick.Adjustment == Adjustment.Mutable) : self.Type;
         if (pick.Impl is ImplSymbol owner)
         {
             if (!_binder.IsAccessible(pick.Method, Binder.ModuleOf(_scope))) Error(member, $"Method '{name}' is private.");
             ImmutableArray<TypeSymbol> arguments = owner.TypeParameters.Select(_ => (TypeSymbol)_binder.Fresh(member)).ToImmutableArray();
-            _binder.Unify(Types.Substitute(pick.Method.Parameters[0].Type, owner.TypeParameters.Zip(arguments).ToDictionary(p => p.First, p => p.Second)), self.Type);
+            _binder.Unify(Types.Substitute(pick.Method.Parameters[0].Type, owner.TypeParameters.Zip(arguments).ToDictionary(p => p.First, p => p.Second)), receiverType);
             target = FunctionReference(pick.Method, member, arguments, member.GenericArguments);
         }
         else
@@ -2939,7 +3256,7 @@ internal sealed class BodyBinder
             InferenceTypeSymbol selfType = _binder.Fresh(member);
             ImmutableArray<TypeSymbol> arguments = trait.TypeParameters.Select(_ => (TypeSymbol)_binder.Fresh(member)).ToImmutableArray();
             Dictionary<TypeParameterSymbol, TypeSymbol> substitution = Binder.Substitution(new TraitReference(trait, selfType, arguments));
-            _binder.Unify(Types.Substitute(pick.Method.Parameters[0].Type, substitution), self.Type);
+            _binder.Unify(Types.Substitute(pick.Method.Parameters[0].Type, substitution), receiverType);
             target = TraitMethodReference(pick.Method, selfType, arguments, member.GenericArguments, member);
         }
         Record(member, target);
@@ -2977,6 +3294,7 @@ internal sealed class BodyBinder
         if (receiver.Type is NamedTypeSymbol { Kind: TypeKind.Struct } named && named.Definition.Fields.FirstOrDefault(f => f.Name == name) is FieldSymbol field)
         {
             if (!_binder.IsAccessible(field, Binder.ModuleOf(_scope))) Error(syntax, $"Field '{name}' is private.");
+            if (named.Definition.IsUnion && !_unsafe) Error(syntax, "Access to a union field requires an unsafe block.");
             _binder.RecordSymbol(_tree, syntax, field);
             return Folded(new BoundFieldExpression(syntax, Normalize(Types.FieldType(field, named), syntax), receiver, field, field.Ordinal, receiver.ValueCategory), receiver);
         }
@@ -3029,7 +3347,8 @@ internal sealed class BodyBinder
         }
         BoundExpression? baseValue = syntax.Base is null ? null : Expression(syntax.Base, type);
         if (baseValue is not null && symbol is VariantSymbol) Error(syntax, "Functional update syntax is not valid for enums.");
-        foreach (FieldSymbol field in fields.Where(f => !seen.Contains(f.Name)))
+        if (definition.IsUnion && (values.Count != 1 || baseValue is not null)) Error(syntax, "A union expression requires exactly one field.");
+        foreach (FieldSymbol field in fields.Where(f => !seen.Contains(f.Name) && !definition.IsUnion))
         {
             if (baseValue is null) Error(syntax, $"Missing field '{field.Name}'.");
             else if (!_binder.IsAccessible(field, Binder.ModuleOf(_scope))) Error(syntax, $"Field '{field.Name}' is private.");
@@ -3054,6 +3373,7 @@ internal sealed class BodyBinder
             context = new LoopContext(label, MacroExpander.Key(labelToken), expected ?? _binder.Fresh(syntax), true, VariablesInScope());
             _loops.Add(context); Data.Declarations[syntax] = label; _scope.Add(label.Name, SymbolNamespace.Label, label);
         }
+        if (_binder.BlockModules.TryGetValue(syntax, out ModuleSymbol? items)) _scope.AddRange(items.Scope.Entries);
         var statements = ImmutableArray.CreateBuilder<BoundStatement>();
         MacroScope? macros = _macros;
         foreach (StatementSyntax statement in syntax.Statements) Statement(statement, statements);
@@ -3102,7 +3422,7 @@ internal sealed class BodyBinder
             }
             case ExpressionStatementSyntax expression:
             {
-                if (expression.Expression is MacroExpressionSyntax macro)
+                if (expression.Expression is MacroExpressionSyntax macro && !IsAsm(macro))
                 {
                     if (ExpandStatements(macro) is BlockExpressionSyntax expansion) MacroStatements(expansion, statements, expression.Semicolon.Kind != SyntaxKind.None);
                     else statements.Add(Record(statement, new BoundExpressionStatement(statement, Bad(macro))));
@@ -3116,6 +3436,8 @@ internal sealed class BodyBinder
             case EmptyStatementSyntax: bound = new BoundExpressionStatement(statement, null); break;
             case ItemStatementSyntax { Item: MacroDefinitionItemSyntax definition }:
                 _macros = _binder.DefineMacro(definition, _tree, _macros);
+                return;
+            case ItemStatementSyntax { Item: ItemSyntax declared } when _binder.BlockItems.Contains(declared) || !_binder.Enabled(declared.Attributes, _tree):
                 return;
             default:
                 _binder.Unsupported(_tree, statement, "Block-local items");
@@ -3140,7 +3462,7 @@ internal sealed class BodyBinder
     }
     private BoundExpression? Tail(ExpressionSyntax syntax, ImmutableArray<BoundStatement>.Builder statements, TypeSymbol? expected)
     {
-        if (syntax is not MacroExpressionSyntax macro) return Expression(syntax, expected);
+        if (syntax is not MacroExpressionSyntax macro || IsAsm(macro)) return Expression(syntax, expected);
         if (ExpandStatements(macro) is not BlockExpressionSyntax expansion) return Bad(macro);
         _binder.ExpansionDepth++;
         try
@@ -3152,10 +3474,188 @@ internal sealed class BodyBinder
     }
     private BoundExpression MacroExpression(MacroExpressionSyntax syntax, TypeSymbol? expected, bool place)
     {
+        if (IsAsm(syntax)) return InlineAsm(syntax);
         if (_binder.ExpandExpression(syntax, _macros, _tree, Binder.ModuleOf(_scope)) is not ExpressionSyntax expansion) return Bad(syntax);
         _binder.ExpansionDepth++;
         try { return Expression(expansion, expected, place); }
         finally { _binder.ExpansionDepth--; }
+    }
+    private bool IsAsm(MacroExpressionSyntax macro) => _binder.ResolveMacro(macro, _macros, _tree, Binder.ModuleOf(_scope), diagnose: false)?.Builtin == BuiltinMacro.Asm;
+    private BoundExpression InlineAsm(MacroExpressionSyntax syntax)
+    {
+        if (!_unsafe) Error(syntax, "Use of inline assembly requires an unsafe block.");
+        var input = new MacroInput(syntax.Body is TokenTreeSyntax body ? MacroExpander.Tokens(body, _tree.Text, false).ToImmutableArray() : []);
+        var template = new StringBuilder();
+        var operands = new List<BoundAsmOperand>();
+        var names = new Dictionary<string, int>(StringComparer.Ordinal);
+        var abis = ImmutableArray.CreateBuilder<string>();
+        AsmOptions options = AsmOptions.None;
+        bool templates = true;
+        foreach ((int start, int end) in Split(input, 0, input.Tokens.Length, SyntaxKind.CommaToken))
+        {
+            SyntaxToken first = input.Tokens[start];
+            if (templates && end == start + 1 && first.Value is string text)
+            {
+                if (template.Length != 0) template.Append('\n');
+                template.Append(text);
+                continue;
+            }
+            templates = false;
+            int position = start;
+            string? name = null;
+            if (end - start > 2 && first.Kind == SyntaxKind.IdentifierToken && input.Tokens[start + 1].Kind == SyntaxKind.EqualsToken)
+            {
+                name = Binder.Name(first);
+                position += 2;
+            }
+            string keyword = Binder.Name(input.Tokens[position]);
+            bool parenthesized = position + 1 < end && input.Tokens[position + 1].Kind == SyntaxKind.OpenParenToken;
+            int close = parenthesized ? input.Close[position + 1] : position;
+            if (name is null && keyword == "options" && parenthesized)
+            {
+                foreach ((int option, int _) in Split(input, position + 2, close, SyntaxKind.CommaToken))
+                    options |= Binder.Name(input.Tokens[option]) switch
+                    {
+                        "pure" => AsmOptions.Pure, "nomem" => AsmOptions.NoMem, "readonly" => AsmOptions.ReadOnly, "preserves_flags" => AsmOptions.PreservesFlags,
+                        "noreturn" => AsmOptions.NoReturn, "nostack" => AsmOptions.NoStack, "raw" => AsmOptions.Raw,
+                        string other => UnsupportedAsm(syntax, $"The asm option '{other}'")
+                    };
+                continue;
+            }
+            if (name is null && keyword == "clobber_abi" && parenthesized)
+            {
+                foreach ((int abi, int _) in Split(input, position + 2, close, SyntaxKind.CommaToken))
+                    if (input.Tokens[abi].Value is string value) abis.Add(value);
+                    else Error(syntax, "clobber_abi takes ABI name strings.");
+                continue;
+            }
+            if (name is not null && names.ContainsKey(name)) Error(syntax, $"Duplicate asm operand name '{name}'.");
+            if (name is not null) names[name] = operands.Count;
+            if (keyword == "const")
+            {
+                BoundExpression value = Expression(AsmExpression(input, position + 1, end, syntax));
+                if (!value.ConstantValue.HasValue || !value.Type.IsInteger) Error(value.Syntax, "A const asm operand must be an integer constant.");
+                operands.Add(new BoundAsmOperand(AsmOperandKind.Const, "", false, value, null, value.Type));
+                continue;
+            }
+            AsmOperandKind? kind = keyword switch
+            {
+                "in" => AsmOperandKind.In, "out" => AsmOperandKind.Out, "lateout" => AsmOperandKind.LateOut,
+                "inout" => AsmOperandKind.InOut, "inlateout" => AsmOperandKind.InLateOut, _ => null
+            };
+            if (kind is not AsmOperandKind operandKind || !parenthesized || close != position + 3)
+            {
+                Error(syntax, keyword is "sym" or "label" ? $"'{keyword}' asm operands are not supported yet." : "Expected an asm operand, options or clobber_abi.");
+                continue;
+            }
+            SyntaxToken register = input.Tokens[position + 2];
+            bool explicitRegister = register.Value is string;
+            string registerName = register.Value is string literal ? literal.ToLowerInvariant() : Binder.Name(register);
+            operands.Add(AsmOperand(operandKind, registerName, explicitRegister, input, close + 1, end, syntax));
+        }
+        if (options.HasFlag(AsmOptions.NoReturn) && operands.Any(o => o.Output is not null || o.Kind is not (AsmOperandKind.In or AsmOperandKind.Const)))
+            Error(syntax, "Asm outputs are not allowed with the noreturn option.");
+        ImmutableArray<AsmTemplatePiece> pieces = AsmTemplate(template.ToString(), operands, names, options.HasFlag(AsmOptions.Raw), syntax);
+        TypeSymbol type = options.HasFlag(AsmOptions.NoReturn) ? Types.Never : Types.Unit;
+        return new BoundAsmExpression(syntax, type, pieces, operands.ToImmutableArray(), options, abis.ToImmutable());
+    }
+    private AsmOptions UnsupportedAsm(SyntaxNode syntax, string feature)
+    {
+        _binder.Unsupported(_tree, syntax, feature);
+        return AsmOptions.None;
+    }
+    private BoundAsmOperand AsmOperand(AsmOperandKind kind, string register, bool explicitRegister, MacroInput input, int start, int end, MacroExpressionSyntax syntax)
+    {
+        int arrow = kind is AsmOperandKind.InOut or AsmOperandKind.InLateOut ? Split(input, start, end, SyntaxKind.EqualsGreaterThanToken).First().End : end;
+        BoundExpression? Place(int from, int to)
+        {
+            if (to == from + 1 && input.Tokens[from].Kind == SyntaxKind.UnderscoreKeyword) return null;
+            BoundExpression target = Expression(AsmExpression(input, from, to, syntax), place: true);
+            Assigned(target.Syntax, target);
+            return target;
+        }
+        BoundExpression? value = null, output = null;
+        switch (kind)
+        {
+            case AsmOperandKind.In: value = Expression(AsmExpression(input, start, end, syntax)); break;
+            case AsmOperandKind.Out or AsmOperandKind.LateOut: output = Place(start, end); break;
+            case AsmOperandKind.InOut or AsmOperandKind.InLateOut when arrow == end:
+                output = Expression(AsmExpression(input, start, end, syntax));
+                Assigned(output.Syntax, output);
+                break;
+            default:
+                value = Expression(AsmExpression(input, start, arrow, syntax));
+                output = Place(arrow + 1, end);
+                break;
+        }
+        TypeSymbol type = value?.Type ?? output?.Type ?? Types.Usize;
+        if (value is not null && output is not null) _binder.Unify(output.Type, value.Type);
+        _binder.CheckLater(() =>
+        {
+            TypeSymbol resolved = type.Resolve();
+            if (!IsAsmScalar(resolved) && !resolved.IsError) Error(syntax, $"Type '{resolved}' cannot be used for an asm operand.");
+        });
+        return new BoundAsmOperand(kind, register, explicitRegister, value, output, type);
+    }
+    private bool IsAsmScalar(TypeSymbol type) => type switch
+    {
+        IndirectTypeSymbol indirect => _binder.IsSized(indirect.ElementType),
+        _ => type.Kind is TypeKind.Integer or TypeKind.Float or TypeKind.Function
+    };
+    private ExpressionSyntax? AsmExpression(MacroInput input, int start, int end, MacroExpressionSyntax syntax)
+    {
+        if (start >= end) { Error(syntax, "Expected an expression in the asm operand."); return null; }
+        return _binder.ParseExpression(input.Slice(start, end), syntax, _tree);
+    }
+    private static List<(int Start, int End)> Split(MacroInput input, int start, int end, SyntaxKind separator)
+    {
+        var parts = new List<(int, int)>();
+        int from = start;
+        for (int i = start; i < end; i = input.TreeEnd(i))
+        {
+            if (input.Tokens[i].Kind != separator) continue;
+            parts.Add((from, i));
+            from = i + 1;
+        }
+        if (from < end || parts.Count == 0) parts.Add((from, end));
+        return parts;
+    }
+    private ImmutableArray<AsmTemplatePiece> AsmTemplate(string template, List<BoundAsmOperand> operands, Dictionary<string, int> names, bool raw, SyntaxNode syntax)
+    {
+        if (raw) return [new AsmTemplatePiece(template, -1, null)];
+        var pieces = ImmutableArray.CreateBuilder<AsmTemplatePiece>();
+        var text = new StringBuilder();
+        var used = new bool[operands.Count];
+        int next = 0;
+        for (int i = 0; i < template.Length; i++)
+        {
+            char c = template[i];
+            if (c is '{' or '}' && i + 1 < template.Length && template[i + 1] == c) { text.Append(c); i++; continue; }
+            if (c == '}') { Error(syntax, "Invalid asm template string: unmatched '}'."); break; }
+            if (c != '{') { text.Append(c); continue; }
+            int close = template.IndexOf('}', i + 1);
+            if (close < 0) { Error(syntax, "Invalid asm template string: expected '}'."); break; }
+            string content = template[(i + 1)..close];
+            int colon = content.IndexOf(':');
+            string argument = colon < 0 ? content : content[..colon];
+            string modifier = colon < 0 ? "" : content[(colon + 1)..];
+            i = close;
+            int index;
+            if (argument.Length == 0) index = next++;
+            else if (int.TryParse(argument, NumberStyles.None, CultureInfo.InvariantCulture, out int position)) index = position;
+            else index = names.GetValueOrDefault(argument, -1);
+            if (index < 0 || index >= operands.Count) { Error(syntax, $"Invalid reference to asm operand '{argument}'."); continue; }
+            if (operands[index].IsExplicit) Error(syntax, "Explicit register operands cannot be used in the asm template.");
+            if (modifier.Length > 1) Error(syntax, $"Invalid asm template modifier '{modifier}'.");
+            used[index] = true;
+            if (text.Length != 0) pieces.Add(new AsmTemplatePiece(text.ToString(), -1, null));
+            text.Clear();
+            pieces.Add(new AsmTemplatePiece("", index, modifier.Length == 1 ? modifier[0] : null));
+        }
+        if (text.Length != 0) pieces.Add(new AsmTemplatePiece(text.ToString(), -1, null));
+        for (int i = 0; i < operands.Count; i++)
+            if (!used[i] && !operands[i].IsExplicit) Error(syntax, $"Asm operand {i} is never used in the template.");
+        return pieces.ToImmutable();
     }
     private BoundExpression Condition(ExpressionSyntax? syntax, out FlowState whenFalse)
     {
@@ -3264,14 +3764,45 @@ internal sealed class BodyBinder
         if (isFor && iterator is not null && pattern is not null) return new BoundForExpression(syntax, Types.Unit, label, pattern, iterator, body);
         return new BoundLoopExpression(syntax, type, label, condition, body);
     }
+    private BoundExpression Try(TryExpressionSyntax syntax)
+    {
+        BoundExpression operand = Expression(syntax.Expression);
+        if (operand.Type.IsError) return Bad(syntax, null, [operand]);
+        if (ReturnType is not TypeSymbol returnType) return Bad(syntax, "The '?' operator is only valid inside a function.", [operand]);
+        bool option = operand.Type.Resolve() is NamedTypeSymbol { Definition: AggregateSymbol o } && ReferenceEquals(o, _binder.FindLangItem("Option"));
+        if (operand.Type.Resolve() is not NamedTypeSymbol { Definition: AggregateSymbol definition } type || !option && !ReferenceEquals(definition, _binder.FindLangItem("Result")))
+            return Bad(syntax, $"The '?' operator cannot be applied to '{operand.Type}'.", [operand]);
+        var returned = new NamedTypeSymbol(definition, definition.TypeParameters.Select(_ => (TypeSymbol)_binder.Fresh(syntax)).ToImmutableArray());
+        if (!_binder.Unify(returnType, returned))
+            return Bad(syntax, $"The '?' operator on '{definition.Name}' requires the function to return '{definition.Name}'.", [operand]);
+        VariantSymbol success = definition.Variants.First(v => v.Name == (option ? "Some" : "Ok")), residual = definition.Variants.First(v => v.Name == (option ? "None" : "Err"));
+        var value = new LocalSymbol("value", _scope.Owner, syntax, _tree, type.TypeArguments[0], false);
+        LocalSymbol? error = option ? null : new LocalSymbol("error", _scope.Owner, syntax, _tree, type.TypeArguments[1], false);
+        Declared(value);
+        if (error is not null) Declared(error);
+        BoundPattern Arm(VariantSymbol variant, LocalSymbol? bound) => new(syntax, type, BoundPatternKind.Aggregate,
+            bound is null ? [] : [new BoundPattern(syntax, bound.Type, BoundPatternKind.Binding, variable: bound, irrefutable: true)], matched: variant, fields: bound is null ? [] : [variant.Fields[0]]);
+        ImmutableArray<BoundFieldInitializer> fields = [];
+        if (error is not null)
+        {
+            if (_binder.FindLangItem("From") is not TraitSymbol from || from.Methods.FirstOrDefault(m => m.Name == "from") is not FunctionSymbol method)
+                return Bad(syntax, "The '?' operator requires the 'From' lang item.", [operand]);
+            BoundFunctionReference target = TraitMethodReference(method, returned.TypeArguments[1], [error.Type], null, syntax);
+            var signature = (FunctionTypeSymbol)target.Type;
+            fields = [new BoundFieldInitializer(residual.Fields[0], new BoundCallExpression(syntax, signature.ReturnType, target, [Coerce(new BoundVariableExpression(syntax, error), signature.ParameterTypes[0], syntax)]))];
+        }
+        BoundExpression exit = new BoundControlFlowExpression(BoundNodeKind.Return, syntax, Types.Never, null, new BoundConstructionExpression(syntax, returned, residual, fields));
+        return new BoundMatchExpression(syntax, value.Type, operand,
+            [new BoundMatchArm(syntax, Arm(success, value), null, new BoundVariableExpression(syntax, value)), new BoundMatchArm(syntax, Arm(residual, error), null, exit)]);
+    }
     private BoundExpression Control(ControlFlowExpressionSyntax syntax)
     {
         SyntaxKind keyword = syntax.Keyword.Kind;
         if (keyword == SyntaxKind.ReturnKeyword)
         {
-            if (_function is null) return Bad(syntax, "'return' is only valid inside a function.");
-            BoundExpression? value = syntax.Value is null ? null : Expression(syntax.Value, _function.ReturnType);
-            if (value is null && !_binder.Unify(Types.Unit, _function.ReturnType)) Error(syntax, $"Return requires a value of type '{_function.ReturnType}'.");
+            if (ReturnType is not TypeSymbol returnType) return Bad(syntax, "'return' is only valid inside a function.");
+            BoundExpression? value = syntax.Value is null ? null : Expression(syntax.Value, returnType);
+            if (value is null && !_binder.Unify(Types.Unit, returnType)) Error(syntax, $"Return requires a value of type '{returnType}'.");
             return new BoundControlFlowExpression(BoundNodeKind.Return, syntax, Types.Never, null, value);
         }
         bool isContinue = keyword == SyntaxKind.ContinueKeyword;
@@ -3292,6 +3823,179 @@ internal sealed class BodyBinder
         else if (_reachable) context.Continues.Add(Save());
         return new BoundControlFlowExpression(isContinue ? BoundNodeKind.Continue : BoundNodeKind.Break, syntax, Types.Never, context.Label, result);
     }
+    private BoundExpression Closure(ClosureExpressionSyntax syntax, TypeSymbol? expected)
+    {
+        if (_function is null || syntax.Binder is not null || Binder.Has(syntax, SyntaxKind.AsyncKeyword)) return Unsupported(syntax);
+        ParameterSyntax[] parameters = (syntax.Parameters?.Parameters ?? []).ToArray();
+        (ImmutableArray<TypeSymbol> inputs, TypeSymbol? output) = ExpectedSignature(expected, parameters.Length);
+        var types = ImmutableArray.CreateBuilder<TypeSymbol>();
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            TypeSymbol? deduced = i < inputs.Length ? inputs[i] : null;
+            TypeSymbol type = parameters[i].Type is TypeSyntax annotation ? Normalize(_binder.BindType(annotation, _scope, _tree, true), annotation) : deduced ?? _binder.Fresh(parameters[i]);
+            if (deduced is not null && !_binder.Unify(type, deduced)) Error(parameters[i], $"Expected a closure parameter of type '{deduced}', found '{type}'.");
+            types.Add(type);
+        }
+        TypeSymbol returnType = syntax.ReturnType?.Type is TypeSyntax returned ? Normalize(_binder.BindType(returned, _scope, _tree, true), returned) : output ?? _binder.Fresh(syntax);
+        if (syntax.ReturnType is not null && output is not null) _binder.Unify(returnType, output);
+        var closure = new ClosureSymbol(_closureOrdinal++, _function, syntax, _tree, returnType) { ParameterTypes = types.ToImmutable() };
+        FlowState flow = Save();
+        LoopContext[] loops = _loops.ToArray();
+        ClosureSymbol? enclosing = _closure;
+        _loops.Clear();
+        _closure = closure;
+        _closureLocals.Add(new HashSet<VariableSymbol>());
+        BindingScope previous = Enter(syntax);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var patterns = ImmutableArray.CreateBuilder<BoundPattern>();
+        var variables = ImmutableArray.CreateBuilder<VariableSymbol>();
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            BoundPattern pattern = Pattern(parameters[i].Pattern, types[i], parameters[i], parameters[i].Span.Start, names);
+            if (!pattern.IsIrrefutable) Error(parameters[i], "Closure parameters require irrefutable patterns.");
+            patterns.Add(pattern);
+            bool simple = pattern.PatternKind == BoundPatternKind.Binding && pattern.BindingMode == BindingMode.Value && pattern.Subpatterns.IsEmpty;
+            variables.Add(simple && pattern.Variable is VariableSymbol variable ? variable
+                : new LocalSymbol("$arg" + i.ToString(CultureInfo.InvariantCulture), _scope.Owner, parameters[i], _tree, types[i], false));
+        }
+        BoundExpression body = Expression(syntax.Body, returnType);
+        _scope = previous;
+        HashSet<VariableSymbol> declared = _closureLocals[^1];
+        _closureLocals.RemoveAt(_closureLocals.Count - 1);
+        if (_closureLocals.Count != 0) _closureLocals[^1].UnionWith(declared);
+        _closure = enclosing;
+        _loops.AddRange(loops);
+        Restore(flow);
+        _binder.SelectWherePossible();
+        ImmutableArray<BoundExpression> captures = Capture(closure, body, declared, Binder.Has(syntax, SyntaxKind.MoveKeyword));
+        return new BoundClosureExpression(syntax, closure, captures, patterns.ToImmutable(), variables.ToImmutable(), body);
+    }
+    private (ImmutableArray<TypeSymbol> Inputs, TypeSymbol? Output) ExpectedSignature(TypeSymbol? expected, int arity)
+    {
+        TypeSymbol? target = expected?.Resolve();
+        if (target is FunctionTypeSymbol pointer) return (pointer.ParameterTypes, pointer.ReturnType);
+        if (target is not InferenceTypeSymbol variable) return ([], null);
+        ImmutableArray<TypeSymbol> inputs = [];
+        TypeSymbol? output = null;
+        foreach (Predicate predicate in _binder.PendingPredicates)
+        {
+            if (predicate is TraitPredicate { Trait: TraitReference bound } && _binder.IsFnFamily(bound.Trait) && ReferenceEquals(bound.Self.Resolve(), variable) &&
+                bound.Arguments[0].Resolve() is TupleTypeSymbol tuple && tuple.Elements.Length == arity)
+                inputs = tuple.Elements;
+            else if (predicate is ProjectionPredicate equality && ReferenceEquals(equality.Projection.Item, _binder.FnOutput) && ReferenceEquals(equality.Projection.SelfType.Resolve(), variable))
+                output = equality.Type;
+        }
+        return (inputs, output);
+    }
+    [Flags] private enum Usage : byte { None = 0, Borrowed = 1, Moved = 2, Mutated = 4, MutatedThrough = 8 }
+    // Whole variables are captured by the weakest mode their uses allow; the uses also decide the closure's kind
+    private ImmutableArray<BoundExpression> Capture(ClosureSymbol closure, BoundExpression body, HashSet<VariableSymbol> declared, bool byValue)
+    {
+        var usages = new Dictionary<VariableSymbol, Usage>();
+        var order = new List<VariableSymbol>();
+        bool IsCopy(TypeSymbol type) => _binder.IsCopy(type, _environment);
+        static bool IsUnique(TypeSymbol type) => type.Resolve() is IndirectTypeSymbol { Kind: TypeKind.Reference, IsMutable: true };
+        void Walk(BoundNode node, Usage context)
+        {
+            switch (node)
+            {
+                case BoundVariableExpression { Variable: LocalSymbol or ParameterSymbol } variable:
+                    if (declared.Contains(variable.Variable)) return;
+                    if (!usages.ContainsKey(variable.Variable)) order.Add(variable.Variable);
+                    usages[variable.Variable] = usages.GetValueOrDefault(variable.Variable) | (context == Usage.Moved && IsCopy(variable.Type) ? Usage.Borrowed : context);
+                    return;
+                case BoundClosureExpression nested:
+                    foreach (BoundExpression capture in nested.Captures) Walk(capture, Usage.Moved);
+                    return;
+                case BoundUnaryExpression { Operator: SyntaxKind.AmpersandToken or SyntaxKind.AmpersandAmpersandToken } borrow:
+                    var reference = (IndirectTypeSymbol)borrow.Type;
+                    bool mutable = borrow.Operator == SyntaxKind.AmpersandToken ? reference.IsMutable : reference.ElementType.Resolve() is IndirectTypeSymbol { IsMutable: true };
+                    Walk(borrow.Operand, mutable ? Usage.Mutated : Usage.Borrowed);
+                    return;
+                case BoundUnaryExpression { Operator: SyntaxKind.StarToken } dereference:
+                    Walk(dereference.Operand, context is Usage.Mutated or Usage.MutatedThrough && IsUnique(dereference.Operand.Type) ? Usage.MutatedThrough : Usage.Borrowed);
+                    return;
+                case BoundFieldExpression field:
+                    Walk(field.Receiver, context == Usage.Moved && IsCopy(field.Type) ? Usage.Borrowed : context);
+                    return;
+                case BoundIndexExpression index:
+                    Walk(index.Receiver, context == Usage.Moved && IsCopy(index.Type) ? Usage.Borrowed : context);
+                    Walk(index.Index, Usage.Moved);
+                    return;
+                case BoundAssignmentExpression assignment:
+                    Walk(assignment.Target, Usage.Mutated);
+                    Walk(assignment.Value, Usage.Moved);
+                    return;
+                case BoundCallExpression call:
+                    ImmutableArray<TypeSymbol> parameters = call.Target is BoundFunctionReference callee ? callee.Function.Parameters.Select(p => p.Type).ToImmutableArray()
+                        : call.Target.Type is FunctionTypeSymbol signature ? signature.ParameterTypes : [];
+                    Walk(call.Target, Usage.Moved);
+                    for (int i = 0; i < call.Arguments.Length; i++)
+                    {
+                        BoundExpression argument = call.Arguments[i];
+                        bool reborrow = i < parameters.Length && IsUnique(parameters[i]) && argument.ValueCategory != ValueCategory.Value && IsUnique(argument.Type);
+                        Walk(argument, reborrow ? Usage.MutatedThrough : Usage.Moved);
+                    }
+                    return;
+                case BoundMatchExpression match:
+                    Walk(match.Scrutinee, match.Arms.Any(a => Moves(a.Pattern)) ? Usage.Moved : Usage.Borrowed);
+                    foreach (BoundMatchArm arm in match.Arms) Walk(arm, Usage.Moved);
+                    return;
+                case BoundLetStatement let:
+                    if (let.Initializer is not null) Walk(let.Initializer, Moves(let.Pattern) ? Usage.Moved : Usage.Borrowed);
+                    if (let.Else is not null) Walk(let.Else, Usage.Moved);
+                    return;
+                case BoundPatternTestExpression test:
+                    Walk(test.Value, Moves(test.Pattern) ? Usage.Moved : Usage.Borrowed);
+                    return;
+                case BoundAsmExpression asm:
+                    foreach (BoundAsmOperand operand in asm.Operands)
+                    {
+                        if (operand.Input is not null) Walk(operand.Input, Usage.Moved);
+                        if (operand.Output is not null) Walk(operand.Output, Usage.Mutated);
+                    }
+                    return;
+                case BoundPattern:
+                    return;
+            }
+            foreach (BoundNode child in node.Children) Walk(child, Usage.Moved);
+        }
+        bool Moves(BoundPattern pattern)
+        {
+            if (pattern.PatternKind == BoundPatternKind.Reference) return false;
+            if (pattern.PatternKind == BoundPatternKind.Binding && pattern.BindingMode == BindingMode.Value && pattern.Variable is VariableSymbol variable && !IsCopy(variable.Type)) return true;
+            return pattern.Subpatterns.Any(Moves);
+        }
+        Walk(body, Usage.Moved);
+        var modes = ImmutableArray.CreateBuilder<CaptureMode>();
+        var captures = ImmutableArray.CreateBuilder<BoundExpression>();
+        ClosureKind kind = ClosureKind.Fn;
+        SyntaxNode syntax = closure.Declaration;
+        foreach (VariableSymbol variable in order)
+        {
+            Usage usage = usages[variable];
+            CaptureMode mode = byValue || usage.HasFlag(Usage.Moved) ? CaptureMode.Value
+                : usage.HasFlag(Usage.Mutated) ? CaptureMode.MutableReference
+                : usage.HasFlag(Usage.MutatedThrough) ? IsUnique(variable.Type) ? CaptureMode.UniqueReborrow : CaptureMode.MutableReference
+                : CaptureMode.Reference;
+            if (usage.HasFlag(Usage.Moved)) kind = ClosureKind.FnOnce;
+            else if (kind == ClosureKind.Fn && (usage & (Usage.Mutated | Usage.MutatedThrough)) != 0) kind = ClosureKind.FnMut;
+            var read = new BoundVariableExpression(syntax, variable);
+            modes.Add(mode);
+            captures.Add(mode switch
+            {
+                CaptureMode.Reference => new BoundUnaryExpression(syntax, new IndirectTypeSymbol(TypeKind.Reference, variable.Type, false), SyntaxKind.AmpersandToken, read),
+                CaptureMode.MutableReference => new BoundUnaryExpression(syntax, new IndirectTypeSymbol(TypeKind.Reference, variable.Type, true), SyntaxKind.AmpersandToken, read),
+                CaptureMode.UniqueReborrow => new BoundUnaryExpression(syntax, variable.Type, SyntaxKind.AmpersandToken,
+                    new BoundUnaryExpression(syntax, ((IndirectTypeSymbol)variable.Type).ElementType, SyntaxKind.StarToken, read, ValueCategory.MutablePlace)),
+                _ => read
+            });
+        }
+        closure.Captures = order.ToImmutableArray();
+        closure.CaptureModes = modes.ToImmutable();
+        closure.ClosureKind = kind;
+        return captures.ToImmutable();
+    }
     private BoundExpression Range(RangeExpressionSyntax syntax)
     {
         BoundExpression? start = syntax.Start is null ? null : Expression(syntax.Start);
@@ -3311,19 +4015,26 @@ internal sealed class BodyBinder
         if (!names.Add(key)) Error(syntax, $"'{symbol.Name}' is bound more than once in the pattern.");
         _scope.Add(key, SymbolNamespace.Value, symbol, visibleFrom);
         _initialized.Add(symbol); _assigned.Add(symbol);
+        Declared(symbol);
         Data.Declarations[syntax] = symbol;
         if (symbol is LocalSymbol) _binder.CheckLater(() =>
         {
             if (!_binder.IsSized(symbol.Type)) Error(syntax, $"Local '{symbol.Name}' must have a sized type.");
         });
     }
+    private void Declared(VariableSymbol variable)
+    {
+        if (_closureLocals.Count != 0) _closureLocals[^1].Add(variable);
+    }
     private static IEnumerable<VariableSymbol> PatternVariables(BoundPattern pattern)
         => pattern.Descendants().Prepend(pattern).OfType<BoundPattern>().Select(p => p.Variable).OfType<VariableSymbol>().Distinct();
     private void CheckMutablePattern(BoundPattern pattern, BoundExpression? value)
     {
-        if (value?.ValueCategory == ValueCategory.Place && pattern.Descendants().Prepend(pattern).OfType<BoundPattern>().Any(p => p.BindingMode == BindingMode.MutableReference))
+        static bool BorrowsMutably(BoundPattern p) => p.BindingMode == BindingMode.MutableReference || p.PatternKind != BoundPatternKind.Reference && p.Subpatterns.Any(BorrowsMutably);
+        if (value?.ValueCategory == ValueCategory.Place && BorrowsMutably(pattern))
             Error(pattern.Syntax, "Cannot mutably borrow an immutable place in a pattern.");
     }
+    private PatternSyntax? _sliceRest;
     private BoundPattern Pattern(PatternSyntax? syntax, TypeSymbol input, SyntaxNode fallback, int visibleFrom, HashSet<string> names, ParameterSymbol? parameter = null, BindingMode mode = BindingMode.Value)
     {
         if (syntax is null) return new BoundPattern(fallback, Types.Error, BoundPatternKind.Error);
@@ -3372,7 +4083,15 @@ internal sealed class BodyBinder
                     : new LocalSymbol(name, _scope.Owner, syntax, _tree, type, !byRef && mutable);
                 if (variable is ParameterSymbol) variable.IsMutable = mutable;
                 AddVariable(variable, visibleFrom, names, syntax, identifier.Identifier);
-                BoundPattern? subpattern = identifier.Subpattern is null ? null : Pattern(identifier.Subpattern, input, syntax, visibleFrom, names, mode: mode);
+                BoundPattern? subpattern = identifier.Subpattern switch
+                {
+                    null => null,
+                    RestPatternSyntax rest => new BoundPattern(rest, input, BoundPatternKind.Rest, irrefutable: true),
+                    _ => Pattern(identifier.Subpattern, input, syntax, visibleFrom, names, mode: mode)
+                };
+                if (subpattern?.PatternKind == BoundPatternKind.Rest && !ReferenceEquals(syntax, _sliceRest)) Error(identifier.Subpattern!, "`..` patterns are not allowed here.");
+                if (subpattern?.PatternKind == BoundPatternKind.Rest && bindingMode == BindingMode.Value && input.Resolve().Kind == TypeKind.Slice)
+                    Error(syntax, "Cannot bind a slice by value; bind it by reference.");
                 return new BoundPattern(syntax, input, BoundPatternKind.Binding, subpattern is null ? [] : [subpattern], variable, mode: bindingMode, irrefutable: subpattern?.IsIrrefutable ?? true);
             }
             case LiteralPatternSyntax literal:
@@ -3382,6 +4101,14 @@ internal sealed class BodyBinder
             }
             case PathPatternSyntax path:
             {
+                if (path.Path is PathSyntax relative && IsTypeRelative(relative, syntax.Span.Start))
+                {
+                    BoundExpression associated = AssociatedValue(relative, syntax);
+                    if (associated is BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } associatedConstant }) return ConstantPattern(associatedConstant, syntax, input);
+                    if (associated is BoundConstructionExpression { Variant: VariantSymbol associatedVariant }) return ConstantPattern(associatedVariant, syntax, input, relative);
+                    if (!associated.HasErrors) Error(syntax, "This associated item cannot be used in a pattern.");
+                    return new BoundPattern(syntax, input, BoundPatternKind.Error);
+                }
                 Symbol? symbol = _binder.ResolvePath(path.Path, _scope, _tree, SymbolNamespace.Value);
                 return symbol is null ? new BoundPattern(syntax, Types.Error, BoundPatternKind.Error) : ConstantPattern(symbol, syntax, input, path.Path);
             }
@@ -3465,16 +4192,24 @@ internal sealed class BodyBinder
                 { Error(syntax, $"Slice pattern cannot match '{input}'."); return new BoundPattern(syntax, input, BoundPatternKind.Error); }
                 var patterns = ImmutableArray.CreateBuilder<BoundPattern>();
                 bool rest = false;
+                int count = slice.Elements.Count(e => e is not (RestPatternSyntax or IdentifierPatternSyntax { Subpattern: RestPatternSyntax }));
                 foreach (PatternSyntax element in slice.Elements)
                 {
-                    if (element is RestPatternSyntax)
+                    if (element is RestPatternSyntax or IdentifierPatternSyntax { Subpattern: RestPatternSyntax })
                     {
                         if (rest) Error(element, "Only one rest pattern is allowed.");
-                        rest = true; patterns.Add(new BoundPattern(element, input, BoundPatternKind.Rest, irrefutable: true));
+                        rest = true;
+                        if (element is RestPatternSyntax) patterns.Add(new BoundPattern(element, input, BoundPatternKind.Rest, irrefutable: true));
+                        else
+                        {
+                            ulong? remaining = sequence.Length is ulong total && total >= (ulong)count ? total - (ulong)count : null;
+                            TypeSymbol restType = sequence.Kind == TypeKind.Slice ? sequence : remaining is ulong n ? new SequenceTypeSymbol(TypeKind.Array, sequence.ElementType, n) : Types.Error;
+                            _sliceRest = element;
+                            patterns.Add(Pattern(element, restType, slice, visibleFrom, names, mode: mode));
+                        }
                     }
                     else patterns.Add(Pattern(element, sequence.ElementType, syntax, visibleFrom, names, mode: mode));
                 }
-                int count = patterns.Count(p => p.PatternKind != BoundPatternKind.Rest);
                 if (sequence.Length is ulong length && (rest ? (ulong)count > length : (ulong)count != length)) Error(syntax, "Slice pattern has an incompatible array length.");
                 bool irrefutable = patterns.All(p => p.IsIrrefutable) && (sequence.Length is not null || rest && count == 0);
                 return new BoundPattern(syntax, input, BoundPatternKind.Slice, patterns.ToImmutable(), irrefutable: irrefutable);
@@ -3663,7 +4398,7 @@ internal sealed class BodyBinder
             _ => null
         };
     }
-    private static int Rest(BoundPattern slice) => slice.Subpatterns.Select((s, i) => s.PatternKind == BoundPatternKind.Rest ? i : -1).DefaultIfEmpty(-1).Max();
+    private static int Rest(BoundPattern slice) => slice.Subpatterns.Select((s, i) => s.IsRest ? i : -1).DefaultIfEmpty(-1).Max();
     private static bool Covers(BoundPattern head, object constructor, TypeSymbol type)
     {
         if (constructor == SingleConstructor) return true;
@@ -3697,7 +4432,7 @@ internal sealed class BodyBinder
             for (int i = 0; i < head.Subpatterns.Length; i++) Set(head.Subpatterns[i].InputIndex >= 0 ? head.Subpatterns[i].InputIndex : i, head.Subpatterns[i]);
         else if (head.PatternKind == BoundPatternKind.Slice)
             for (int i = 0, index = 0; i < head.Subpatterns.Length; i++)
-                if (head.Subpatterns[i].PatternKind == BoundPatternKind.Rest) index = arity - (head.Subpatterns.Length - i - 1);
+                if (head.Subpatterns[i].IsRest) index = arity - (head.Subpatterns.Length - i - 1);
                 else Set(index++, head.Subpatterns[i]);
         return fields;
     }

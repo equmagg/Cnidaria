@@ -712,32 +712,6 @@ internal static class RangeAnalysis
         }
 
         private GimpleFunctionAnnotations Rebuild()
-        {
-            ImmutableArray<GimpleBlockAnnotations>.Builder blocks = ImmutableArray.CreateBuilder<GimpleBlockAnnotations>(_function.Blocks.Length);
-            ImmutableArray<GimpleUse>.Builder uses = ImmutableArray.CreateBuilder<GimpleUse>();
-            foreach (GimpleBlockAnnotations block in _function.Blocks)
-            {
-                ImmutableArray<GimpleStatementAnnotations>.Builder statements = ImmutableArray.CreateBuilder<GimpleStatementAnnotations>(block.Statements.Length);
-                foreach (GimpleStatementAnnotations instruction in block.Statements)
-                {
-                    GimpleStatementAnnotations rewritten = _replacements.TryGetValue(instruction, out GimpleStatementAnnotations? replacement) ? replacement : instruction;
-                    statements.Add(rewritten);
-                    uses.AddRange(rewritten.Uses);
-                }
-                blocks.Add(new GimpleBlockAnnotations(block.ControlFlowBlock, block.Phis, statements.MoveToImmutable()));
-            }
-
-            ImmutableArray<GimpleDefinition>.Builder definitions = ImmutableArray.CreateBuilder<GimpleDefinition>(_function.Definitions.Length);
-            foreach (GimpleDefinition definition in _function.Definitions)
-                definitions.Add(_redefinitions.TryGetValue(definition, out GimpleDefinition? redefined) ? redefined : definition);
-
-            var undefined = new Dictionary<GimpleVariable, GimpleName>();
-            foreach (GimpleVariable variable in _function.Variables)
-                undefined.Add(variable, _function.GetUndefinedName(variable));
-
-            return new GimpleFunctionAnnotations(_function.ControlFlowFunction, _function.MemoryVariable, _function.Variables,
-                blocks.ToImmutable(), definitions.ToImmutable(), uses.ToImmutable(), _function.Problems, undefined,
-                _valueNumberingOptions, _function.Target);
-        }
+            => SsaRewriting.Replace(_function, _replacements, _redefinitions, _valueNumberingOptions);
     }
 }

@@ -1,4 +1,12 @@
 #[macro_export]
+#[rustc_builtin_macro]
+macro_rules! asm {
+    ($($t:tt)*) => {
+        /* compiler built-in */
+    };
+}
+
+#[macro_export]
 #[rustc_builtin_macro(core_panic)]
 macro_rules! panic {
     ($($arg:tt)*) => {

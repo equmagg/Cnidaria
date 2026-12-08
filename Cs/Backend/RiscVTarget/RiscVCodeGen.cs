@@ -4989,6 +4989,13 @@ namespace Cnidaria.Cs
                     if (size == 8 && !MachineTarget.HasD)
                         throw Unsupported(node, "Double-precision constants require the D extension");
 
+                    ulong bits = size == 4 ? BitConverter.ToUInt32(bytes) : BitConverter.ToUInt64(bytes);
+                    if (MachineTarget.Has(RVIsaFlags.Zfa) && RVFloatConstants.TryFind(bits, size == 8, out int index))
+                    {
+                        _owner.Emit(new RVInstruction(size == 4 ? RVInstrKind.FliS : RVInstrKind.FliD, ToRegister(destination), RVRegister.Invalid, RVRegister.Invalid, index));
+                        return;
+                    }
+
                     string label = _owner.AddConstantData(bytes, size, size == 4 ? "f32" : "f64");
                     _owner.EmitMaterializeAddress(label, RVRegister.X31);
                     _owner.Emit(RVInstruction.I(

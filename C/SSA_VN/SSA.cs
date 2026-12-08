@@ -182,7 +182,7 @@ public sealed class GimplePipelineResult
         var target = SemanticModel.Compilation.Options.Target;
         var functions = ImmutableArray.CreateBuilder<GimpleFunctionAnnotations>(Functions.Length);
         foreach (var function in Functions)
-            functions.Add(SsaOptimizer.Optimize(function, target, optimizationOptions, valueNumberingOptions));
+            functions.Add(TailCalls.Mark(SsaOptimizer.Optimize(function, target, optimizationOptions, valueNumberingOptions), target, valueNumberingOptions));
 
         return new GimplePipelineResult(ControlFlowGraph, functions.ToImmutable());
     }
@@ -331,9 +331,8 @@ public sealed class GimpleFunctionAnnotations
             {
                 foreach (var operand in phi.Operands)
                 {
-                    AddImmediateUse(
-                        builders,
-                        new GimpleUse(operand.Value, GimpleUseKind.Phi, phi.Block, phi, operand.Value, operand.Edge));
+                    if (operand.Name is GimpleName name)
+                        AddImmediateUse(builders, new GimpleUse(name, GimpleUseKind.Phi, phi.Block, phi, name, operand.Edge));
                 }
             }
         }
@@ -533,13 +532,24 @@ public readonly struct GimplePhiOperand
 {
     public ControlFlowEdge Edge { get; }
     public ControlFlowBlock Predecessor => Edge.Source;
-    public GimpleName Value { get; }
+    /// <summary>The SSA name reaching along the edge, or an integer constant the edge supplies itself</summary>
+    public GimpleValue Value { get; }
+    public GimpleName? Name => Value as GimpleName;
 
-    public GimplePhiOperand(ControlFlowEdge edge, GimpleName value)
+    public GimplePhiOperand(ControlFlowEdge edge, GimpleValue value)
     {
         Edge = edge ?? throw new ArgumentNullException(nameof(edge));
-        Value = value ?? throw new ArgumentNullException(nameof(value));
+        Value = value is GimpleName || value is GimpleConstantValue constant && CanCarry(constant.Value)
+            ? value
+            : throw new ArgumentException("A phi operand is an SSA name or an integer constant.", nameof(value));
     }
+
+    public static bool CanCarry(object? constant)
+        => ScalarEvolution.TryGetInteger(constant, out _);
+
+    public static bool SameValue(GimpleValue left, GimpleValue right)
+        => ReferenceEquals(left, right) ||
+           left is GimpleConstantValue leftConstant && right is GimpleConstantValue rightConstant && Equals(leftConstant.Value, rightConstant.Value);
 
     public override string ToString()
         => $"{Predecessor}: {Value}";
@@ -858,7 +868,7 @@ internal static class SsaRewriting
         {
             public readonly int Ordinal;
             public readonly GimpleName Result;
-            public readonly Dictionary<GimpleLabel, GimpleName> Inputs = new();
+            public readonly Dictionary<GimpleLabel, GimpleValue> Inputs = new();
 
             public Phi(int ordinal, GimpleName result)
             {
@@ -956,7 +966,7 @@ internal static class SsaRewriting
         public GimpleName? Memory()
             => _function.MemoryVariable is GimpleVariable memory ? new GimpleName(memory, _nextMemory++, false) : null;
 
-        public Phi AddPhi(Block block, GimpleName result, params (Block Block, GimpleName Value)[] inputs)
+        public Phi AddPhi(Block block, GimpleName result, params (Block Block, GimpleValue Value)[] inputs)
         {
             var phi = new Phi(_nextPhi++, result);
             foreach (var input in inputs)
@@ -1029,7 +1039,7 @@ internal static class SsaRewriting
                 Phi original = block.Phis[i];
                 var phi = new Phi(original.Ordinal, RenameName(original.Result));
                 foreach (var input in original.Inputs)
-                    phi.Inputs.Add(input.Key, RenameName(input.Value));
+                    phi.Inputs.Add(input.Key, input.Value is GimpleName name ? RenameName(name) : input.Value);
                 block.Phis[i] = phi;
             }
             for (int i = 0; i < block.Statements.Count; i++)
@@ -1098,16 +1108,62 @@ internal static class SsaRewriting
     }
 
     public static GimpleStatementAnnotations Relocate(GimpleStatementAnnotations instruction, ControlFlowBlock block)
+        => Rebind(instruction, block, instruction.Statement, redefinitions: null);
+
+    /// <summary>Puts a statement with the same operands, such as a call marked for the tail, in place of the instruction's own</summary>
+    public static GimpleStatementAnnotations Restate(GimpleStatementAnnotations instruction, GimpleStatement statement,
+        Dictionary<GimpleDefinition, GimpleDefinition> redefinitions)
+        => Rebind(instruction, instruction.Block, statement, redefinitions);
+
+    private static GimpleStatementAnnotations Rebind(GimpleStatementAnnotations instruction, ControlFlowBlock block, GimpleStatement statement,
+        Dictionary<GimpleDefinition, GimpleDefinition>? redefinitions)
     {
         var definitions = ImmutableArray.CreateBuilder<GimpleDefinition>(instruction.Definitions.Length);
         foreach (GimpleDefinition definition in instruction.Definitions)
-            definitions.Add(new GimpleDefinition(definition.Name, definition.Kind, block, instruction.Statement, definition.Target, definition.Parameter));
+        {
+            var redefined = new GimpleDefinition(definition.Name, definition.Kind, block, statement, definition.Target, definition.Parameter);
+            if (redefinitions is not null)
+                redefinitions[definition] = redefined;
+            definitions.Add(redefined);
+        }
         var uses = ImmutableArray.CreateBuilder<GimpleUse>(instruction.Uses.Length);
         foreach (GimpleUse use in instruction.Uses)
-            uses.Add(new GimpleUse(use.Name, use.Kind, block, instruction.Statement, use.Value));
+            uses.Add(new GimpleUse(use.Name, use.Kind, block, statement, use.Value));
 
-        return new GimpleStatementAnnotations(instruction.Ordinal, block, instruction.Statement, instruction.InputStatement, instruction.Operands,
+        return new GimpleStatementAnnotations(instruction.Ordinal, block, statement, instruction.InputStatement, instruction.Operands,
             uses.MoveToImmutable(), definitions.MoveToImmutable(), instruction.MemoryInput, instruction.MemoryOutput, instruction.Flags);
+    }
+
+    /// <summary>Rebuilds a function whose statements were replaced in place, keeping its blocks, phis and variables</summary>
+    public static GimpleFunctionAnnotations Replace(GimpleFunctionAnnotations function,
+        Dictionary<GimpleStatementAnnotations, GimpleStatementAnnotations> replacements,
+        Dictionary<GimpleDefinition, GimpleDefinition> redefinitions, ValueNumberingOptions valueNumberingOptions)
+    {
+        ImmutableArray<GimpleBlockAnnotations>.Builder blocks = ImmutableArray.CreateBuilder<GimpleBlockAnnotations>(function.Blocks.Length);
+        ImmutableArray<GimpleUse>.Builder uses = ImmutableArray.CreateBuilder<GimpleUse>();
+        foreach (GimpleBlockAnnotations block in function.Blocks)
+        {
+            ImmutableArray<GimpleStatementAnnotations>.Builder statements = ImmutableArray.CreateBuilder<GimpleStatementAnnotations>(block.Statements.Length);
+            foreach (GimpleStatementAnnotations instruction in block.Statements)
+            {
+                GimpleStatementAnnotations rewritten = replacements.TryGetValue(instruction, out GimpleStatementAnnotations? replacement) ? replacement : instruction;
+                statements.Add(rewritten);
+                uses.AddRange(rewritten.Uses);
+            }
+            blocks.Add(new GimpleBlockAnnotations(block.ControlFlowBlock, block.Phis, statements.MoveToImmutable()));
+        }
+
+        ImmutableArray<GimpleDefinition>.Builder definitions = ImmutableArray.CreateBuilder<GimpleDefinition>(function.Definitions.Length);
+        foreach (GimpleDefinition definition in function.Definitions)
+            definitions.Add(redefinitions.TryGetValue(definition, out GimpleDefinition? redefined) ? redefined : definition);
+
+        var undefined = new Dictionary<GimpleVariable, GimpleName>();
+        foreach (GimpleVariable variable in function.Variables)
+            undefined.Add(variable, function.GetUndefinedName(variable));
+
+        return new GimpleFunctionAnnotations(function.ControlFlowFunction, function.MemoryVariable, function.Variables,
+            blocks.MoveToImmutable(), definitions.MoveToImmutable(), uses.ToImmutable(), function.Problems, undefined,
+            valueNumberingOptions, function.Target);
     }
 
     public static GimpleStatementAnnotations Rewrite(GimpleStatementAnnotations instruction, Func<GimpleOperandInfo, GimpleOperandInfo?> replace,

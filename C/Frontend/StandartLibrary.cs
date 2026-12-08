@@ -11,12 +11,12 @@ public static class StandardHeaders
     public const string BuiltinVaStartName = "__builtin_va_start";
     public const string BuiltinVaArgName = "__builtin_va_arg";
     public const string PrintfIntrinsicName = "__printf"; // classified as intrinsic for Register Bytecode only
-    public const string MallocIntrinsicName = "malloc"; // classified as intrinsic for Register Bytecode only
-    public const string FreeIntrinsicName = "free"; // classified as intrinsic for Register Bytecode only
+    public const string HeapMapIntrinsicName = "__heap_map"; // classified as intrinsic for Register Bytecode only
 
     internal static string CtypeH { get; } = ReadEmbeddedText("include/ctype.h");
     internal static string ErrnoH { get; } = ReadEmbeddedText("include/errno.h");
     internal static string FcntlH { get; } = ReadEmbeddedText("include/fcntl.h");
+    internal static string MathH { get; } = ReadEmbeddedText("include/math.h");
     internal static string LimitsH { get; } = ReadEmbeddedText("include/limits.h");
     internal static string StdargH { get; } = ReadEmbeddedText("include/stdarg.h");
     internal static string StdboolH { get; } = ReadEmbeddedText("include/stdbool.h");
@@ -78,6 +78,7 @@ public static class StandardHeaders
             new IncludeFile("errno.h", ErrnoH),
             new IncludeFile("fcntl.h", FcntlH),
             new IncludeFile("limits.h", LimitsH),
+            new IncludeFile("math.h", MathH),
             new IncludeFile("signal.h", SignalH),
             new IncludeFile("time.h", TimeH),
             new IncludeFile("stdarg.h", StdargH),
@@ -158,6 +159,8 @@ public static class StandardLibrarySources
         => ImmutableArray.Create(
             CreateFile("src/ctype/ctype.c"),
             CreateFile("src/io/io.c"),
+            CreateFile("src/math/math.c"),
+            CreateFile("src/math/power.c"),
             CreateFile("src/startup/libc.c"),
             CreateFile("src/process/process.c"),
             CreateFile("src/signal/signal.c"),

@@ -355,9 +355,17 @@ public static class GimpleStaticAddress
         if (expression is null || target is null)
             return false;
 
-        // An array or function name decays to its own address, so the conversion carries no offset
-        while (expression is GimpleConversionExpression conversion)
-            expression = conversion.Operand;
+        // Decay and pointer casts preserve the address and its relocation
+        while (true)
+        {
+            if (expression is GimpleConversionExpression conversion)
+                expression = conversion.Operand;
+            else if (expression is GimpleCastExpression cast &&
+                cast.Type.Type is PointerType && cast.Operand.Type.Type is PointerType or FunctionType)
+                expression = cast.Operand;
+            else
+                break;
+        }
 
         if (expression is GimpleAddressOfExpression addressOf)
             return TryResolvePlace(addressOf.Target, target, ref offset, out symbol);

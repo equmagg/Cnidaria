@@ -68,8 +68,8 @@ public static class ScalarReplacement
         public int Size;
         public int Alignment;
         public bool HasBitFields;
-        // A union whose members all fill it is one leaf held as its first member, and each member is a view of it
-        public FieldSymbol? FirstMember;
+        // A union whose members all fill it is one leaf held as the member its accesses use most, and each member is a view of it
+        public FieldSymbol? LeafMember;
         public Dictionary<FieldSymbol, Layout>? Views;
         public QualifiedType? ViewOf;
 
@@ -140,6 +140,7 @@ public static class ScalarReplacement
         private readonly Dictionary<Candidate, List<Candidate>> _copyPartners = new();
         private readonly List<GimpleTemporaryValue> _addressTemporaries = new();
         private readonly HashSet<GimpleTemporaryValue> _singleDefinitions = new();
+        private readonly Dictionary<TagSymbol, FieldSymbol> _unionLeaves = new();
         private int _work;
         private bool _exhausted;
         private int _nextTemporary;
@@ -156,6 +157,10 @@ public static class ScalarReplacement
 
         public GimpleFunctionDefinition Run()
         {
+            var weights = GetBlockWeights();
+            if (_exhausted) return _function;
+            ChooseUnionLeaves(weights);
+            if (_exhausted) return _function;
             foreach (var temporary in _function.Temporaries)
             {
                 if (!Spend()) return _function;
@@ -190,8 +195,6 @@ public static class ScalarReplacement
 
             _firstReplacement = _nextTemporary;
             FindArrayAddresses();
-            if (_exhausted) return _function;
-            var weights = GetBlockWeights();
             if (_exhausted) return _function;
             for (_blockIndex = 0; _blockIndex < _function.Blocks.Length && !_exhausted; _blockIndex++)
                 for (_statementIndex = 0; _statementIndex < _function.Blocks[_blockIndex].Statements.Length && !_exhausted; _statementIndex++)
@@ -349,13 +352,14 @@ public static class ScalarReplacement
                 if (!union.Symbol.IsComplete || union.Symbol.Fields.Length == 0 || union.Symbol.Fields.Length > _options.MaxFieldsPerAggregate ||
                     ++leaves > _options.MaxFieldsPerAggregate) return null;
                 var unionSize = _target.SizeOf(type);
+                var leaf = _unionLeaves.TryGetValue(union.Symbol, out var used) ? used : union.Symbol.Fields[0];
                 layout.Views = new();
                 foreach (var field in union.Symbol.Fields)
                 {
                     if (field.IsBitField || !IsViewable(field.Type) || _target.SizeOf(field.Type) != unionSize) return null;
-                    layout.Views.Add(field, new Layout(field.Type) { ViewOf = union.Symbol.Fields[0].Type, LeafCount = 1, Size = unionSize, Alignment = _target.AlignOf(field.Type) });
+                    layout.Views.Add(field, new Layout(field.Type) { ViewOf = leaf.Type, LeafCount = 1, Size = unionSize, Alignment = _target.AlignOf(field.Type) });
                 }
-                layout.FirstMember = union.Symbol.Fields[0];
+                layout.LeafMember = leaf;
                 layout.Size = unionSize;
                 layout.Alignment = _target.AlignOf(type);
                 layout.LeafCount = 1;
@@ -468,6 +472,76 @@ public static class ScalarReplacement
                 weights[i] = active > 0 ? 8 : 1;
             }
             return weights;
+        }
+
+        // An access through any member but the leaf converts to it, between register classes when one is floating
+        private void ChooseUnionLeaves(int[] weights)
+        {
+            var uses = new Dictionary<FieldSymbol, long>();
+            var unions = new HashSet<TagSymbol>();
+            void Count(GimpleValue? value, int weight, int depth)
+            {
+                if (value is null || !Spend(depth)) return;
+                switch (value)
+                {
+                    case GimpleMemberAccessExpression member:
+                        if (!member.ThroughPointer && member.Field is FieldSymbol field &&
+                            member.Expression.Type.Type is TagType { Symbol.TagKind: TagKind.Union } union)
+                        {
+                            unions.Add(union.Symbol);
+                            uses[field] = uses.GetValueOrDefault(field) + weight;
+                        }
+                        Count(member.Expression, weight, depth + 1);
+                        break;
+                    case GimpleElementAccessExpression element:
+                        Count(element.Expression, weight, depth + 1);
+                        Count(element.Index, weight, depth + 1);
+                        break;
+                    case GimpleIndirectExpression indirect: Count(indirect.Address, weight, depth + 1); break;
+                    case GimpleAddressOfExpression address: Count(address.Target, weight, depth + 1); break;
+                    case GimpleConversionExpression conversion: Count(conversion.Operand, weight, depth + 1); break;
+                    case GimpleCastExpression cast: Count(cast.Operand, weight, depth + 1); break;
+                    case GimpleUnaryExpression unary: Count(unary.Operand, weight, depth + 1); break;
+                    case GimpleBinaryExpression binary:
+                        Count(binary.Left, weight, depth + 1);
+                        Count(binary.Right, weight, depth + 1);
+                        break;
+                }
+            }
+
+            for (var b = 0; b < _function.Blocks.Length; b++)
+            {
+                foreach (var statement in _function.Blocks[b].Statements)
+                {
+                    switch (statement)
+                    {
+                        case GimpleAssignStatement assign:
+                            Count(assign.Lhs, weights[b], 0);
+                            foreach (var operand in assign.Operands) Count(operand, weights[b], 0);
+                            break;
+                        case GimpleCallStatement call:
+                            Count(call.Lhs, weights[b], 0);
+                            Count(call.Function, weights[b], 0);
+                            foreach (var argument in call.Arguments) Count(argument, weights[b], 0);
+                            break;
+                        case GimpleCondStatement cond:
+                            Count(cond.Lhs, weights[b], 0);
+                            Count(cond.Rhs, weights[b], 0);
+                            break;
+                        case GimpleSwitchStatement sw: Count(sw.Expression, weights[b], 0); break;
+                        case GimpleReturnStatement ret: Count(ret.Expression, weights[b], 0); break;
+                    }
+                    if (_exhausted) return;
+                }
+            }
+
+            foreach (var union in unions)
+            {
+                var leaf = union.Fields[0];
+                foreach (var field in union.Fields)
+                    if (uses.GetValueOrDefault(field) > uses.GetValueOrDefault(leaf)) leaf = field;
+                _unionLeaves.Add(union, leaf);
+            }
         }
 
         private void Analyze(GimpleStatement statement, int weight)
@@ -748,7 +822,7 @@ public static class ScalarReplacement
         {
             if (layout.Children.Count == 0)
             {
-                output.Add(layout.FirstMember is { } member
+                output.Add(layout.LeafMember is FieldSymbol member
                     ? new GimpleMemberAccessExpression(place, false, default, member, member.Type, place.Syntax)
                     : place);
                 return;

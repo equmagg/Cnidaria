@@ -14,6 +14,8 @@ public sealed class CompilationOptions
     public string CrateName { get; init; } = "crate";
     public int PointerWidth { get; init; } = 64;
     public bool IsLibrary { get; init; }
+    public bool OverflowChecks { get; init; } = true;
+    public TargetArchitectureKind? TargetArchitecture { get; init; }
 }
 
 public readonly record struct SemanticDiagnostic(string Code, string Message, SyntaxTree SyntaxTree, TextSpan Position) : IDiagnostic
@@ -37,6 +39,7 @@ public sealed class Compilation
     private readonly Lazy<Binder> _binding;
     private readonly ImmutableDictionary<SyntaxTree, SemanticModel> _models;
     private readonly Dictionary<FunctionSymbol, BoundFunction> _lowered = new();
+    private readonly Dictionary<ClosureSymbol, BoundClosureExpression> _loweredClosures = new();
     internal ImmutableDictionary<string, SyntaxTree> ModuleSources { get; }
     internal ImmutableArray<Compilation> References { get; }
     public SyntaxTree RootSyntaxTree { get; }
@@ -95,6 +98,19 @@ public sealed class Compilation
                 _lowered.Add(function, lowered = Lowerer.Lower(this, (BoundFunction)GetSemanticModel(function.SyntaxTree!).Data.BoundNodes[function.Declaration]));
             return lowered;
         }
+    }
+    internal void AddLoweredClosure(BoundClosureExpression closure)
+    {
+        lock (_loweredClosures) _loweredClosures[closure.Closure] = closure;
+    }
+    internal BoundClosureExpression LoweredClosure(ClosureSymbol closure)
+    {
+        Compilation owner = Owner(closure) ?? throw new ArgumentException("The closure belongs to no referenced crate.", nameof(closure));
+        if (owner != this) return owner.LoweredClosure(closure);
+        lock (_loweredClosures)
+            if (_loweredClosures.TryGetValue(closure, out BoundClosureExpression? lowered)) return lowered;
+        LoweredFunction(closure.Function);
+        lock (_loweredClosures) return _loweredClosures[closure];
     }
     internal BoundGlobal BoundGlobal(GlobalSymbol global)
     {

@@ -290,7 +290,7 @@ internal static class InductionVariables
                 {
                     foreach (var operand in phi.Operands)
                     {
-                        if (operand.Value.Definition?.Block is ControlFlowBlock definitionBlock && shape.Loop.Blocks.Contains(definitionBlock))
+                        if (operand.Name?.Definition?.Block is ControlFlowBlock definitionBlock && shape.Loop.Blocks.Contains(definitionBlock))
                             return false;
                     }
                 }

@@ -19,12 +19,14 @@
     <EmbeddedResource Include="Targets\riscv\os\**\*.c" Pack="true" />
     <EmbeddedResource Include="Cs\Backend\CLR\**\*.c" Pack="true" />
     <EmbeddedResource Include="Py\stdlib\**\*.py" />
+	<EmbeddedResource Include="Py\Runtime\**\*.h" />
+	<EmbeddedResource Include="Py\Runtime\**\*.c" />
     <EmbeddedResource Include="Rust\Library\**\*.rs" />
   </ItemGroup>
 
   <PropertyGroup>
     <PackageId>Cnidaria</PackageId>
-    <Version>3.6.9</Version>
+    <Version>3.7.0</Version>
     <Authors>equmag</Authors>
     <Description>Lightweight RCE safe compiler collection</Description>
 

@@ -73,6 +73,7 @@ internal static partial class SsaOptimizer
         private readonly Dictionary<GimpleName, GimpleConstantValue> _constants = new();
         private readonly Dictionary<int, List<GimpleName>> _representativesByValueNumber = new();
         private readonly Dictionary<GimpleName, int> _useCounts = new();
+        private readonly Dictionary<GimpleName, int> _phiUserCounts = new();
         private readonly Dictionary<GimpleName, int> _definitionOrder = new();
         private readonly Dictionary<ControlFlowBlock, int> _dominatorDepths = new();
         private readonly Dictionary<GimpleDefinition, GimpleDefinition> _definitionMap = new();
@@ -109,17 +110,21 @@ internal static partial class SsaOptimizer
                 _useCounts[use.Name] = count + 1;
             }
 
+            var phiInputs = new HashSet<GimpleName>();
             foreach (var block in _function.Blocks)
             {
                 foreach (var phi in block.Phis)
                 {
+                    phiInputs.Clear();
                     foreach (var operand in phi.Operands)
                     {
-                        if (operand.Value.Variable.Kind == GimpleVariableKind.Memory)
+                        if (operand.Name is not GimpleName name || name.Variable.Kind == GimpleVariableKind.Memory)
                             continue;
 
-                        _useCounts.TryGetValue(operand.Value, out var count);
-                        _useCounts[operand.Value] = count + 1;
+                        _useCounts.TryGetValue(name, out var count);
+                        _useCounts[name] = count + 1;
+                        if (phiInputs.Add(name))
+                            _phiUserCounts[name] = _phiUserCounts.GetValueOrDefault(name) + 1;
                     }
                 }
             }
@@ -418,8 +423,8 @@ internal static partial class SsaOptimizer
 
             foreach (var operand in phi.Operands)
             {
-                if (operand.Value.Variable.Kind != GimpleVariableKind.Memory)
-                    workList.Enqueue(operand.Value);
+                if (operand.Name is GimpleName name && name.Variable.Kind != GimpleVariableKind.Memory)
+                    workList.Enqueue(name);
             }
         }
 
@@ -467,16 +472,7 @@ internal static partial class SsaOptimizer
                 var changed = false;
                 foreach (var operand in phi.Operands)
                 {
-                    var value = _options.EnableCopyPropagation
-                        ? ResolveCopyForBlock(operand.Value, operand.Predecessor)
-                        : operand.Value;
-
-                    if (_options.EnableCopyPropagation &&
-                        TryGetValueNumberRepresentative(value, operand.Predecessor, out var representative))
-                    {
-                        value = representative;
-                    }
-
+                    var value = operand.Name is GimpleName name ? RewritePhiInput(name, operand.Predecessor) : operand.Value;
                     if (!ReferenceEquals(value, operand.Value))
                         changed = true;
 
@@ -507,6 +503,27 @@ internal static partial class SsaOptimizer
             }
 
             return phis.ToImmutable();
+        }
+
+        // A constant feeding one phi goes onto its edge and its definition dies, one feeding several stays a name serving their web
+        private GimpleValue RewritePhiInput(GimpleName name, ControlFlowBlock predecessor)
+        {
+            var feedsOnePhi = _phiUserCounts.GetValueOrDefault(name) < 2;
+            if (_options.EnableCopyPropagation)
+                name = ResolveCopyForBlock(name, predecessor);
+
+            if (feedsOnePhi && _phiUserCounts.GetValueOrDefault(name) < 2 && _options.EnableConstantFolding && CanReplaceNameWithConstant(name))
+            {
+                if (_constants.TryGetValue(name, out var constant) && GimplePhiOperand.CanCarry(constant.Value))
+                    return constant;
+                if (_function.ValueNumbering.TryGetConstantValue(name, out var numberedConstant) && GimplePhiOperand.CanCarry(numberedConstant))
+                    return new GimpleConstantValue(numberedConstant, name.Type);
+            }
+
+            if (_options.EnableCopyPropagation && TryGetValueNumberRepresentative(name, predecessor, out var representative))
+                name = representative;
+
+            return name;
         }
 
         private ImmutableArray<GimpleStatementAnnotations> RewriteInstructions(GimpleBlockAnnotations block)
@@ -1284,8 +1301,7 @@ internal static partial class SsaOptimizer
             if (phi.Operands.Length == 0)
                 return false;
 
-            var first = phi.Operands[0].Value;
-            if (first.IsUndefined || first.Variable.Kind == GimpleVariableKind.Memory)
+            if (phi.Operands[0].Name is not GimpleName first || first.IsUndefined || first.Variable.Kind == GimpleVariableKind.Memory)
                 return false;
 
             for (var i = 1; i < phi.Operands.Length; i++)
@@ -1304,7 +1320,7 @@ internal static partial class SsaOptimizer
             if (phi.Operands.Length == 0 || phi.Result.Variable.Kind == GimpleVariableKind.Memory)
                 return false;
 
-            if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[0].Value, out var valueNumber) ||
+            if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[0], out var valueNumber) ||
                 valueNumber is null ||
                 !CanUseValueNumberForCopy(valueNumber))
             {
@@ -1313,7 +1329,7 @@ internal static partial class SsaOptimizer
 
             for (var i = 1; i < phi.Operands.Length; i++)
             {
-                if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[i].Value, out var operandNumber) ||
+                if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[i], out var operandNumber) ||
                     !ReferenceEquals(valueNumber, operandNumber))
                 {
                     return false;
@@ -1326,7 +1342,9 @@ internal static partial class SsaOptimizer
             var bestScore = int.MinValue;
             foreach (var operand in phi.Operands)
             {
-                var candidate = ResolveCopyForBlock(operand.Value, operand.Predecessor);
+                if (operand.Name is not GimpleName name)
+                    continue;
+                var candidate = ResolveCopyForBlock(name, operand.Predecessor);
                 if (ReferenceEquals(candidate, phi.Result) || !CanSubstituteName(phi.Result, candidate))
                     continue;
                 if (!CanUseNameAtDefinition(candidate, phiDefinition))
@@ -1349,7 +1367,7 @@ internal static partial class SsaOptimizer
             if (phi.Operands.Length == 0 || !CanReplaceNameWithConstant(phi.Result))
                 return false;
 
-            if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[0].Value, out var valueNumber) ||
+            if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[0], out var valueNumber) ||
                 valueNumber is null ||
                 !valueNumber.HasConstantValue)
             {
@@ -1358,7 +1376,7 @@ internal static partial class SsaOptimizer
 
             for (var i = 1; i < phi.Operands.Length; i++)
             {
-                if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[i].Value, out var operandNumber) ||
+                if (!_function.ValueNumbering.TryGetValueNumber(phi.Operands[i], out var operandNumber) ||
                     !ReferenceEquals(valueNumber, operandNumber))
                 {
                     return false;

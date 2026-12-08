@@ -120,7 +120,8 @@ internal static class AutoVectorization
             if (Accesses.Count == 0 || ElementSize == 0)
                 return false;
 
-            GimpleName step = Input(Induction, Latch);
+            if (Input(Induction, Latch) is not GimpleName step)
+                return false;
             foreach (GimpleUse use in Function.GetImmediateUses(step))
             {
                 if (Loop.Blocks.Contains(use.Block) && !ReferenceEquals(use.Statement, Induction) && !ReferenceEquals(use.Statement, ExitTest))
@@ -315,8 +316,7 @@ internal static class AutoVectorization
             {
                 if (phi == Induction || phi.Variable.Kind == GimpleVariableKind.Memory)
                     continue;
-                GimpleName next = Input(phi, Latch);
-                if (!Definitions.TryGetValue(next, out GimpleStatementAnnotations? definition) ||
+                if (Input(phi, Latch) is not GimpleName next || !Definitions.TryGetValue(next, out GimpleStatementAnnotations? definition) ||
                     definition.Statement is not GimpleAssignStatement { Operands.Length: 2 } update ||
                     !VectorCapabilities.Reduction(update.Subcode, phi.Result.Type) ||
                     ReferenceEquals(update.Operands[0], phi.Result) == ReferenceEquals(update.Operands[1], phi.Result))
@@ -374,7 +374,7 @@ internal static class AutoVectorization
                 return false;
             if (Selections.TryGetValue(name, out GimplePhi? phi))
             {
-                bool selected = phi.Operands.All(operand => !operand.Value.IsUndefined && Vector(operand.Value));
+                bool selected = phi.Operands.All(operand => operand.Value is not GimpleName { IsUndefined: true } && Vector(operand.Value));
                 _pending.Remove(name);
                 if (selected)
                     VectorValues.Add(name);
@@ -487,7 +487,7 @@ internal static class AutoVectorization
                 GimpleTreeCode.NopExpr or GimpleTreeCode.ConvertExpr or GimpleTreeCode.PlusExpr or GimpleTreeCode.MinusExpr or
                 GimpleTreeCode.MultExpr or GimpleTreeCode.LshiftExpr or GimpleTreeCode.PointerPlusExpr;
 
-        public static GimpleName Input(GimplePhi phi, ControlFlowBlock predecessor)
+        public static GimpleValue Input(GimplePhi phi, ControlFlowBlock predecessor)
             => phi.Operands.Single(operand => ReferenceEquals(operand.Predecessor, predecessor)).Value;
     }
 
@@ -532,7 +532,7 @@ internal static class AutoVectorization
         {
             ControlFlowBlock preheader = _plan.Loop.Preheader!;
             SsaRewriting.GraphEditor.Block entry = _editor.Get(preheader);
-            GimpleName initial = Analysis.Input(_plan.Induction, preheader);
+            GimpleValue initial = Analysis.Input(_plan.Induction, preheader);
             var failures = new List<SsaRewriting.GraphEditor.Block> { entry };
             SsaRewriting.GraphEditor.Block guard = _editor.NewBlock("vector_guard");
             entry.Statements.RemoveAt(entry.Statements.Count - 1);
@@ -670,7 +670,7 @@ internal static class AutoVectorization
             SsaRewriting.GraphEditor.Block scalarHeader = _editor.Get(_plan.Loop.Header);
             foreach (SsaRewriting.GraphEditor.Phi phi in scalarHeader.Phis)
             {
-                GimpleName before = phi.Inputs[entry.Label];
+                GimpleValue before = phi.Inputs[entry.Label];
                 if (_plan.Scalable)
                 {
                     phi.Inputs.Remove(entry.Label);
@@ -731,7 +731,7 @@ internal static class AutoVectorization
                 test.WhenTrue == exit.Label ? join.Label : test.WhenTrue, test.WhenFalse == exit.Label ? join.Label : test.WhenFalse));
             foreach (SsaRewriting.GraphEditor.Phi phi in exit.Phis)
             {
-                GimpleName input = phi.Inputs[exiting.Label];
+                GimpleValue input = phi.Inputs[exiting.Label];
                 phi.Inputs.Remove(exiting.Label);
                 phi.Inputs.Add(join.Label, input);
             }
@@ -739,7 +739,7 @@ internal static class AutoVectorization
             _editor.Jump(join, exit);
         }
 
-        private bool TryGetTripCount(GimpleName initial, out long trips)
+        private bool TryGetTripCount(GimpleValue initial, out long trips)
         {
             trips = 0;
             if (!TryGetInteger(initial, out long start) || !TryGetInteger(_plan.Limit, out long limit) || limit <= start)

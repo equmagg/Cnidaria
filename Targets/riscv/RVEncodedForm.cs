@@ -273,6 +273,33 @@ internal static class RVFloatConstants
         "128.0", "256.0", "32768.0", "65536.0", "inf", "nan",
     };
 
+    private static readonly ulong[] SingleBits = ConstantBits(doublePrecision: false);
+    private static readonly ulong[] DoubleBits = ConstantBits(doublePrecision: true);
+
+    // The entry holding exactly these bits, so the canonical NaN matches and no other NaN does
+    public static bool TryFind(ulong bits, bool doublePrecision, out int index)
+    {
+        index = Array.IndexOf(doublePrecision ? DoubleBits : SingleBits, bits);
+        return index >= 0;
+    }
+
+    private static ulong[] ConstantBits(bool doublePrecision)
+    {
+        var bits = new ulong[Names.Length];
+        for (var i = 0; i < Names.Length; i++)
+        {
+            bits[i] = i switch
+            {
+                1 => doublePrecision ? 0x0010_0000_0000_0000UL : 0x0080_0000UL,
+                30 => doublePrecision ? 0x7FF0_0000_0000_0000UL : 0x7F80_0000UL,
+                31 => doublePrecision ? 0x7FF8_0000_0000_0000UL : 0x7FC0_0000UL,
+                _ when doublePrecision => BitConverter.DoubleToUInt64Bits(double.Parse(Names[i], CultureInfo.InvariantCulture)),
+                _ => BitConverter.SingleToUInt32Bits(float.Parse(Names[i], CultureInfo.InvariantCulture)),
+            };
+        }
+        return bits;
+    }
+
     public static string Format(int index)
         => index >= 0 && index < Names.Length ? Names[index] : throw new ArgumentOutOfRangeException(nameof(index), index, "fli constant index must be 0 through 31");
 

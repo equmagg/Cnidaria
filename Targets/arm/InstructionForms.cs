@@ -43,7 +43,7 @@ internal enum ArmRegisterClass : byte
     Predicate,
 }
 
-internal readonly record struct ArmOperandSpec
+internal sealed record ArmOperandSpec
 {
     public ArmOperandEncoding Encoding { get; init; }
     public ArmRegisterClass Class { get; init; }

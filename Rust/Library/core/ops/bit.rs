@@ -146,3 +146,50 @@ assign_impls! { BitAndAssign, bitand_assign, &=, bool usize u8 u16 u32 u64 u128 
 assign_impls! { BitOrAssign, bitor_assign, |=, bool usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
 assign_impls! { BitXorAssign, bitxor_assign, ^=, bool usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
 shift_impls_all! { usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
+
+macro_rules! forward_ref_bitop {
+    ($trait:ident, $method:ident, $op:tt, $($t:ty)*) => {
+        $(
+            impl<'a> $trait<$t> for &'a $t {
+                type Output = $t;
+                fn $method(self, other: $t) -> $t {
+                    *self $op other
+                }
+            }
+
+            impl<'a> $trait<&'a $t> for $t {
+                type Output = $t;
+                fn $method(self, other: &'a $t) -> $t {
+                    self $op *other
+                }
+            }
+
+            impl<'a, 'b> $trait<&'a $t> for &'b $t {
+                type Output = $t;
+                fn $method(self, other: &'a $t) -> $t {
+                    *self $op *other
+                }
+            }
+        )*
+    };
+}
+
+forward_ref_bitop! { BitAnd, bitand, &, bool usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
+forward_ref_bitop! { BitOr, bitor, |, bool usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
+forward_ref_bitop! { BitXor, bitxor, ^, bool usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
+
+macro_rules! forward_ref_not {
+    ($($t:ty)*) => {
+        $(
+            impl<'a> Not for &'a $t {
+                type Output = $t;
+                fn not(self) -> $t {
+                    !*self
+                }
+            }
+        )*
+    };
+}
+
+forward_ref_not! { bool usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
+

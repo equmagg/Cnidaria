@@ -89,7 +89,7 @@ public enum Language : byte
 public enum BuildBackend : byte { Unmanaged, Managed }
 public enum BuildOutputKind : byte { Executable, Library, SharedLibrary }
 
-internal readonly record struct BuildSource(string Path, ReadOnlyMemory<byte> Contents);
+internal readonly record struct BuildSource(string Path, ReadOnlyMemory<byte> Contents, Language? Language = null);
 
 public readonly record struct BuildArtifact(string Module, BuildBackend Backend, BuildOutputKind Kind, string Path, long Length);
 

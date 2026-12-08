@@ -489,11 +489,8 @@ internal sealed class DeclarationCollector
         if (name == StandardHeaders.PrintfIntrinsicName)
             return RuntimeIntrinsicKind.CStringWrite;
 
-        if (name == StandardHeaders.MallocIntrinsicName)
-            return RuntimeIntrinsicKind.Malloc;
-
-        if (name == StandardHeaders.FreeIntrinsicName)
-            return RuntimeIntrinsicKind.Free;
+        if (name == StandardHeaders.HeapMapIntrinsicName)
+            return RuntimeIntrinsicKind.HeapMap;
 
         if (name == StandardHeaders.BuiltinVaStartName)
             return RuntimeIntrinsicKind.BuiltinVaStart;

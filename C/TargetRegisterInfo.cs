@@ -58,6 +58,17 @@ internal static class TargetRegisterInfo
     public static bool IsInlineVectorIntrinsic(TargetInfo target, Symbol? symbol)
         => target.IsRiscV ? IsRiscVVectorIntrinsic(symbol) : target.IsX86 && symbol is FunctionSymbol function && X86Intrinsics.IsIntrinsic(function.Name);
 
+    /// <summary>Whether the backend leaves through a tail call, and through one whose target is in a register</summary>
+    public static bool SupportsTailCalls(TargetInfo target, bool indirect)
+        => target.Architecture switch
+        {
+            TargetArchitectureKind.X86_64 or TargetArchitectureKind.I386 or TargetArchitectureKind.RiscV32 or TargetArchitectureKind.RiscV64 or
+                TargetArchitectureKind.Arm64 => true,
+            // r12, the one register the frame teardown leaves to the callee, is also where it builds large offsets
+            TargetArchitectureKind.Arm32 => !indirect,
+            _ => false,
+        };
+
     public static bool IsRiscVVectorIntrinsic(Symbol? symbol)
         => symbol is FunctionSymbol function && function.Name.StartsWith("__riscv_v", StringComparison.Ordinal);
 

@@ -347,8 +347,8 @@ internal sealed class ScalarEvolution
         if (phi.Operands.Length != 2)
             return null;
 
-        GimpleName? initial = null;
-        GimpleName? next = null;
+        GimpleValue? initial = null;
+        GimpleValue? next = null;
         foreach (var operand in phi.Operands)
         {
             if (ReferenceEquals(operand.Predecessor, _preheader))

@@ -436,9 +436,17 @@ namespace Cnidaria.Python
             }
 
             _bytecode.Emit(PythonOpcode.Resume, 0, functionNode.Span);
-            EmitStatementContainer(body, allowDocString: true, docStatement);
-            EmitLoadConstant(PythonNoneConstant.Instance, body?.Span ?? functionNode.Span);
-            _bytecode.Emit(PythonOpcode.ReturnValue, sourceSpan: body?.Span ?? functionNode.Span);
+            void EmitBody()
+            {
+                EmitStatementContainer(body, allowDocString: true, docStatement);
+                EmitLoadConstant(PythonNoneConstant.Instance, body?.Span ?? functionNode.Span);
+                _bytecode.Emit(PythonOpcode.ReturnValue, sourceSpan: body?.Span ?? functionNode.Span);
+            }
+
+            if (_symbols.IsGenerator)
+                EmitStopIterationGuard(EmitBody, functionNode.Span);
+            else
+                EmitBody();
 
             return BuildCodeObject();
         }
@@ -511,8 +519,16 @@ namespace Cnidaria.Python
 
             _bytecode.Emit(PythonOpcode.Resume, 0, lambdaNode.Span);
             var body = SyntaxAccess.GetNode(lambdaNode, 3);
-            EmitExpression(body);
-            _bytecode.Emit(PythonOpcode.ReturnValue, sourceSpan: body?.Span ?? lambdaNode.Span);
+            void EmitBody()
+            {
+                EmitExpression(body);
+                _bytecode.Emit(PythonOpcode.ReturnValue, sourceSpan: body?.Span ?? lambdaNode.Span);
+            }
+
+            if (_symbols.IsGenerator)
+                EmitStopIterationGuard(EmitBody, lambdaNode.Span);
+            else
+                EmitBody();
 
             return BuildCodeObject();
         }
@@ -686,31 +702,16 @@ namespace Cnidaria.Python
             _bytecode.Emit(PythonOpcode.Resume, 0, expression.Span);
             if (kind == ComprehensionKind.Generator)
             {
-                var bodyStart = _bytecode.DefineLabel();
-                var bodyEnd = _bytecode.DefineLabel();
-                var handler = _bytecode.DefineLabel();
-
-                _bytecode.MarkLabel(bodyStart);
-                EmitComprehensionBody(
-                    expression,
-                    kind,
-                    firstIteratorOnStack: false,
-                    firstIteratorFromParameter: true);
-                EmitLoadConstant(PythonNoneConstant.Instance, expression.Span);
-                _bytecode.Emit(PythonOpcode.ReturnValue, sourceSpan: expression.Span);
-                _bytecode.MarkLabel(bodyEnd);
-
-                _bytecode.MarkLabel(handler);
-                _bytecode.Emit(
-                    PythonOpcode.CallIntrinsic1,
-                    (int)PythonIntrinsic1.StopIterationError,
-                    expression.Span);
-                _bytecode.Emit(PythonOpcode.Reraise, 1, expression.Span);
-                _bytecode.AddExceptionRegion(
-                    bodyStart,
-                    bodyEnd,
-                    handler,
-                    preserveLastInstruction: true);
+                EmitStopIterationGuard(() =>
+                {
+                    EmitComprehensionBody(
+                        expression,
+                        kind,
+                        firstIteratorOnStack: false,
+                        firstIteratorFromParameter: true);
+                    EmitLoadConstant(PythonNoneConstant.Instance, expression.Span);
+                    _bytecode.Emit(PythonOpcode.ReturnValue, sourceSpan: expression.Span);
+                }, expression.Span);
             }
             else
             {
@@ -722,6 +723,23 @@ namespace Cnidaria.Python
                 _bytecode.Emit(PythonOpcode.ReturnValue, sourceSpan: expression.Span);
             }
             return BuildCodeObject();
+        }
+
+        // A StopIteration escaping a generator body becomes RuntimeError, as CPython wraps every generator
+        private void EmitStopIterationGuard(Action body, TextSpan span)
+        {
+            var bodyStart = _bytecode.DefineLabel();
+            var bodyEnd = _bytecode.DefineLabel();
+            var handler = _bytecode.DefineLabel();
+
+            _bytecode.MarkLabel(bodyStart);
+            body();
+            _bytecode.MarkLabel(bodyEnd);
+
+            _bytecode.MarkLabel(handler);
+            _bytecode.Emit(PythonOpcode.CallIntrinsic1, (int)PythonIntrinsic1.StopIterationError, span);
+            _bytecode.Emit(PythonOpcode.Reraise, 1, span);
+            _bytecode.AddExceptionRegion(bodyStart, bodyEnd, handler, preserveLastInstruction: true);
         }
 
         private PythonCodeObject? BuildCodeObject()
@@ -4094,10 +4112,25 @@ namespace Cnidaria.Python
             _bytecode.EmitConditionalJump(PythonOpcode.PopJumpIfFalse, target, span);
         }
 
+        // An inlined comprehension shares its function's slots, so a name free in it resolves as the function resolves it
+        private Symbol? LookupNameSymbol(string name)
+        {
+            var table = _nameSymbols;
+            var symbol = table.Lookup(name);
+            while (_codeUnitKind is CodeUnitKind.Function or CodeUnitKind.Comprehension &&
+                   table.IsComprehensionInlined && symbol?.Scope == SymbolScope.Free && table.Parent is not null)
+            {
+                table = table.Parent;
+                symbol = table.Lookup(name);
+            }
+
+            return symbol;
+        }
+
         private void EmitNameLoad(string name, TextSpan span)
         {
             name = MangleName(name);
-            var symbol = _nameSymbols.Lookup(name);
+            var symbol = LookupNameSymbol(name);
 
             if (_inInlinedComprehension)
             {
@@ -4172,7 +4205,7 @@ namespace Cnidaria.Python
         private void EmitNameStore(string name, TextSpan span)
         {
             name = MangleName(name);
-            var symbol = _nameSymbols.Lookup(name);
+            var symbol = LookupNameSymbol(name);
 
             if (_inInlinedComprehension)
             {
@@ -4246,7 +4279,7 @@ namespace Cnidaria.Python
         private void EmitNameDelete(string name, TextSpan span)
         {
             name = MangleName(name);
-            var symbol = _nameSymbols.Lookup(name);
+            var symbol = LookupNameSymbol(name);
 
             if (_inInlinedComprehension)
             {

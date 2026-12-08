@@ -10,9 +10,9 @@ public enum BoundNodeKind : byte
     CompilationUnit, Function, Global, Error, Literal, Variable, FunctionReference, Tuple, Array, RepeatArray,
     Unary, Binary, Conversion, Assignment, Call, FieldAccess, Index, Construction, Block, If, Loop, For, Match,
     Return, Break, Continue, Range, Let, ExpressionStatement, ItemStatement, Pattern, MatchArm,
-    LabelStatement, GotoStatement, ConditionalGotoStatement, Panic, Discriminant
+    LabelStatement, GotoStatement, ConditionalGotoStatement, Panic, Discriminant, ConstantReference, Length, Subslice, Closure, InlineAsm
 }
-public enum ConversionKind : byte { None, Identity, Never, MutableToSharedReference, ArrayToSliceReference, ReferenceToPointer, MutableToConstPointer, FunctionToPointer, NumericCast, PointerCast }
+public enum ConversionKind : byte { None, Identity, Never, MutableToSharedReference, ArrayToSliceReference, ReferenceToPointer, MutableToConstPointer, FunctionToPointer, NumericCast, PointerCast, ClosureToPointer }
 public enum ValueCategory : byte { Value, Place, MutablePlace }
 public enum BoundPatternKind : byte { Error, Wildcard, Binding, Literal, Tuple, Aggregate, Reference, Or, Range, Slice, Rest }
 public enum BindingMode : byte { Value, Reference, MutableReference }
@@ -108,6 +108,14 @@ public sealed class BoundFunctionReference : BoundExpression
         : base(BoundNodeKind.FunctionReference, syntax, type) { Function = function; TypeArguments = arguments; }
 }
 
+public sealed class BoundConstantReference : BoundExpression
+{
+    public GlobalSymbol Constant { get; }
+    public ImmutableArray<TypeSymbol> TypeArguments { get; }
+    internal BoundConstantReference(SyntaxNode syntax, TypeSymbol type, GlobalSymbol constant, ImmutableArray<TypeSymbol> arguments)
+        : base(BoundNodeKind.ConstantReference, syntax, type) { Constant = constant; TypeArguments = arguments; }
+}
+
 public sealed class BoundTupleExpression : BoundExpression
 {
     public ImmutableArray<BoundExpression> Elements { get; }
@@ -121,6 +129,36 @@ public sealed class BoundArrayExpression : BoundExpression
     internal BoundArrayExpression(SyntaxNode syntax, TypeSymbol type, ImmutableArray<BoundExpression> elements, BoundExpression? repeatCount = null)
         : base(repeatCount is null ? BoundNodeKind.Array : BoundNodeKind.RepeatArray, syntax, type, elements.Cast<BoundNode>().Concat(repeatCount is null ? [] : new[] { repeatCount }))
     { Elements = elements; RepeatCount = repeatCount; }
+}
+
+public sealed class BoundClosureExpression : BoundExpression
+{
+    public ClosureSymbol Closure { get; }
+    public ImmutableArray<BoundExpression> Captures { get; }
+    public ImmutableArray<BoundPattern> Parameters { get; }
+    public ImmutableArray<VariableSymbol> ParameterVariables { get; }
+    public BoundExpression Body { get; }
+    internal BoundClosureExpression(SyntaxNode syntax, ClosureSymbol closure, ImmutableArray<BoundExpression> captures, ImmutableArray<BoundPattern> parameters,
+        ImmutableArray<VariableSymbol> variables, BoundExpression body)
+        : base(BoundNodeKind.Closure, syntax, closure.Type, captures.Cast<BoundNode>().Concat(parameters).Append(body))
+    { Closure = closure; Captures = captures; Parameters = parameters; ParameterVariables = variables; Body = body; }
+}
+
+public enum AsmOperandKind : byte { In, Out, LateOut, InOut, InLateOut, Const }
+[Flags] public enum AsmOptions : byte { None = 0, Pure = 1, NoMem = 2, ReadOnly = 4, PreservesFlags = 8, NoReturn = 16, NoStack = 32, Raw = 64 }
+// Register is a register class, or a register name when IsExplicit; an inout operand without a separate input reads and writes Output
+public sealed record BoundAsmOperand(AsmOperandKind Kind, string Register, bool IsExplicit, BoundExpression? Input, BoundExpression? Output, TypeSymbol Type);
+// Operand is the index of the operand a placeholder names, or -1 for template text
+public readonly record struct AsmTemplatePiece(string Text, int Operand, char? Modifier);
+public sealed class BoundAsmExpression : BoundExpression
+{
+    public ImmutableArray<AsmTemplatePiece> Template { get; }
+    public ImmutableArray<BoundAsmOperand> Operands { get; }
+    public AsmOptions Options { get; }
+    public ImmutableArray<string> ClobberAbis { get; }
+    internal BoundAsmExpression(SyntaxNode syntax, TypeSymbol type, ImmutableArray<AsmTemplatePiece> template, ImmutableArray<BoundAsmOperand> operands, AsmOptions options, ImmutableArray<string> clobberAbis)
+        : base(BoundNodeKind.InlineAsm, syntax, type, operands.SelectMany(o => new[] { o.Input, o.Output }).OfType<BoundExpression>())
+    { Template = template; Operands = operands; Options = options; ClobberAbis = clobberAbis; }
 }
 
 public sealed class BoundUnaryExpression : BoundExpression
@@ -301,6 +339,22 @@ public sealed class BoundDiscriminantExpression : BoundExpression
         : base(BoundNodeKind.Discriminant, syntax, type, new[] { operand }) => Operand = operand;
 }
 
+public sealed class BoundLengthExpression : BoundExpression
+{
+    public BoundExpression Operand { get; }
+    internal BoundLengthExpression(SyntaxNode syntax, TypeSymbol type, BoundExpression operand)
+        : base(BoundNodeKind.Length, syntax, type, new[] { operand }) => Operand = operand;
+}
+
+public sealed class BoundSubsliceExpression : BoundExpression
+{
+    public BoundExpression Receiver { get; }
+    public int Start { get; }
+    public int Trim { get; }
+    internal BoundSubsliceExpression(SyntaxNode syntax, TypeSymbol type, BoundExpression receiver, int start, int trim)
+        : base(BoundNodeKind.Subslice, syntax, type, new[] { receiver }, receiver.ValueCategory) { Receiver = receiver; Start = start; Trim = trim; }
+}
+
 public sealed class BoundPattern : BoundNode
 {
     private readonly TypeSymbol _inputType;
@@ -314,6 +368,7 @@ public sealed class BoundPattern : BoundNode
     public ImmutableArray<FieldSymbol> Fields { get; }
     public BoundExpression? Value { get; }
     public bool IsIrrefutable { get; }
+    public bool IsRest => PatternKind == BoundPatternKind.Rest || PatternKind == BoundPatternKind.Binding && Subpatterns is [BoundPattern { PatternKind: BoundPatternKind.Rest }];
     internal BoundPattern(SyntaxNode syntax, TypeSymbol type, BoundPatternKind kind, ImmutableArray<BoundPattern> patterns = default,
         VariableSymbol? variable = null, Symbol? matched = null, BindingMode mode = BindingMode.Value, ImmutableArray<FieldSymbol> fields = default, BoundExpression? value = null, bool irrefutable = false)
         : base(BoundNodeKind.Pattern, syntax, (patterns.IsDefault ? ImmutableArray<BoundPattern>.Empty : patterns).Cast<BoundNode>().Concat(value is null ? [] : new[] { value }), kind == BoundPatternKind.Error)

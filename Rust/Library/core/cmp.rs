@@ -115,6 +115,27 @@ pub trait Ord: Eq + PartialOrd<Self> {
             _ => self,
         }
     }
+
+    fn clamp(self, min: Self, max: Self) -> Self
+    where
+        Self: Sized,
+    {
+        if self < min {
+            min
+        } else if self > max {
+            max
+        } else {
+            self
+        }
+    }
+}
+
+pub fn max<T: Ord>(v1: T, v2: T) -> T {
+    v1.max(v2)
+}
+
+pub fn min<T: Ord>(v1: T, v2: T) -> T {
+    v1.min(v2)
 }
 
 macro_rules! partial_eq_impls {

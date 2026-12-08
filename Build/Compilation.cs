@@ -70,6 +70,9 @@ internal static class BuildCompilation
                 explicitCompiler.Equals("cs", StringComparison.OrdinalIgnoreCase))
                 return Language.Cs;
 
+            if (explicitCompiler.Equals("python", StringComparison.OrdinalIgnoreCase) || explicitCompiler.Equals("py", StringComparison.OrdinalIgnoreCase))
+                return Language.Python;
+
             throw new BuildException($"Unknown compiler '{explicitCompiler}'.");
         }
 
@@ -80,12 +83,15 @@ internal static class BuildCompilation
         if (path.EndsWith(".rs", StringComparison.OrdinalIgnoreCase))
             return Language.Rust;
 
+        if (path.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
+            return Language.Python;
+
         throw new BuildException($"Cannot infer compiler from '{path}'. Specify Compiler explicitly.");
     }
 
     internal static BuildBackend Backend(Language language) => language switch
     {
-        Language.C or Language.Rust => BuildBackend.Unmanaged,
+        Language.C or Language.Rust or Language.Python => BuildBackend.Unmanaged,
         Language.Cs => BuildBackend.Managed,
         _ => throw new ArgumentOutOfRangeException(nameof(language))
     };
@@ -99,6 +105,7 @@ internal static class BuildCompilation
                 Language.C => CompileC(request),
                 Language.Rust => CompileRust(request),
                 Language.Cs => CompileCSharp(request),
+                Language.Python => CompilePython(request),
                 _ => throw new ArgumentOutOfRangeException(nameof(language))
             };
         }
@@ -123,7 +130,7 @@ internal static class BuildCompilation
         return CompileUnmanaged(request, sources, CreateUnmanagedOptions(request));
     }
 
-    private static C.StaticLinkerOptions CreateUnmanagedOptions(BuildCompileRequest request)
+    private static C.StaticLinkerOptions CreateUnmanagedOptions(BuildCompileRequest request, bool python = false)
     {
         var search = request.Properties.TryGetValue("IncludePath", out var include) ?
             include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -136,7 +143,9 @@ internal static class BuildCompilation
             enableBranchFolding: false, enableDeadCodeElimination: false,
             enableCommonSubexpressionElimination: false, enableLoopInvariantCodeMotion: false,
             enableInductionVariables: false, enableAssertionPropagation: false);
-        var resolver = new VirtualIncludeResolver(request, search);
+        C.IIncludeResolver resolver = new VirtualIncludeResolver(request, search);
+        if (python)
+            resolver = Python.PythonNativeRuntime.CreateIncludeResolver(resolver);
         return new C.StaticLinkerOptions(target,
             includeSearchPaths: search, includeResolver: resolver,
             linkStandardLibrary: !shared || target.IsRegisterBytecode || request.OperatingSystem == OperatingSystemKind.Windows,
@@ -185,6 +194,71 @@ internal static class BuildCompilation
                 shared ? result.Program.ToLibrary(request.Module).ToBytes() : result.Program.Image.ToExecutableBytes());
         }
         return BuildCompilerOutput.Failure($"Unmanaged code generation is not available for {request.Architecture}.");
+    }
+
+    private static BuildCompilerOutput CompilePython(BuildCompileRequest request)
+    {
+        if (request.OutputKind == BuildOutputKind.Library)
+            return BuildCompilerOutput.Failure("Python emits executables or native shared libraries, not metadata libraries.");
+        BuildSource[] python = request.Sources.Where(s => s.Language == Language.Python).ToArray();
+        if (python.Length == 0)
+            return BuildCompilerOutput.Failure("A Python module requires at least one Python source.");
+        string? entry = null;
+        if (request.OutputKind == BuildOutputKind.Executable)
+        {
+            if (request.Properties.TryGetValue("PythonEntryPoint", out string? selected))
+                entry = BuildPath.Normalize(selected, request.Properties["ProjectDir"]);
+            else if (python.Length == 1)
+                entry = python[0].Path;
+            else
+            {
+                BuildSource[] candidates = python.Where(s => System.IO.Path.GetFileName(s.Path) is "main.py" or "__main__.py").ToArray();
+                if (candidates.Length != 1)
+                    return BuildCompilerOutput.Failure("Select a unique main.py or __main__.py, or set PythonEntryPoint.");
+                entry = candidates[0].Path;
+            }
+            if (!python.Any(s => s.Path == entry))
+                return BuildCompilerOutput.Failure($"PythonEntryPoint '{entry}' is not a Compile item.");
+        }
+        string root = request.Properties["ProjectDir"].TrimEnd('/') + "/";
+        var modules = new List<Python.PythonModule>();
+        var diagnostics = new List<string>();
+        foreach (BuildSource source in python)
+        {
+            request.CancellationToken.ThrowIfCancellationRequested();
+            if (!source.Path.StartsWith(root, StringComparison.Ordinal))
+                return BuildCompilerOutput.Failure($"Python source '{source.Path}' is outside ProjectDir.");
+            string name = source.Path[root.Length..];
+            int extension = name.LastIndexOf('.');
+            if (extension > name.LastIndexOf('/'))
+                name = name[..extension];
+            name = name.Replace('/', '.');
+            bool package = name.EndsWith(".__init__", StringComparison.Ordinal);
+            if (package)
+                name = name[..^9];
+            if (source.Path == entry)
+                name = "__main__";
+            Python.EmitResult emitted = Python.PythonEmitter.Emit(Decode(source.Contents.Span), new Python.EmitOptions
+            {
+                FileName = source.Path,
+                ModuleName = name,
+                OptimizationLevel = request.Configuration.Equals("Release", StringComparison.OrdinalIgnoreCase) ? 1 : 0,
+                EmitNoMonitoringFlag = true
+            });
+            foreach (Python.EmitDiagnostic diagnostic in emitted.Diagnostics)
+                diagnostics.Add($"{source.Path}: {diagnostic.Severity}: {diagnostic.Message}");
+            if (!emitted.Success || emitted.CodeObject is null)
+                return new BuildCompilerOutput(null, diagnostics);
+            modules.Add(new Python.PythonModule(name, emitted.CodeObject, package));
+        }
+        string[] extensions = request.Properties.TryGetValue("PythonExtensions", out string? configured) ?
+            configured.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+        var sources = new List<C.SourceFile>(Python.PythonNativeRuntime.CreateSources(modules,
+            entry is null ? null : "__main__", extensions));
+        foreach (BuildSource source in request.Sources.Except(python))
+            sources.Add(new C.SourceFile(source.Path, Decode(source.Contents.Span)));
+        BuildCompilerOutput output = CompileUnmanaged(request, sources, CreateUnmanagedOptions(request, python: true));
+        return new BuildCompilerOutput(output.Bytes, diagnostics.Concat(output.Diagnostics).ToArray());
     }
 
     private static BuildCompilerOutput CompileRust(BuildCompileRequest request)
@@ -246,7 +320,9 @@ internal static class BuildCompilation
         var compilation = Rust.Compilation.Create(tree, new Rust.CompilationOptions
         {
             CrateName = request.Module, PointerWidth = options.CompilationOptions.Target.PointerSize * 8,
-            IsLibrary = request.OutputKind != BuildOutputKind.Executable
+            TargetArchitecture = options.CompilationOptions.Target.Architecture,
+            IsLibrary = request.OutputKind != BuildOutputKind.Executable,
+            OverflowChecks = !request.Configuration.Equals("Release", StringComparison.OrdinalIgnoreCase)
         }, modules);
         var lowered = compilation.GetGimpleTree(options.CompilationOptions);
         if (lowered.Tree is null) return Emit(lowered.Diagnostics.Select(d => d.ToString() ?? d.GetMessage("")), null);

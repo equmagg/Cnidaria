@@ -44,7 +44,8 @@ public sealed class RegisterBytecodeLibrary
                 !image.MethodIndexByEntryPc.ContainsKey(checked((int)image.Code[pc].Imm)))
                 throw new InvalidDataException("Invalid RBC code-address relocation.");
         foreach (InstrDesc instruction in image.Code)
-            if (instruction.Op == Op.CallInternal && instruction.Imm != RegisterBytecodeLinker.CStringWriteMethodId && !ids.Contains(checked((int)instruction.Imm)))
+            if (instruction.Op == Op.CallInternal && instruction.Imm is not (RegisterBytecodeLinker.CStringWriteMethodId or RegisterBytecodeLinker.CHeapMapMethodId) &&
+                !ids.Contains(checked((int)instruction.Imm)))
                 throw new InvalidDataException("An RBC external call has no import record.");
     }
 
@@ -105,6 +106,7 @@ public sealed class RegisterBytecodeLibrary
 internal static class RegisterBytecodeLinker
 {
     internal const int CStringWriteMethodId = 10_999_999;
+    internal const int CHeapMapMethodId = 10_999_998;
 
     internal static string AbiValue(int kind, int size, int alignment, IEnumerable<(int Class, int Offset, int Size)> segments)
         => FormattableString.Invariant($"{kind}:{size}:{alignment}[") + string.Join(",", segments.Select(s => FormattableString.Invariant($"{s.Class}:{s.Offset}:{s.Size}"))) + "]";
@@ -216,18 +218,22 @@ internal static class RegisterBytecodeLinker
 
     internal static void RegisterRuntimeImports(CodeImage image, RuntimeTypeSystem types)
     {
-        if (!image.Code.Any(i => i.Op == Op.CallInternal && i.Imm == CStringWriteMethodId)) return;
-        try
-        {
-            RuntimeMethod existing = types.GetMethodById(CStringWriteMethodId);
-            if (existing.DeclaringType.Namespace != "System" || existing.DeclaringType.Name != "Console" || existing.Name != "_Write")
-                throw new InvalidOperationException("The RBC runtime import id is already in use.");
-            return;
-        }
-        catch (MissingMethodException) { }
-        RuntimeType console = types.GetRequiredNamedType("std", "System", "Console");
-        RuntimeType result = types.GetRequiredNamedType("std", "System", "Void");
         RuntimeType bytes = types.GetPointerType(types.GetRequiredNamedType("std", "System", "Byte"));
-        types.RegisterSyntheticStaticMethod(console, "_Write", result, [bytes], 0x1000, CStringWriteMethodId);
+        Register(CStringWriteMethodId, "System", "Console", "_Write", types.GetRequiredNamedType("std", "System", "Void"));
+        Register(CHeapMapMethodId, "System.Runtime.InteropServices", "Marshal", "_TryAllocHGlobal", bytes);
+
+        void Register(int methodId, string ns, string typeName, string name, RuntimeType result)
+        {
+            if (!image.Code.Any(i => i.Op == Op.CallInternal && i.Imm == methodId)) return;
+            try
+            {
+                RuntimeMethod existing = types.GetMethodById(methodId);
+                if (existing.DeclaringType.Namespace != ns || existing.DeclaringType.Name != typeName || existing.Name != name)
+                    throw new InvalidOperationException("The RBC runtime import id is already in use.");
+                return;
+            }
+            catch (MissingMethodException) { }
+            types.RegisterSyntheticStaticMethod(types.GetRequiredNamedType("std", ns, typeName), name, result, [bytes], 0x1000, methodId);
+        }
     }
 }

@@ -10488,6 +10488,10 @@ namespace Cnidaria.Python
                 case PythonIntrinsic1.ListToTuple:
                     RequireObjectType(argument, VmObjectType.List);
                     return MaterializeTuple(argument);
+                case PythonIntrinsic1.StopIterationError:
+                    return ExceptionMatches(argument, VmValue.FromBuiltin(VmBuiltin.StopIteration))
+                        ? CreateException("RuntimeError", "generator raised StopIteration")
+                        : argument;
                 default:
                     throw new VmTrapException(
                         VmStopReason.UnsupportedOpcode,

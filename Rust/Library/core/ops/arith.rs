@@ -109,3 +109,69 @@ macro_rules! neg_impls {
 }
 
 neg_impls! { isize i8 i16 i32 i64 i128 f32 f64 }
+
+macro_rules! forward_ref_binop {
+    ($trait:ident, $method:ident, $op:tt, $($t:ty)*) => {
+        $(
+            impl<'a> $trait<$t> for &'a $t {
+                type Output = $t;
+                fn $method(self, other: $t) -> $t {
+                    *self $op other
+                }
+            }
+
+            impl<'a> $trait<&'a $t> for $t {
+                type Output = $t;
+                fn $method(self, other: &'a $t) -> $t {
+                    self $op *other
+                }
+            }
+
+            impl<'a, 'b> $trait<&'a $t> for &'b $t {
+                type Output = $t;
+                fn $method(self, other: &'a $t) -> $t {
+                    *self $op *other
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! forward_ref_op_assign {
+    ($trait:ident, $method:ident, $op:tt, $($t:ty)*) => {
+        $(
+            impl<'a> $trait<&'a $t> for $t {
+                fn $method(&mut self, other: &'a $t) {
+                    *self $op *other;
+                }
+            }
+        )*
+    };
+}
+
+forward_ref_binop! { Add, add, +, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_binop! { Sub, sub, -, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_binop! { Mul, mul, *, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_binop! { Div, div, /, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_binop! { Rem, rem, %, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_op_assign! { AddAssign, add_assign, +=, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_op_assign! { SubAssign, sub_assign, -=, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_op_assign! { MulAssign, mul_assign, *=, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_op_assign! { DivAssign, div_assign, /=, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+forward_ref_op_assign! { RemAssign, rem_assign, %=, usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 f32 f64 }
+
+macro_rules! forward_ref_neg {
+    ($($t:ty)*) => {
+        $(
+            impl<'a> Neg for &'a $t {
+                type Output = $t;
+                fn neg(self) -> $t {
+                    -*self
+                }
+            }
+        )*
+    };
+}
+
+forward_ref_neg! { isize i8 i16 i32 i64 i128 f32 f64 }
+

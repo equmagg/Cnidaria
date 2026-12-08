@@ -40,7 +40,7 @@ internal static class RedundantBranchOptimization
         private readonly ValueRangeTable _constants;
         private readonly Dictionary<ControlFlowBlock, GimpleBlockAnnotations> _blocks = new();
         private readonly Dictionary<ControlFlowBlock, GimpleStatementAnnotations> _terminators = new();
-        private readonly Dictionary<GimplePhi, Dictionary<ControlFlowBlock, GimpleName>> _addedInputs = new();
+        private readonly Dictionary<GimplePhi, Dictionary<ControlFlowBlock, GimpleValue>> _addedInputs = new();
         private readonly HashSet<ControlFlowBlock> _gainedPredecessors = new();
         private readonly HashSet<ControlFlowBlock> _bypassed = new();
 
@@ -100,7 +100,7 @@ internal static class RedundantBranchOptimization
             var values = new List<long>();
             var taken = new HashSet<long>();
             var targets = new List<ControlFlowBlock>();
-            var inputs = new Dictionary<GimplePhi, GimpleName>();
+            var inputs = new Dictionary<GimplePhi, GimpleValue>();
             for (int i = 0; i < tests.Count; i++)
             {
                 if (!TryGetSuccessor(tests[i].Target, out ControlFlowBlock target) || linked.Contains(target) || !TryMergeInputs(target, links[i], inputs))
@@ -129,10 +129,10 @@ internal static class RedundantBranchOptimization
                 readsMemory: false, writesMemory: false, containsCall: false, GimpleOperandRole.Value));
             _terminators[head] = new GimpleStatementAnnotations(replaced.Ordinal, head, formed, replaced.InputStatement, operands,
                 SsaRewriting.CollectUses(operands, head, formed), ImmutableArray<GimpleDefinition>.Empty, null, null, GimpleStatementFlags.None);
-            foreach ((GimplePhi phi, GimpleName input) in inputs)
+            foreach ((GimplePhi phi, GimpleValue input) in inputs)
             {
-                if (!_addedInputs.TryGetValue(phi, out Dictionary<ControlFlowBlock, GimpleName>? added))
-                    _addedInputs.Add(phi, added = new Dictionary<ControlFlowBlock, GimpleName>());
+                if (!_addedInputs.TryGetValue(phi, out Dictionary<ControlFlowBlock, GimpleValue>? added))
+                    _addedInputs.Add(phi, added = new Dictionary<ControlFlowBlock, GimpleValue>());
                 added[head] = input;
             }
             foreach (ControlFlowBlock target in targets)
@@ -232,12 +232,12 @@ internal static class RedundantBranchOptimization
             };
         }
 
-        private bool TryMergeInputs(ControlFlowBlock target, ControlFlowBlock link, Dictionary<GimplePhi, GimpleName> inputs)
+        private bool TryMergeInputs(ControlFlowBlock target, ControlFlowBlock link, Dictionary<GimplePhi, GimpleValue> inputs)
         {
             foreach (GimplePhi phi in _blocks[target].Phis)
             {
-                GimpleName input = Input(phi, link);
-                if (inputs.TryGetValue(phi, out GimpleName? merged) && !ReferenceEquals(merged, input))
+                GimpleValue input = Input(phi, link);
+                if (inputs.TryGetValue(phi, out GimpleValue? merged) && !GimplePhiOperand.SameValue(merged, input))
                     return false;
                 inputs[phi] = input;
             }
@@ -519,8 +519,8 @@ internal static class RedundantBranchOptimization
 
             foreach (GimplePhi phi in phis)
             {
-                if (!_addedInputs.TryGetValue(phi, out Dictionary<ControlFlowBlock, GimpleName>? inputs))
-                    _addedInputs.Add(phi, inputs = new Dictionary<ControlFlowBlock, GimpleName>());
+                if (!_addedInputs.TryGetValue(phi, out Dictionary<ControlFlowBlock, GimpleValue>? inputs))
+                    _addedInputs.Add(phi, inputs = new Dictionary<ControlFlowBlock, GimpleValue>());
                 inputs[predecessor] = Input(phi, branching);
             }
 
@@ -599,9 +599,9 @@ internal static class RedundantBranchOptimization
             return false;
         }
 
-        private GimpleName Input(GimplePhi phi, ControlFlowBlock predecessor)
+        private GimpleValue Input(GimplePhi phi, ControlFlowBlock predecessor)
         {
-            if (_addedInputs.TryGetValue(phi, out Dictionary<ControlFlowBlock, GimpleName>? inputs) && inputs.TryGetValue(predecessor, out GimpleName? added))
+            if (_addedInputs.TryGetValue(phi, out Dictionary<ControlFlowBlock, GimpleValue>? inputs) && inputs.TryGetValue(predecessor, out GimpleValue? added))
                 return added;
 
             foreach (GimplePhiOperand operand in phi.Operands)

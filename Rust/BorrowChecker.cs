@@ -181,6 +181,8 @@ internal sealed class BorrowChecker
                 return copy;
             }
             new BorrowChecker(binder, FlowGraphBuilder.Build(binder.Types, function, IsCopy), variances).Run();
+            foreach (BoundClosureExpression closure in function.Body.Descendants().OfType<BoundClosureExpression>())
+                new BorrowChecker(binder, FlowGraphBuilder.Build(binder.Types, function.Symbol, closure, IsCopy), variances).Run();
         }
     }
 
@@ -309,6 +311,8 @@ internal sealed class BorrowChecker
                 return new RegionType(type, indirect.Kind == TypeKind.Reference ? lifetime(indirect.Lifetime) : -1, [Build(indirect.ElementType, lifetime, parameter)], []);
             case TupleTypeSymbol tuple when !tuple.Elements.IsEmpty:
                 return new RegionType(type, -1, tuple.Elements.Select(e => Build(e, lifetime, parameter)).ToImmutableArray(), []);
+            case ClosureTypeSymbol closure:
+                return new RegionType(type, -1, _binder.Types.CaptureTypes(closure).Select(e => Build(e, lifetime, parameter)).ToImmutableArray(), []);
             case SequenceTypeSymbol sequence:
                 return new RegionType(type, -1, [Build(sequence.ElementType, lifetime, parameter)], []);
             case NamedTypeSymbol named:
@@ -342,6 +346,7 @@ internal sealed class BorrowChecker
             switch (projection.Kind)
             {
                 case ProjectionKind.Deref: case ProjectionKind.Index: case ProjectionKind.ConstantIndex: type = type.Element(); variant = null; break;
+                case ProjectionKind.Subslice: variant = null; break;
                 case ProjectionKind.Field: type = Field(type, variant, projection.Value); variant = null; break;
                 case ProjectionKind.Downcast: variant = (type.Type as NamedTypeSymbol)?.Definition.Variants[projection.Value]; break;
             }
@@ -429,7 +434,7 @@ internal sealed class BorrowChecker
                 for (int i = 0; i < sub.Elements.Length && i < super.Elements.Length && i < types.Length; i++)
                     Relate(sub.Elements[i], super.Elements[i], Compose(variance, types[i]), syntax, intoReturn);
                 break;
-            case (TupleTypeSymbol, TupleTypeSymbol) or (SequenceTypeSymbol, SequenceTypeSymbol):
+            case (TupleTypeSymbol, TupleTypeSymbol) or (SequenceTypeSymbol, SequenceTypeSymbol) or (ClosureTypeSymbol, ClosureTypeSymbol):
                 for (int i = 0; i < sub.Elements.Length && i < super.Elements.Length; i++) Relate(sub.Elements[i], super.Elements[i], variance, syntax, intoReturn);
                 break;
         }
@@ -490,7 +495,7 @@ internal sealed class BorrowChecker
                 {
                     RegionType element = target.Type switch
                     {
-                        TupleTypeSymbol => target.Element(i),
+                        TupleTypeSymbol or ClosureTypeSymbol => target.Element(i),
                         NamedTypeSymbol => Field(target, value.Variant, value.Fields[i]),
                         _ => target.Element()
                     };
@@ -804,6 +809,9 @@ internal sealed class BorrowChecker
                 case (ProjectionKind.ConstantIndex, ProjectionKind.ConstantIndex) when left.FromEnd == right.FromEnd:
                     if (left.Value != right.Value) return false;
                     break;
+                case (ProjectionKind.Subslice, ProjectionKind.ConstantIndex) or (ProjectionKind.ConstantIndex, ProjectionKind.Subslice):
+                    if (Outside(left.Kind == ProjectionKind.Subslice ? left : right, left.Kind == ProjectionKind.Subslice ? right : left)) return false;
+                    break;
                 case (ProjectionKind.Index or ProjectionKind.ConstantIndex, ProjectionKind.Index or ProjectionKind.ConstantIndex):
                     if (disjointIndices) return false;
                     break;
@@ -815,6 +823,10 @@ internal sealed class BorrowChecker
             if (borrowed.Projections[i].Kind == ProjectionKind.Deref) return false;
         return true;
     }
+
+    private static bool Outside(Projection subslice, Projection index) => index.FromEnd
+        ? subslice.FromEnd && index.Value <= subslice.End
+        : index.Value < subslice.Value || !subslice.FromEnd && index.Value >= subslice.End;
 
     private int PathOf(FlowPlace place, bool create)
     {
@@ -1043,6 +1055,7 @@ internal sealed class BorrowChecker
                     break;
                 case ProjectionKind.Index: text += "[..]"; break;
                 case ProjectionKind.ConstantIndex: text += projection.FromEnd ? $"[len - {projection.Value}]" : $"[{projection.Value}]"; break;
+                case ProjectionKind.Subslice: text += projection.FromEnd ? $"[{projection.Value}..len - {projection.End}]" : $"[{projection.Value}..{projection.End}]"; break;
             }
             variant = projection.Kind == ProjectionKind.Downcast ? (TypeOf(place, i).Type as NamedTypeSymbol)?.Definition.Variants[projection.Value] : null;
         }

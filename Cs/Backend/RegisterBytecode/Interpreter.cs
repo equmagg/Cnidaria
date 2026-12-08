@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.IO;
+using System.Text;
 
 namespace Cnidaria.Cs
 {
@@ -3493,6 +3494,12 @@ namespace Cnidaria.Cs
                     SetGpr(MachineRegisters.ReturnValue0, AllocateNativeMemory(checked((int)ReadAbiScalarArgument(rm, 0))));
                     return true;
                 }
+                if (rm.Name == "_TryAllocHGlobal")
+                {
+                    ulong size = (ulong)ReadAbiScalarArgument(rm, 0);
+                    SetGpr(MachineRegisters.ReturnValue0, size <= int.MaxValue && TryAllocateNativeMemory((int)size, out int address) ? address : 0);
+                    return true;
+                }
                 if (rm.Name == "FreeHGlobal")
                 {
                     int address = checked((int)ReadAbiScalarArgument(rm, 0));
@@ -3880,15 +3887,19 @@ namespace Cnidaria.Cs
                 if (abs != 0)
                 {
                     const int MaxBytes = 8 * 1024;
-                    for (int i = 0; i < MaxBytes; i++)
+                    int length = 0;
+                    while (length < MaxBytes)
                     {
-                        if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
-                        int pos = checked(abs + i);
+                        if ((length & 255) == 0) ct.ThrowIfCancellationRequested();
+                        int pos = checked(abs + length);
                         CheckIndirectAccess(pos, 1, false);
-                        byte ch = ReadU8(pos);
-                        if (ch == 0) break;
-                        _textWriter.Write((char)ch);
+                        if (ReadU8(pos) == 0) break;
+                        ++length;
                     }
+                    // The C library hands over whole UTF-8 sequences, so every string decodes on its own
+                    ReadOnlySpan<byte> text = _mem.AsSpan(abs, length);
+                    Span<char> characters = length <= 256 ? stackalloc char[256] : new char[length];
+                    _textWriter.Write(characters[..Encoding.UTF8.GetChars(text, characters)]);
                 }
                 SetZeroReturnIfNonVoid(rm);
                 return true;
@@ -8376,36 +8387,35 @@ namespace Cnidaria.Cs
             FreeNativeMemory(thread.stackBase);
         }
 
-        private int AllocateExternalMemory(int size)
-        {
-            ExecutionLimits limits = _executionLimits ?? throw new InvalidOperationException("The VM is not executing.");
-            long address = ((long)(_externalMemoryEnd == 0 ? _heapEnd : _externalMemoryEnd) + 15) & ~15L;
-            long end = address + size;
-            long maximum = Math.Min(Array.MaxLength, (long)_heapEnd + limits.MaxAdditionalMemoryBytes);
-            if (end > maximum)
-                throw new OperationCanceledException("Additional memory budget exceeded.");
-            if (end > _mem.Length)
-                Array.Resize(ref _mem, (int)Math.Min(maximum, Math.Max(end, (long)_mem.Length * 2)));
-            _externalMemoryEnd = (int)end;
-            return (int)address;
-        }
-
         private int AllocateNativeMemory(int size)
+            => TryAllocateNativeMemory(size, out int address) ? address : throw new OperationCanceledException("Additional memory budget exceeded.");
+
+        private bool TryAllocateNativeMemory(int size, out int address)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(size);
             size = Math.Max(1, size);
             for (int i = 0; i < _freeNativeBlocks.Count; i++)
             {
-                (int address, int available) = _freeNativeBlocks[i];
+                (address, int available) = _freeNativeBlocks[i];
                 if (available < size)
                     continue;
                 _freeNativeBlocks.RemoveAt(i);
                 _nativeBlocks.Add(address, available);
-                return address;
+                return true;
             }
-            int result = AllocateExternalMemory(size);
-            _nativeBlocks.Add(result, size);
-            return result;
+            ExecutionLimits limits = _executionLimits ?? throw new InvalidOperationException("The VM is not executing.");
+            long start = ((long)(_externalMemoryEnd == 0 ? _heapEnd : _externalMemoryEnd) + 15) & ~15L;
+            long end = start + size;
+            long maximum = Math.Min(Array.MaxLength, (long)_heapEnd + limits.MaxAdditionalMemoryBytes);
+            address = 0;
+            if (end > maximum)
+                return false;
+            if (end > _mem.Length)
+                Array.Resize(ref _mem, (int)Math.Min(maximum, Math.Max(end, (long)_mem.Length * 2)));
+            _externalMemoryEnd = (int)end;
+            address = (int)start;
+            _nativeBlocks.Add(address, size);
+            return true;
         }
 
         private void FreeNativeMemory(int address)

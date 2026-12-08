@@ -31,13 +31,13 @@ public sealed partial class RiscVEmulator
 
         private JitCompiler(RiscVEmulator machine) => _machine = machine;
 
-        public static JitBlock Compile(RiscVEmulator machine, ulong pc, ReadOnlySpan<byte> source)
+        public static JitBlock Compile(RiscVEmulator machine, ulong pc, ReadOnlySpan<byte> source, int limit = JitState.MaxBlockInstructions)
         {
             var compiler = new JitCompiler(machine) { _pc = pc };
             var instructions = new List<(uint Instruction, int Size)>();
             int consumed = 0;
             bool vectorSpecialized = false;
-            while (instructions.Count < JitState.MaxBlockInstructions && consumed + 2 <= source.Length)
+            while (instructions.Count < limit && consumed + 2 <= source.Length)
             {
                 uint instruction = BinaryPrimitives.ReadUInt16LittleEndian(source[consumed..]);
                 int size = (instruction & 3) == 3 ? 4 : 2;
@@ -58,10 +58,7 @@ public sealed partial class RiscVEmulator
             if (instructions.Count == 0)
                 return new JitBlock { Count = 0, VectorSpecialized = vectorSpecialized, Bytes = Array.Empty<byte>(), Source = source[..Math.Min(source.Length, 4)].ToArray() };
 
-            compiler.Emit(Mov, R(R11), R(OperatingSystem.IsWindows() ? Rcx : Rdi));
-            compiler.Emit(Mov, R(R10), Context(nameof(JitContext.Registers)));
-            compiler.Mxcsr(nameof(JitContext.SavedMxcsr), save: true);
-            compiler.Mxcsr(nameof(JitContext.NativeMxcsr), save: false);
+            compiler.Prologue();
             int chainOffset = compiler._bytes.Count;
             if (vectorSpecialized)
             {
@@ -73,11 +70,16 @@ public sealed partial class RiscVEmulator
             compiler.Branch(X86Condition.B, "return");
             compiler.Emit(Add, Context(nameof(JitContext.Blocks), 4), I(1));
             bool terminated = false;
+            var interior = new List<(int Source, int Native)>();
+            int sourceOffset = 0;
             foreach (var instruction in instructions)
             {
+                if (compiler._count != 0)
+                    interior.Add((sourceOffset, compiler._bytes.Count));
                 terminated = compiler.Translate(instruction.Instruction, instruction.Size);
                 compiler._count++;
                 compiler._pc += (ulong)instruction.Size;
+                sourceOffset += instruction.Size;
             }
             if (!terminated)
                 compiler.Exit(compiler._pc, compiler._count);
@@ -97,9 +99,18 @@ public sealed partial class RiscVEmulator
                 compiler.Emit(Mov, R(Rax), I(unchecked((long)slow.Pc)));
                 compiler.Exit(slow.Count, chain: false);
             }
+            // No instruction leaves state in host registers, so any may be entered; skipped ones count as remaining for the exits
+            int resumeOffset = compiler._bytes.Count;
+            if (interior.Count != 0)
+            {
+                compiler.Prologue();
+                compiler.Emit(Mov, R(Rax, 4), Context(nameof(JitContext.ResumeSkipped), 4));
+                compiler.Emit(Add, Context(nameof(JitContext.Remaining), 4), R(Rax, 4));
+                compiler.Emit(Add, Context(nameof(JitContext.Blocks), 4), I(1));
+                compiler.Emit(X86Instruction.Branch(Jmp, Context(nameof(JitContext.ResumeTarget))));
+            }
             compiler.Label("return");
             compiler.Mxcsr(nameof(JitContext.SavedMxcsr), save: false);
-            compiler.Emit(Mov, R(Rax, 4), Context(nameof(JitContext.Executed), 4));
             compiler.Emit(X86Instruction.Ret());
             byte[] bytes = compiler._bytes.ToArray();
             foreach (var branch in compiler._branches)
@@ -111,7 +122,17 @@ public sealed partial class RiscVEmulator
                 Source = source[..consumed].ToArray(),
                 Bytes = bytes,
                 ChainOffset = chainOffset,
+                ResumeOffset = resumeOffset,
+                Interior = interior.ToArray(),
             };
+        }
+
+        private void Prologue()
+        {
+            Emit(Mov, R(R11), R(OperatingSystem.IsWindows() ? Rcx : Rdi));
+            Emit(Mov, R(R10), Context(nameof(JitContext.Registers)));
+            Mxcsr(nameof(JitContext.SavedMxcsr), save: true);
+            Mxcsr(nameof(JitContext.NativeMxcsr), save: false);
         }
 
         private bool Supported(uint instruction)
@@ -348,10 +369,7 @@ public sealed partial class RiscVEmulator
         {
             Emit(Mov, Context(nameof(JitContext.Pc)), R(Rax));
             if (count != 0)
-            {
-                Emit(Add, Context(nameof(JitContext.Executed), 4), I(count));
                 Emit(Sub, Context(nameof(JitContext.Remaining), 4), I(count));
-            }
             if (chain)
             {
                 Emit(Mov, R(Rdx), R(Rax));

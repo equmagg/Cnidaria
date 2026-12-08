@@ -5,15 +5,15 @@ using System.Linq;
 
 namespace Cnidaria.Rust;
 
-internal enum ProjectionKind : byte { Deref, Field, Index, ConstantIndex, Downcast }
-internal readonly record struct Projection(ProjectionKind Kind, int Value, bool FromEnd = false);
+internal enum ProjectionKind : byte { Deref, Field, Index, ConstantIndex, Downcast, Subslice }
+internal readonly record struct Projection(ProjectionKind Kind, int Value, bool FromEnd = false, int End = 0);
 
 internal readonly struct FlowPlace : IEquatable<FlowPlace>
 {
     internal readonly int Local;
     internal readonly ImmutableArray<Projection> Projections;
     internal FlowPlace(int local, ImmutableArray<Projection> projections = default) { Local = local; Projections = projections.IsDefault ? [] : projections; }
-    internal FlowPlace Project(ProjectionKind kind, int value = 0, bool fromEnd = false) => new(Local, Projections.Add(new Projection(kind, value, fromEnd)));
+    internal FlowPlace Project(ProjectionKind kind, int value = 0, bool fromEnd = false, int end = 0) => new(Local, Projections.Add(new Projection(kind, value, fromEnd, end)));
     internal FlowPlace Deref() => Project(ProjectionKind.Deref);
     internal FlowPlace Prefix(int length) => new(Local, Projections.RemoveRange(length, Projections.Length - length));
     internal bool IsIndirect => Projections.Any(p => p.Kind == ProjectionKind.Deref);
@@ -106,6 +106,7 @@ internal sealed class FlowGraphBuilder
     private readonly Func<TypeSymbol, bool> _isCopy;
     private readonly FlowGraph _graph;
     private readonly Dictionary<Symbol, int> _variables = new();
+    private readonly HashSet<VariableSymbol> _borrowedCaptures = new();
     private readonly List<Scope> _scopes = new();
     private readonly List<Breakable> _breakables = new();
     private Scope _block = null!;
@@ -118,6 +119,39 @@ internal sealed class FlowGraphBuilder
         var builder = new FlowGraphBuilder(types, function.Symbol, isCopy);
         builder.Function(function);
         return builder._graph;
+    }
+
+    internal static FlowGraph Build(TypeSystem types, FunctionSymbol owner, BoundClosureExpression closure, Func<TypeSymbol, bool> isCopy)
+    {
+        var builder = new FlowGraphBuilder(types, owner, isCopy);
+        builder.Closure(closure);
+        return builder._graph;
+    }
+
+    private void Closure(BoundClosureExpression closure)
+    {
+        ClosureSymbol symbol = closure.Closure;
+        _graph.Locals.Add(new FlowLocal(LocalKind.Return, symbol.ReturnType, closure.Syntax, null));
+        for (int i = 0; i < symbol.Captures.Length; i++)
+        {
+            VariableSymbol variable = symbol.Captures[i];
+            _variables.Add(variable, NewLocal(LocalKind.Parameter, symbol.CaptureType(i), closure.Syntax, variable));
+            if (symbol.CaptureModes[i] is CaptureMode.Reference or CaptureMode.MutableReference) _borrowedCaptures.Add(variable);
+        }
+        foreach (VariableSymbol parameter in closure.ParameterVariables)
+            _variables.Add(parameter, NewLocal(LocalKind.Parameter, parameter.Type, parameter.Declaration ?? closure.Syntax, parameter));
+        _current = NewBlock();
+        _block = Push();
+        for (int i = 0; i < closure.Parameters.Length; i++)
+        {
+            BoundPattern pattern = closure.Parameters[i];
+            if (pattern.Variable != closure.ParameterVariables[i]) Bind(pattern, new FlowPlace(_variables[closure.ParameterVariables[i]]), _block, false);
+        }
+        Into(new FlowPlace(0), closure.Body);
+        Exit(_block);
+        Pop();
+        Terminate(new FlowTerminator(TerminatorKind.Return, closure.Syntax));
+        foreach (FlowBlock block in _graph.Blocks) block.Terminator ??= new FlowTerminator(TerminatorKind.Unreachable, closure.Syntax);
     }
 
     private void Function(BoundFunction function)
@@ -215,7 +249,7 @@ internal sealed class FlowGraphBuilder
         _ => false
     };
     private static bool IsConstant(BoundExpression expression)
-        => expression is BoundLiteralExpression or BoundFunctionReference or BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } };
+        => expression is BoundLiteralExpression or BoundFunctionReference or BoundConstantReference or BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } };
     private static bool IsUniqueReference(TypeSymbol type) => type.Resolve() is IndirectTypeSymbol { Kind: TypeKind.Reference, IsMutable: true };
 
     private FlowOperand AsOperand(BoundExpression expression, Scope? extend = null)
@@ -231,7 +265,9 @@ internal sealed class FlowGraphBuilder
         switch (expression)
         {
             case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Static } global }: return new FlowPlace(Static(global));
-            case BoundVariableExpression { Variable: not GlobalSymbol } variable: return new FlowPlace(_variables[variable.Variable]);
+            case BoundVariableExpression { Variable: not GlobalSymbol } variable:
+                var place = new FlowPlace(_variables[variable.Variable]);
+                return _borrowedCaptures.Contains(variable.Variable) ? place.Deref() : place;
             case BoundUnaryExpression { Operator: SyntaxKind.StarToken } dereference: return AsPlace(dereference.Operand, extend).Deref();
             case BoundFieldExpression field: return AsPlace(field.Receiver, extend).Project(ProjectionKind.Field, field.TupleIndex);
             case BoundIndexExpression index:
@@ -259,6 +295,7 @@ internal sealed class FlowGraphBuilder
             case BoundForExpression loop: For(loop); return;
             case BoundControlFlowExpression control: Control(control); return;
             case BoundAssignmentExpression assignment: Assignment(assignment); return;
+            case BoundAsmExpression asm: InlineAsm(asm); return;
             case BoundBinaryExpression { Operator: SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken } logical: ShortCircuit(destination, logical); return;
             case BoundPatternTestExpression test: PatternTest(destination, test); return;
             case BoundConversionExpression { Conversion: ConversionKind.Never } never: Discard(never.Operand); return;
@@ -282,6 +319,8 @@ internal sealed class FlowGraphBuilder
             case BoundRangeExpression range:
                 return new FlowRvalue { Kind = RvalueKind.Aggregate, Type = range.Type, Operands = new[] { range.Start, range.End }.OfType<BoundExpression>().Select(e => AsOperand(e)).ToImmutableArray() };
             case BoundConstructionExpression construction: return Construct(construction, extend);
+            case BoundClosureExpression closure:
+                return new FlowRvalue { Kind = RvalueKind.Aggregate, Type = closure.Type, Operands = closure.Captures.Select(c => AsOperand(c, extend)).ToImmutableArray() };
             case BoundUnaryExpression { Operator: SyntaxKind.AmpersandToken or SyntaxKind.AmpersandAmpersandToken } borrow: return Borrow(borrow, extend);
             case BoundUnaryExpression { Operator: not SyntaxKind.StarToken } unary:
                 return new FlowRvalue { Kind = RvalueKind.Unary, Type = unary.Type, Operands = [AsOperand(unary.Operand)] };
@@ -345,6 +384,8 @@ internal sealed class FlowGraphBuilder
                 return Use(Constant(conversion.Type));
             case ConversionKind.MutableToSharedReference:
                 return Ref(AsPlace(conversion.Operand, extend).Deref(), conversion.Type, false);
+            case ConversionKind.ReferenceToPointer when IsPlace(conversion.Operand) && IsUniqueReference(conversion.Operand.Type):
+                return new FlowRvalue { Kind = RvalueKind.AddressOf, Type = conversion.Type, Place = AsPlace(conversion.Operand, extend).Deref(), IsMutable = ((IndirectTypeSymbol)conversion.Type.Resolve()).IsMutable };
             default:
                 return new FlowRvalue { Kind = RvalueKind.Cast, Type = conversion.Type, Operands = [AsOperand(conversion.Operand, extend)], Conversion = conversion.Conversion };
         }
@@ -374,6 +415,19 @@ internal sealed class FlowGraphBuilder
         return new FlowOperand(OperandKind.Move, new FlowPlace(temp), reference.Type);
     }
 
+    private void InlineAsm(BoundAsmExpression asm)
+    {
+        foreach (BoundAsmOperand operand in asm.Operands)
+        {
+            if (operand.Kind == AsmOperandKind.Const) continue;
+            BoundExpression? read = operand.Input ?? (operand.Kind is AsmOperandKind.InOut or AsmOperandKind.InLateOut ? operand.Output : null);
+            if (read is not null) AsOperand(read);
+        }
+        foreach (BoundAsmOperand operand in asm.Operands)
+            if (operand.Output is not null) Assign(AsPlace(operand.Output), Use(Constant(operand.Type)), asm.Syntax);
+        if (asm.Type.Kind == TypeKind.Never) Terminate(new FlowTerminator(TerminatorKind.Unreachable, asm.Syntax));
+    }
+
     private void Discard(BoundExpression expression)
     {
         switch (expression)
@@ -390,6 +444,12 @@ internal sealed class FlowGraphBuilder
         {
             FlowRvalue value = IsUniqueReference(assignment.Target.Type) && IsPlace(assignment.Value) && IsUniqueReference(assignment.Value.Type)
                 ? Ref(AsPlace(assignment.Value).Deref(), assignment.Value.Type, true) : AsRvalue(assignment.Value);
+            if (value.Kind == RvalueKind.Call)
+            {
+                int result = Temp(assignment.Value.Type, assignment.Value.Syntax);
+                Assign(new FlowPlace(result), value, assignment.Value.Syntax);
+                value = Use(new FlowOperand(OperandKind.Move, new FlowPlace(result), assignment.Value.Type));
+            }
             Assign(AsPlace(assignment.Target), value, assignment.Syntax);
             return;
         }
@@ -745,11 +805,16 @@ internal sealed class FlowGraphBuilder
     {
         ulong? length = (pattern.InputType as SequenceTypeSymbol)?.Length;
         int count = pattern.Subpatterns.Length, rest = -1;
-        for (int i = 0; i < count; i++) if (pattern.Subpatterns[i].PatternKind == BoundPatternKind.Rest) rest = i;
+        for (int i = 0; i < count; i++) if (pattern.Subpatterns[i].IsRest) rest = i;
         for (int i = 0; i < count; i++)
         {
             BoundPattern element = pattern.Subpatterns[i];
             if (element.PatternKind == BoundPatternKind.Rest) continue;
+            if (i == rest)
+            {
+                yield return (element, length is ulong total ? place.Project(ProjectionKind.Subslice, i, false, (int)total - (count - i - 1)) : place.Project(ProjectionKind.Subslice, i, true, count - i - 1));
+                continue;
+            }
             if (rest < 0 || i < rest) yield return (element, place.Project(ProjectionKind.ConstantIndex, i));
             else if (length is ulong fixedLength) yield return (element, place.Project(ProjectionKind.ConstantIndex, (int)fixedLength - (count - i)));
             else yield return (element, place.Project(ProjectionKind.ConstantIndex, count - i, true));

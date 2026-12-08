@@ -4,6 +4,8 @@ pub mod v1 {
     pub use crate::convert::{From, Into};
     pub use crate::default::Default;
     pub use crate::marker::{Copy, Sized};
+    pub use crate::mem::drop;
+    pub use crate::ops::{Fn, FnMut, FnOnce};
     pub use crate::option::Option::{self, None, Some};
     pub use crate::result::Result::{self, Err, Ok};
     pub use crate::{assert, cfg, column, compile_error, concat, file, format_args, line, module_path, stringify};

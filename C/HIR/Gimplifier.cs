@@ -150,12 +150,10 @@ internal sealed class Gimplifier
                             item.ElementIndex));
                     }
 
-                    var list = new GimpleInitializerList(
+                    var list = PlaceInitializerItems(new GimpleInitializerList(
                         initializerList.Syntax,
                         initializerList.TargetType,
-                        initializerList.TargetType.Type is ArrayType
-                            ? PlaceArrayInitializerItems(items)
-                            : items.ToImmutable());
+                        items.ToImmutable()));
 
                     return TryPackBitFieldImage(list, out var packed) ? packed : list;
                 }
@@ -1005,33 +1003,177 @@ internal sealed class Gimplifier
         return tag.TryGetField(fieldDesignator.NameToken.Text, out field!) && field is not null;
     }
 
-    /// <summary>Places each item at the element its designator names, or at the running cursor, last write winning</summary>
-    private static ImmutableArray<GimpleInitializerListItem> PlaceArrayInitializerItems(
-        ImmutableArray<GimpleInitializerListItem>.Builder items)
+    /// <summary>A member of a static object: a whole initializer, or the members designators reached inside it</summary>
+    private sealed class InitializerSlot
     {
-        var placed = new SortedDictionary<long, GimpleInitializerListItem>();
-        var cursor = 0L;
+        public GimpleInitializer? Value;
+        public SortedDictionary<long, InitializerSlot>? Members;
+    }
 
-        foreach (var item in items)
+    /// <summary>Backends lay static data out by position, so designators resolve here with the last write winning</summary>
+    private GimpleInitializerList PlaceInitializerItems(GimpleInitializerList list)
+    {
+        if (!IsAggregateType(list.TargetType) || list.Items.All(static item => item.Designators.IsEmpty))
+            return list;
+
+        var root = new InitializerSlot { Members = new SortedDictionary<long, InitializerSlot>() };
+        long cursor = 0;
+        foreach (var item in list.Items)
         {
-            if (item.Designators.Length != 0)
+            InitializerSlot? slot = root;
+            var type = list.TargetType;
+            if (item.Designators.IsEmpty)
             {
-                // A designator reaching into the element is left for the backend to reject rather than misplace
-                if (item.Designators.Length != 1 || item.ElementIndex < 0)
-                    return items.ToImmutable();
-
-                cursor = item.ElementIndex;
+                if (!TryNextPositionalMember(type, item, ref cursor, out var key))
+                    continue;
+                slot = Descend(slot, type, key);
+                type = MemberType(type, key);
             }
 
-            placed[cursor] = new GimpleInitializerListItem(
-                item.Syntax,
-                ImmutableArray<DesignatorSyntax>.Empty,
-                item.Initializer,
-                cursor);
-            cursor++;
+            for (var i = 0; i < item.Designators.Length; i++)
+            {
+                switch (item.Designators[i])
+                {
+                    case FieldDesignatorSyntax field when TryFindFieldPath(type, field.NameToken.Text, out var path):
+                        // The binder resumes after a direct member only, and positional items were typed by that
+                        if (i == 0 && path.Length == 1)
+                            cursor = path[0].Ordinal + 1;
+                        foreach (var member in path)
+                        {
+                            slot = Descend(slot, type, member.Ordinal);
+                            type = member.Type;
+                        }
+                        break;
+
+                    case ArrayDesignatorSyntax element when type.Type is ArrayType array:
+                        // The binder folds the first index with the scope in reach, deeper ones fold here
+                        var index = i == 0 && item.ElementIndex >= 0 ? item.ElementIndex
+                            : TryEvaluateIntegerConstantExpression(element.Expression, out var folded) && folded >= 0 ? folded : -1;
+                        if (index < 0 || array.Length is long length && index >= length)
+                            return list;
+                        if (i == 0)
+                            cursor = index + 1;
+                        slot = Descend(slot, type, index);
+                        type = array.ElementType;
+                        break;
+
+                    default:
+                        return list;
+                }
+
+                if (slot is null)
+                    return list;
+            }
+
+            if (slot is null)
+                return list;
+            slot.Value = item.Initializer;
+            slot.Members = null;
         }
 
-        return placed.Values.ToImmutableArray();
+        return (GimpleInitializerList)BuildPlacedInitializer(list.Syntax, list.TargetType, root);
+    }
+
+    private static bool TryNextPositionalMember(QualifiedType type, GimpleInitializerListItem item, ref long cursor, out long key)
+    {
+        switch (type.Type)
+        {
+            case ArrayType array:
+                key = item.ElementIndex >= 0 ? item.ElementIndex : cursor;
+                cursor = key + 1;
+                return array.Length is not long length || key < length;
+
+            case TagType { Symbol.TagKind: TagKind.Union } union:
+                key = union.Symbol.Fields.FirstOrDefault(static field => !field.IsUnnamedBitField)?.Ordinal ?? -1;
+                return key >= 0;
+
+            case TagType tag:
+                var fields = tag.Symbol.Fields;
+                while (cursor < fields.Length && fields[(int)cursor].IsUnnamedBitField)
+                    cursor++;
+                key = cursor;
+                if (key >= fields.Length)
+                    return false;
+                cursor++;
+                return true;
+
+            default:
+                key = -1;
+                return false;
+        }
+    }
+
+    private static QualifiedType MemberType(QualifiedType type, long key)
+        => type.Type is ArrayType array ? array.ElementType : ((TagType)type.Type).Symbol.Fields[(int)key].Type;
+
+    /// <summary>Returns the slot of one member, opening up a whole initializer already there, or null when it cannot be</summary>
+    private static InitializerSlot? Descend(InitializerSlot? slot, QualifiedType type, long key)
+    {
+        if (slot is null)
+            return null;
+        if (slot.Value is not null)
+        {
+            if (slot.Value is not GimpleInitializerList { IsByteImage: false } whole)
+                return null;
+            slot.Members = new SortedDictionary<long, InitializerSlot>();
+            long cursor = 0;
+            foreach (var item in whole.Items)
+            {
+                var member = type.Type is TagType { Symbol.TagKind: TagKind.Struct } ? -1 : item.ElementIndex;
+                if (member < 0 && !TryNextPositionalMember(type, item, ref cursor, out member))
+                    continue;
+                slot.Members[member] = new InitializerSlot { Value = item.Initializer };
+            }
+            slot.Value = null;
+        }
+
+        slot.Members ??= new SortedDictionary<long, InitializerSlot>();
+        // A union holds the member written last
+        if (type.Type is TagType { Symbol.TagKind: TagKind.Union } && !slot.Members.ContainsKey(key))
+            slot.Members.Clear();
+        if (!slot.Members.TryGetValue(key, out var result))
+            slot.Members[key] = result = new InitializerSlot();
+        return result;
+    }
+
+    private GimpleInitializer BuildPlacedInitializer(SyntaxNode? syntax, QualifiedType type, InitializerSlot slot)
+    {
+        if (slot.Value is not null)
+            return slot.Value;
+
+        var items = ImmutableArray.CreateBuilder<GimpleInitializerListItem>();
+        var members = slot.Members ?? new SortedDictionary<long, InitializerSlot>();
+        if (type.Type is TagType { Symbol.TagKind: TagKind.Struct } tag)
+        {
+            var last = members.Count == 0 ? -1 : members.Keys.Max();
+            for (var index = 0; index <= last; index++)
+            {
+                var field = tag.Symbol.Fields[index];
+                if (field.IsUnnamedBitField)
+                    continue;
+                items.Add(new GimpleInitializerListItem(syntax, ImmutableArray<DesignatorSyntax>.Empty,
+                    members.TryGetValue(index, out var member)
+                        ? BuildPlacedMember(syntax, field.Type, member)
+                        : IsAggregateType(field.Type)
+                            ? new GimpleInitializerList(syntax, field.Type, ImmutableArray<GimpleInitializerListItem>.Empty)
+                            : new GimpleExpressionInitializer(syntax, field.Type, CreateZeroValue(field.Type, syntax))));
+            }
+        }
+        else
+        {
+            foreach (var (key, member) in members)
+                items.Add(new GimpleInitializerListItem(syntax, ImmutableArray<DesignatorSyntax>.Empty,
+                    BuildPlacedMember(syntax, MemberType(type, key), member), key));
+        }
+
+        return new GimpleInitializerList(syntax, type, items.ToImmutable());
+    }
+
+    // A member list rebuilt here missed the packing its own lowering gave it
+    private GimpleInitializer BuildPlacedMember(SyntaxNode? syntax, QualifiedType type, InitializerSlot slot)
+    {
+        var built = BuildPlacedInitializer(syntax, type, slot);
+        return slot.Value is null && built is GimpleInitializerList list && TryPackBitFieldImage(list, out var packed) ? packed : built;
     }
 
     private static bool TryGetFirstArrayDesignatorIndex(

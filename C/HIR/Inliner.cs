@@ -111,6 +111,7 @@ public static class Inliner
 
         var callGraph = CallGraphInfo.Build(functions.Select(static entry => entry.Function), definitions);
         var callCounts = CountDirectCalls(functions.Select(static entry => entry.Function), definitions);
+        var referencedFunctions = CollectReferencesOtherThanCalls(members);
         var entriesBySymbol = new Dictionary<FunctionSymbol, FunctionEntry>();
         foreach (var entry in functions)
         {
@@ -131,6 +132,7 @@ public static class Inliner
                 definitions,
                 analyses,
                 callCounts,
+                referencedFunctions,
                 callGraph.RecursiveFunctions,
                 options,
                 ref siteOrdinal);
@@ -151,11 +153,18 @@ public static class Inliner
                 definitions,
                 analyses,
                 callCounts,
+                referencedFunctions,
                 callGraph.RecursiveFunctions,
                 options,
                 ref siteOrdinal);
 
             members[entry.MemberIndex] = rewritten;
+        }
+
+        for (int i = 0; i < members.Length; i++)
+        {
+            if (members[i] is GimpleFunctionDefinition function && !ReferenceEquals(function, tree.Members[i]))
+                members[i] = MergeStraightLineBlocks(function);
         }
 
         return new GimpleTree(
@@ -183,6 +192,7 @@ public static class Inliner
         Dictionary<FunctionSymbol, GimpleFunctionDefinition> definitions,
         FunctionAnalyses analyses,
         Dictionary<FunctionSymbol, int> callCounts,
+        HashSet<string> referencedFunctions,
         HashSet<FunctionSymbol> recursiveFunctions,
         InliningOptions options,
         ref int siteOrdinal)
@@ -222,6 +232,7 @@ public static class Inliner
                     analysis,
                     siteGrowth,
                     callCounts,
+                    referencedFunctions,
                     recursiveFunctions,
                     options,
                     initialSize,
@@ -241,9 +252,69 @@ public static class Inliner
             current = InlineCallSite(current, selectedCallee, selectedSite.Value, siteOrdinal++);
             growth += selectedGrowth;
             inlinedSites++;
+            CountInlinedCalls(selectedCallee, analyses.Get(selectedCallee), definitions, callCounts);
         }
 
         return current;
+    }
+
+    // Every inlined body sits between a jump in and a jump out, so a block reached only from one block that jumps to it joins that block
+    private static GimpleFunctionDefinition MergeStraightLineBlocks(GimpleFunctionDefinition function)
+    {
+        ControlFlowFunction cfg = ControlFlowFunction.Build(function);
+        if (cfg.Problems.Length != 0)
+            return function;
+
+        var next = new Dictionary<ControlFlowBlock, ControlFlowBlock>();
+        foreach (ControlFlowBlock block in cfg.RealBlocks)
+        {
+            if (!block.IsReachable || block.Successors.Length != 1)
+                continue;
+            ControlFlowEdge edge = block.Successors[0];
+            if (edge.Kind is not (ControlFlowEdgeKind.Goto or ControlFlowEdgeKind.FallThrough) || edge.Statement is GimpleAsmStatement)
+                continue;
+
+            ControlFlowBlock target = edge.Target;
+            if (target.IsExit || ReferenceEquals(target, block) || ReferenceEquals(target, cfg.Entry) || target.Predecessors.Length != 1 ||
+                target.Successors.Any(static successor => successor.Kind == ControlFlowEdgeKind.ImplicitExit))
+            {
+                continue;
+            }
+
+            next.Add(block, target);
+        }
+
+        if (next.Count == 0)
+            return function;
+
+        HashSet<ControlFlowBlock> joined = next.Values.ToHashSet();
+        var blocks = new List<GimpleBasicBlock>();
+        foreach (ControlFlowBlock block in cfg.RealBlocks)
+        {
+            if (joined.Contains(block))
+                continue;
+
+            List<GimpleStatement> statements = block.GimpleBlock!.Statements.ToList();
+            ControlFlowBlock tail = block;
+            while (next.TryGetValue(tail, out ControlFlowBlock? target) && !ReferenceEquals(target, block))
+            {
+                if (tail.Successors[0].Kind == ControlFlowEdgeKind.Goto)
+                    statements.RemoveAt(statements.Count - 1);
+                statements.AddRange(target.GimpleBlock!.Statements);
+                tail = target;
+            }
+
+            if (!ReferenceEquals(tail, block) && tail.Successors.FirstOrDefault(static edge => edge.Kind == ControlFlowEdgeKind.FallThrough) is ControlFlowEdge fallThrough)
+                statements.Add(new GimpleGotoStatement(fallThrough.Target.Label!, block.GimpleBlock.Syntax));
+            blocks.Add(new GimpleBasicBlock(block.Label!, statements.ToImmutableArray()));
+        }
+
+        return new GimpleFunctionDefinition(
+            function.Syntax,
+            function.Symbol,
+            function.Temporaries,
+            blocks.ToImmutableArray(),
+            function.EntryLabel);
     }
 
     private static bool CanInline(
@@ -253,6 +324,7 @@ public static class Inliner
         FunctionAnalysis analysis,
         int siteGrowth,
         Dictionary<FunctionSymbol, int> callCounts,
+        HashSet<string> referencedFunctions,
         HashSet<FunctionSymbol> recursiveFunctions,
         InliningOptions options,
         int initialCallerSize,
@@ -284,9 +356,15 @@ public static class Inliner
             return false;
         }
 
-        if (analysis.HasControlFlowProblems || analysis.HasAsmGoto)
+        if (analysis.HasControlFlowProblems || analysis.HasAsmGoto || analysis.ReachableBlocks == 0)
             return false;
-        if (analysis.ReachableBlocks == 0 || analysis.ReachableBlocks > options.MaxCalleeBlocks)
+
+        // The last call to a static function nothing else refers to takes its body away instead of copying it
+        if (calleeSymbol.StorageClass == StorageClass.Static && callCounts.GetValueOrDefault(calleeSymbol) == 1 &&
+            !referencedFunctions.Contains(calleeSymbol.Name))
+            return initialCallerSize + currentGrowth + siteGrowth <= Math.Max(2 * initialCallerSize, options.MaxCallerSize);
+
+        if (analysis.ReachableBlocks > options.MaxCalleeBlocks)
             return false;
 
         if (siteGrowth > 0 &&
@@ -369,6 +447,64 @@ public static class Inliner
                     yield return new InlineSite(blockIndex, statementIndex, call);
             }
         }
+    }
+
+    private static void CountInlinedCalls(
+        GimpleFunctionDefinition callee,
+        FunctionAnalysis analysis,
+        Dictionary<FunctionSymbol, GimpleFunctionDefinition> definitions,
+        Dictionary<FunctionSymbol, int> callCounts)
+    {
+        if (callee.Symbol is not null)
+            callCounts[callee.Symbol] = callCounts.GetValueOrDefault(callee.Symbol) - 1;
+        foreach (var symbol in analysis.Callees)
+        {
+            if (definitions.TryGetValue(symbol, out var definition) && definition.Symbol is FunctionSymbol canonical)
+                callCounts[canonical] = callCounts.GetValueOrDefault(canonical) + 1;
+        }
+    }
+
+    private static HashSet<string> CollectReferencesOtherThanCalls(GimpleNode[] members)
+    {
+        var symbols = new HashSet<Symbol>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var member in members)
+        {
+            if (member is GimpleGlobalDeclaration global)
+            {
+                foreach (var declaration in global.Declarators)
+                {
+                    if (declaration.Initializer is not null)
+                        SymbolCollector.Collect(declaration.Initializer, symbols, names);
+                }
+            }
+            else if (member is GimpleFunctionDefinition function)
+            {
+                foreach (var block in function.Blocks)
+                {
+                    foreach (var statement in block.Statements)
+                    {
+                        if (statement is not GimpleCallStatement call || !TryResolveDirectCallee(call.Function, out _))
+                        {
+                            SymbolCollector.Collect(statement, symbols, names);
+                            continue;
+                        }
+                        if (call.Lhs is not null)
+                            SymbolCollector.Collect(call.Lhs, symbols, names);
+                        foreach (var argument in call.Arguments)
+                            SymbolCollector.Collect(argument, symbols, names);
+                    }
+                }
+            }
+        }
+
+        foreach (var symbol in symbols)
+        {
+            if (symbol is FunctionSymbol function)
+                names.Add(function.Name);
+        }
+
+        return names;
     }
 
     private static Dictionary<FunctionSymbol, int> CountDirectCalls(
@@ -455,6 +591,7 @@ public static class Inliner
         var marksNoReturn = false;
         var callsNoReturn = new bool[cfg.Blocks.Length];
         var locals = new HashSet<Symbol>();
+        var callees = ImmutableArray.CreateBuilder<FunctionSymbol>();
 
         foreach (var block in cfg.RealBlocks)
         {
@@ -479,7 +616,11 @@ public static class Inliner
                 inlineCost += cost.Cost;
                 if (statement is GimpleAsmStatement { IsGoto: true })
                     hasAsmGoto = true;
-                if (statement is GimpleCallStatement call && analyses.IsNoReturnCall(call))
+                if (statement is not GimpleCallStatement call)
+                    continue;
+                if (TryResolveDirectCallee(call.Function, out var callee))
+                    callees.Add(callee);
+                if (analyses.IsNoReturnCall(call))
                 {
                     callsNoReturn[block.Ordinal] = true;
                     marksNoReturn |= !call.IsNoReturn;
@@ -500,7 +641,8 @@ public static class Inliner
             hasAsmGoto,
             cfg.Problems.Length != 0,
             ReachesExit(cfg, callsNoReturn),
-            marksNoReturn);
+            marksNoReturn,
+            callees.ToImmutable());
     }
 
     private static GimpleFunctionDefinition MarkNoReturnCalls(GimpleFunctionDefinition function, FunctionAnalyses analyses, ref int siteOrdinal)
@@ -571,9 +713,27 @@ public static class Inliner
             GimpleCondStatement conditional => ValueCost(conditional.Lhs) + ValueCost(conditional.Rhs) + new NodeCost(1, 2),
             GimpleSwitchStatement switchStatement => ValueCost(switchStatement.Expression) + new NodeCost(2, 3 + switchStatement.Cases.Length),
             GimpleReturnStatement returnStatement => returnStatement.Expression is null ? new NodeCost(0, 0) : ValueCost(returnStatement.Expression),
-            GimpleAsmStatement asmStatement => new NodeCost(8, 16 + asmStatement.Inputs.Length + asmStatement.Outputs.Length),
+            GimpleAsmStatement asmStatement => AsmCost(asmStatement),
             _ => new NodeCost(1, 2),
         };
+    }
+
+    // Each template line or statement separator adds an instruction, asm inline asks to count as one, and the cap keeps sums from overflowing
+    private static NodeCost AsmCost(GimpleAsmStatement asmStatement)
+    {
+        var count = 0;
+        if (!asmStatement.IsInline && asmStatement.Text.Length != 0)
+        {
+            count = 1;
+            foreach (char c in asmStatement.Text)
+            {
+                if (c is '\n' or ';')
+                    count++;
+            }
+        }
+
+        count = Math.Clamp(count, 1, 1000);
+        return new NodeCost(count, count);
     }
 
     private static NodeCost AssignCost(GimpleAssignStatement assign, HashSet<Symbol> locals)
@@ -1262,6 +1422,7 @@ public static class Inliner
         public bool HasControlFlowProblems { get; }
         public bool CanReturn { get; }
         public bool MarksNoReturn { get; }
+        public ImmutableArray<FunctionSymbol> Callees { get; }
 
         public FunctionAnalysis(
             int estimatedSize,
@@ -1270,7 +1431,8 @@ public static class Inliner
             bool hasAsmGoto,
             bool hasControlFlowProblems,
             bool canReturn,
-            bool marksNoReturn)
+            bool marksNoReturn,
+            ImmutableArray<FunctionSymbol> callees)
         {
             EstimatedSize = estimatedSize;
             InlineCost = inlineCost;
@@ -1279,6 +1441,7 @@ public static class Inliner
             HasControlFlowProblems = hasControlFlowProblems;
             CanReturn = canReturn;
             MarksNoReturn = marksNoReturn;
+            Callees = callees;
         }
     }
 

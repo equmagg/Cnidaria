@@ -261,32 +261,6 @@ internal static class AssertionPropagation
         }
 
         private GimpleFunctionAnnotations Rebuild()
-        {
-            var blocks = ImmutableArray.CreateBuilder<GimpleBlockAnnotations>(_function.Blocks.Length);
-            var uses = ImmutableArray.CreateBuilder<GimpleUse>();
-            foreach (var block in _function.Blocks)
-            {
-                var statements = ImmutableArray.CreateBuilder<GimpleStatementAnnotations>(block.Statements.Length);
-                foreach (var instruction in block.Statements)
-                {
-                    var rewritten = _replacements.TryGetValue(instruction, out var replacement) ? replacement : instruction;
-                    statements.Add(rewritten);
-                    uses.AddRange(rewritten.Uses);
-                }
-                blocks.Add(new GimpleBlockAnnotations(block.ControlFlowBlock, block.Phis, statements.MoveToImmutable()));
-            }
-
-            var definitions = ImmutableArray.CreateBuilder<GimpleDefinition>(_function.Definitions.Length);
-            foreach (var definition in _function.Definitions)
-                definitions.Add(_redefinitions.TryGetValue(definition, out var redefined) ? redefined : definition);
-
-            var undefined = new Dictionary<GimpleVariable, GimpleName>();
-            foreach (var variable in _function.Variables)
-                undefined.Add(variable, _function.GetUndefinedName(variable));
-
-            return new GimpleFunctionAnnotations(_function.ControlFlowFunction, _function.MemoryVariable, _function.Variables,
-                blocks.ToImmutable(), definitions.ToImmutable(), uses.ToImmutable(), _function.Problems, undefined,
-                _valueNumberingOptions, _function.Target);
-        }
+            => SsaRewriting.Replace(_function, _replacements, _redefinitions, _valueNumberingOptions);
     }
 }

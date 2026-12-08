@@ -768,6 +768,24 @@ void perror(const char* text)
 
 void __printf(const char* text);
 
+// The host decodes every chunk on its own, so a code point that a chunk or call would split waits here
+static char __printf_carry[3];
+static int __printf_carry_length;
+
+static int __printf_unfinished_length(const char* text, int length)
+{
+    int back = 0;
+    int lead;
+    int needed;
+    while (back < 3 && back < length && ((unsigned char)text[length - 1 - back] & 0xc0) == 0x80)
+        back = back + 1;
+    if (back == length)
+        return 0;
+    lead = (unsigned char)text[length - 1 - back];
+    needed = lead >= 0xf5 || lead < 0xc2 ? 1 : lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
+    return back + 1 < needed ? back + 1 : 0;
+}
+
 #endif
 
 #define __PRINTF_LEN_NONE 0
@@ -797,17 +815,26 @@ typedef struct __printf_sink
 
 static void __printf_flush(__printf_sink* sink)
 {
+#if defined(__CNIDARIA_FILES)
     if (sink->pending == 0)
         return;
-
-#if defined(__CNIDARIA_FILES)
     __file_write_bytes((FILE*)sink->stream, sink->chunk, (size_t)sink->pending);
-#else
-    sink->chunk[sink->pending] = 0;
-    __printf(sink->chunk);
-#endif
-
     sink->pending = 0;
+#else
+    int held = __printf_unfinished_length(sink->chunk, sink->pending);
+    int ready = sink->pending - held;
+    int index;
+    char first;
+    if (ready == 0)
+        return;
+    first = sink->chunk[ready];
+    sink->chunk[ready] = 0;
+    __printf(sink->chunk);
+    sink->chunk[ready] = first;
+    for (index = 0; index < held; index++)
+        sink->chunk[index] = sink->chunk[ready + index];
+    sink->pending = held;
+#endif
 }
 
 static void __printf_open_stream(__printf_sink* sink, void* stream)
@@ -818,6 +845,14 @@ static void __printf_open_stream(__printf_sink* sink, void* stream)
     sink->stream = stream;
     sink->outward = 1;
     sink->pending = 0;
+#if !defined(__CNIDARIA_FILES)
+    while (sink->pending < __printf_carry_length)
+    {
+        sink->chunk[sink->pending] = __printf_carry[sink->pending];
+        sink->pending = sink->pending + 1;
+    }
+    __printf_carry_length = 0;
+#endif
 }
 
 static void __printf_open_buffer(__printf_sink* sink, char* buffer, size_t limit)
@@ -833,7 +868,16 @@ static void __printf_open_buffer(__printf_sink* sink, char* buffer, size_t limit
 static int __printf_close(__printf_sink* sink)
 {
     if (sink->outward != 0)
+    {
         __printf_flush(sink);
+#if !defined(__CNIDARIA_FILES)
+        while (__printf_carry_length < sink->pending)
+        {
+            __printf_carry[__printf_carry_length] = sink->chunk[__printf_carry_length];
+            __printf_carry_length = __printf_carry_length + 1;
+        }
+#endif
+    }
     else if (sink->buffer != (char*)0 && sink->limit != 0)
         sink->buffer[sink->produced < sink->limit - 1 ? sink->produced : sink->limit - 1] = 0;
 

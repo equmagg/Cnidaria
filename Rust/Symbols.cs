@@ -6,11 +6,13 @@ using System.Linq;
 
 namespace Cnidaria.Rust;
 
-public enum SymbolKind : byte { Module, NamedType, TypeParameter, TypeAlias, Function, Field, Variant, Parameter, Local, Constant, Static, Lifetime, Label, Import, Macro, Trait, AssociatedType, Impl }
+public enum SymbolKind : byte { Module, NamedType, TypeParameter, TypeAlias, Function, Field, Variant, Parameter, Local, Constant, Static, Lifetime, Label, Import, Macro, Trait, AssociatedType, Impl, Closure }
 public enum SymbolNamespace : byte { Type, Value, Lifetime, Label, Macro }
-public enum TypeKind : byte { Error, Never, Unit, Boolean, Character, Integer, Float, String, Tuple, Array, Slice, Reference, Pointer, Function, Struct, Enum, TypeParameter, Inference, Range, Projection }
+public enum TypeKind : byte { Error, Never, Unit, Boolean, Character, Integer, Float, String, Tuple, Array, Slice, Reference, Pointer, Function, Struct, Enum, TypeParameter, Inference, Range, Projection, Closure }
 public enum AggregateShape : byte { Unit, Tuple, Named }
 public enum RangeKind : byte { Exclusive, Inclusive, From, To, ToInclusive, Full }
+public enum ClosureKind : byte { Fn, FnMut, FnOnce }
+public enum CaptureMode : byte { Value, Reference, MutableReference, UniqueReborrow }
 
 ///<summary>Represents a declaration with stable identity within a compilation</summary>
 public abstract class Symbol
@@ -20,7 +22,7 @@ public abstract class Symbol
     public Symbol? ContainingSymbol { get; }
     public SyntaxNode? Declaration { get; }
     public SyntaxTree? SyntaxTree { get; }
-    public ModuleSymbol? DeclaringModule => this is ModuleSymbol module ? module.Parent : ContainingSymbol as ModuleSymbol ?? ContainingSymbol?.DeclaringModule;
+    public ModuleSymbol? DeclaringModule => ModuleSymbol.Named(this is ModuleSymbol module ? module.Parent : ContainingSymbol as ModuleSymbol ?? ContainingSymbol?.DeclaringModule);
     public bool IsPublic { get; internal set; }
     public ModuleSymbol? AccessibleWithin { get; internal set; }
     public string QualifiedName => ContainingSymbol is null ? Name : ContainingSymbol.QualifiedName + "::" + Name;
@@ -35,6 +37,13 @@ public sealed class ModuleSymbol : Symbol
     public ModuleSymbol? Parent => ContainingSymbol as ModuleSymbol;
     public ImmutableArray<Symbol> Members => _members.ToImmutableArray();
     internal BindingScope Scope { get; }
+    // Block items live here; paths and privacy see the enclosing named module
+    public bool IsAnonymous { get; init; }
+    internal static ModuleSymbol? Named(ModuleSymbol? module)
+    {
+        while (module is ModuleSymbol { IsAnonymous: true }) module = module.Parent;
+        return module;
+    }
     internal ModuleSymbol(string name, ModuleSymbol? parent, SyntaxNode syntax, SyntaxTree tree, BindingScope? prelude)
         : base(SymbolKind.Module, name, parent, syntax, tree) => Scope = new BindingScope(prelude, this, tree, syntax.Span);
     internal void Add(Symbol symbol) => _members.Add(symbol);
@@ -99,6 +108,7 @@ public sealed class AggregateSymbol : Symbol
     public new ItemSyntax Declaration { get; }
     public TypeKind TypeKind { get; }
     public AggregateShape Shape { get; }
+    public bool IsUnion { get; init; }
     public ImmutableArray<TypeParameterSymbol> TypeParameters { get; internal set; } = [];
     public ImmutableArray<LifetimeSymbol> LifetimeParameters { get; internal set; } = [];
     public ImmutableArray<FieldSymbol> Fields { get; internal set; } = [];
@@ -121,6 +131,7 @@ public sealed class TraitSymbol : Symbol
     public ImmutableArray<LifetimeSymbol> LifetimeParameters { get; internal set; } = [];
     public ImmutableArray<FunctionSymbol> Methods { get; internal set; } = [];
     public ImmutableArray<AssociatedTypeSymbol> AssociatedTypes { get; internal set; } = [];
+    public ImmutableArray<GlobalSymbol> Constants { get; internal set; } = [];
     internal ImmutableArray<Predicate> Predicates { get; set; } = [];
     internal BindingScope Scope { get; }
     internal int SignatureState;
@@ -149,6 +160,7 @@ public sealed class ImplSymbol : Symbol
     public ImmutableArray<LifetimeSymbol> LifetimeParameters { get; internal set; } = [];
     public TypeSymbol SelfType { get; internal set; }
     public ImmutableArray<FunctionSymbol> Methods { get; internal set; } = [];
+    public ImmutableArray<GlobalSymbol> Constants { get; internal set; } = [];
     internal TraitReference? Trait { get; set; }
     internal ImmutableArray<Predicate> Predicates { get; set; } = [];
     internal Dictionary<AssociatedTypeSymbol, TypeSymbol> AssociatedTypes { get; } = new();
@@ -212,6 +224,39 @@ public sealed class FunctionTypeSymbol : TypeSymbol
     { ParameterTypes = parameters; ReturnType = result; IsUnsafe = isUnsafe; Abi = abi; }
 }
 
+public sealed class ClosureSymbol : Symbol
+{
+    public new ClosureExpressionSyntax Declaration { get; }
+    public FunctionSymbol Function { get; }
+    public ImmutableArray<TypeSymbol> ParameterTypes { get; internal set; } = [];
+    public TypeSymbol ReturnType { get; internal set; }
+    public ImmutableArray<VariableSymbol> Captures { get; internal set; } = [];
+    public ImmutableArray<CaptureMode> CaptureModes { get; internal set; } = [];
+    public ClosureKind ClosureKind { get; internal set; }
+    public ClosureTypeSymbol Type { get; }
+    internal ClosureSymbol(int ordinal, FunctionSymbol function, ClosureExpressionSyntax syntax, SyntaxTree tree, TypeSymbol returnType)
+        : base(SymbolKind.Closure, "{closure#" + ordinal.ToString(CultureInfo.InvariantCulture) + "}", function, syntax, tree)
+    {
+        Declaration = syntax; Function = function; ReturnType = returnType;
+        Type = new ClosureTypeSymbol(this, function.AllTypeParameters.Select(p => p.Type).ToImmutableArray());
+    }
+    internal TypeSymbol CaptureType(int index) => CaptureModes[index] switch
+    {
+        CaptureMode.Reference => new IndirectTypeSymbol(TypeKind.Reference, Captures[index].Type, false),
+        CaptureMode.MutableReference => new IndirectTypeSymbol(TypeKind.Reference, Captures[index].Type, true),
+        _ => Captures[index].Type
+    };
+}
+
+public sealed class ClosureTypeSymbol : TypeSymbol
+{
+    public ClosureSymbol Closure { get; }
+    public ImmutableArray<TypeSymbol> TypeArguments { get; }
+    public override TypeKind Kind => TypeKind.Closure;
+    public override string Name => Closure.QualifiedName + (TypeArguments.IsEmpty ? "" : "<" + string.Join(", ", TypeArguments) + ">");
+    internal ClosureTypeSymbol(ClosureSymbol closure, ImmutableArray<TypeSymbol> arguments) { Closure = closure; TypeArguments = arguments; }
+}
+
 ///<summary>An associated type of a trait applied to a self type, such as &lt;T as Iterator&gt;::Item, that normalization could not replace</summary>
 public sealed class ProjectionTypeSymbol : TypeSymbol
 {
@@ -244,6 +289,7 @@ public sealed class FunctionSymbol : Symbol
     public bool IsExtern { get; internal set; }
     public bool IsForeign { get; internal set; }
     public bool IsIntrinsic { get; internal set; }
+    public bool IsConst { get; internal set; }
     public string? ExternalName { get; internal set; }
     public string Abi { get; internal set; } = "Rust";
     public bool HasSelfParameter => !Parameters.IsEmpty && Parameters[0].IsSelf;
@@ -288,10 +334,14 @@ public sealed class GlobalSymbol : VariableSymbol
 {
     public new ItemSyntax Declaration { get; }
     public ConstantValue ConstantValue { get; internal set; }
+    public bool CallsConstFunctions { get; internal set; }
     internal int BindingState;
     internal BindingScope Scope { get; }
     internal GlobalSymbol(string name, bool isStatic, ModuleSymbol module, ItemSyntax syntax, SyntaxTree tree, TypeSymbol error, bool mutable)
-        : base(isStatic ? SymbolKind.Static : SymbolKind.Constant, name, module, syntax, tree, error, mutable) { Declaration = syntax; Scope = module.Scope; }
+        : this(name, isStatic, module, syntax, tree, error, mutable, module.Scope) { }
+    internal GlobalSymbol(string name, bool isStatic, Symbol owner, ItemSyntax syntax, SyntaxTree tree, TypeSymbol error, bool mutable, BindingScope scope)
+        : base(isStatic ? SymbolKind.Static : SymbolKind.Constant, name, owner, syntax, tree, error, mutable) { Declaration = syntax; Scope = scope; }
+    public bool IsAssociated => ContainingSymbol is TraitSymbol or ImplSymbol;
 }
 
 public sealed class FieldSymbol : VariableSymbol
@@ -447,9 +497,15 @@ internal sealed class TypeSystem
             IndirectTypeSymbol r => new IndirectTypeSymbol(r.Kind, Substitute(r.ElementType, substitution), r.IsMutable, r.Lifetime),
             FunctionTypeSymbol f => new FunctionTypeSymbol(f.ParameterTypes.Select(t => Substitute(t, substitution)).ToImmutableArray(), Substitute(f.ReturnType, substitution), f.IsUnsafe, f.Abi),
             ProjectionTypeSymbol p => new ProjectionTypeSymbol(p.Item, Substitute(p.SelfType, substitution), p.TraitArguments.Select(t => Substitute(t, substitution)).ToImmutableArray()),
+            ClosureTypeSymbol c => new ClosureTypeSymbol(c.Closure, c.TypeArguments.Select(t => Substitute(t, substitution)).ToImmutableArray()),
             _ => type
         };
     }
+    internal static Dictionary<TypeParameterSymbol, TypeSymbol> Substitution(ClosureTypeSymbol closure)
+        => closure.Closure.Function.AllTypeParameters.Zip(closure.TypeArguments).ToDictionary(p => p.First, p => p.Second);
+    internal TypeSymbol CaptureType(ClosureTypeSymbol closure, int index) => Substitute(closure.Closure.CaptureType(index), Substitution(closure));
+    internal ImmutableArray<TypeSymbol> CaptureTypes(ClosureTypeSymbol closure)
+        => Enumerable.Range(0, closure.Closure.Captures.Length).Select(i => CaptureType(closure, i)).ToImmutableArray();
     internal TraitReference Substitute(TraitReference reference, IReadOnlyDictionary<TypeParameterSymbol, TypeSymbol> substitution)
         => new(reference.Trait, Substitute(reference.Self, substitution), reference.Arguments.Select(t => Substitute(t, substitution)).ToImmutableArray());
     internal Predicate Substitute(Predicate predicate, IReadOnlyDictionary<TypeParameterSymbol, TypeSymbol> substitution) => predicate switch
@@ -474,6 +530,7 @@ internal sealed class TypeSystem
             (IndirectTypeSymbol a, IndirectTypeSymbol b) => a.IsMutable == b.IsMutable && Same(a.ElementType, b.ElementType),
             (FunctionTypeSymbol a, FunctionTypeSymbol b) => a.IsUnsafe == b.IsUnsafe && a.Abi == b.Abi && SameList(a.ParameterTypes, b.ParameterTypes) && Same(a.ReturnType, b.ReturnType),
             (ProjectionTypeSymbol a, ProjectionTypeSymbol b) => ReferenceEquals(a.Item, b.Item) && Same(a.SelfType, b.SelfType) && SameList(a.TraitArguments, b.TraitArguments),
+            (ClosureTypeSymbol a, ClosureTypeSymbol b) => ReferenceEquals(a.Closure, b.Closure) && SameList(a.TypeArguments, b.TypeArguments),
             _ => false
         };
     }

@@ -106,6 +106,7 @@ public sealed class RegisterBytecodeProgram
         }
 
         RegisterCStringWriteInternalCall(runtimeTypes, printfMethodId);
+        RegisterHeapMapInternalCall(runtimeTypes);
     }
 
     private static void SplitTypeFullName(string full, out string ns, out string name)
@@ -139,6 +140,16 @@ public sealed class RegisterBytecodeProgram
         var byteType = GetRuntimePrimitive(runtimeTypes, BuiltinTypeKind.UnsignedChar);
         var bytePointer = runtimeTypes.GetPointerType(byteType);
         runtimeTypes.RegisterSyntheticStaticMethod(console, "_Write", voidType, new[] { bytePointer }, InternalCallImplFlag, methodId);
+    }
+
+    private static void RegisterHeapMapInternalCall(RuntimeTypeSystem runtimeTypes)
+    {
+        if (TryGetMethod(runtimeTypes, RegisterBytecodeCodeGenerator.HeapMapMethodId, out _))
+            return;
+
+        var marshal = runtimeTypes.RegisterSyntheticType("std", "System.Runtime.InteropServices", "Marshal", RuntimeTypeKind.Class);
+        var bytePointer = runtimeTypes.GetPointerType(GetRuntimePrimitive(runtimeTypes, BuiltinTypeKind.UnsignedChar));
+        runtimeTypes.RegisterSyntheticStaticMethod(marshal, "_TryAllocHGlobal", bytePointer, new[] { bytePointer }, InternalCallImplFlag, RegisterBytecodeCodeGenerator.HeapMapMethodId);
     }
 
     private static RuntimeType MapRuntimeType(RuntimeTypeSystem runtimeTypes, QualifiedType type, TargetInfo target)
@@ -253,6 +264,7 @@ public sealed class RegisterBytecodeCodeGenerator
 {
     public const int FirstCMethodId = 10_000_000;
     public const int PrintfMethodId = RegisterBytecodeLinker.CStringWriteMethodId;
+    public const int HeapMapMethodId = RegisterBytecodeLinker.CHeapMapMethodId;
 
     private static readonly MachineRegister Sp = MachineRegister.X2;
     private static readonly MachineRegister GpScratch0 = MachineRegister.X5;
@@ -456,7 +468,7 @@ public sealed class RegisterBytecodeCodeGenerator
     private static bool IsIntrinsicCallee(FunctionSymbol function)
         => function.IntrinsicKind == RuntimeIntrinsicKind.BuiltinVaStart
            || function.IntrinsicKind == RuntimeIntrinsicKind.CStringWrite
-           || function.IntrinsicKind is RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore
+           || function.IntrinsicKind is RuntimeIntrinsicKind.HeapMap or RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore
            || function.Name == StandardHeaders.PrintfIntrinsicName;
 
     private int ResolveEntryMethodId(string entryFunctionName)
@@ -486,6 +498,7 @@ public sealed class RegisterBytecodeCodeGenerator
             _runtimeMethodsById[methodId] = _runtimeTypes.GetMethodById(methodId);
 
         _runtimeMethodsById[PrintfMethodId] = _runtimeTypes.GetMethodById(PrintfMethodId);
+        _runtimeMethodsById[HeapMapMethodId] = _runtimeTypes.GetMethodById(HeapMapMethodId);
     }
 
     private void CreateMethodEntryLabels()
@@ -582,7 +595,7 @@ public sealed class RegisterBytecodeCodeGenerator
                     groups.Add(key, declarations);
                     order.Add(key);
                 }
-                declarations.Add(new GlobalDeclaration(global));
+                declarations.Add(new GlobalDeclaration(global, unitIndex));
             }
         }
 
@@ -645,7 +658,7 @@ public sealed class RegisterBytecodeCodeGenerator
                     writableGlobalData.AddRange(bytes);
                     storage = GlobalStorage.Writable(offset);
                     foreach (var fixup in _pendingPointerFixups)
-                        _globalPointerFixups.Add(fixup.Rebase(offset));
+                        _globalPointerFixups.Add(fixup.Rebase(offset, definition.Value.UnitIndex));
                 }
 
                 if (key.UnitIndex >= 0)
@@ -677,13 +690,15 @@ public sealed class RegisterBytecodeCodeGenerator
         public Symbol? Target { get; }
         public string? Text { get; }
         public long Addend { get; }
+        public int UnitIndex { get; }
 
-        private GlobalPointerFixup(int byteOffset, Symbol? target, string? text, long addend)
+        private GlobalPointerFixup(int byteOffset, Symbol? target, string? text, long addend, int unitIndex = -1)
         {
             ByteOffset = byteOffset;
             Target = target;
             Text = text;
             Addend = addend;
+            UnitIndex = unitIndex;
         }
 
         public static GlobalPointerFixup ForSymbol(int byteOffset, Symbol target, long addend)
@@ -692,8 +707,8 @@ public sealed class RegisterBytecodeCodeGenerator
         public static GlobalPointerFixup ForText(int byteOffset, string text)
             => new GlobalPointerFixup(byteOffset, null, text, 0);
 
-        public GlobalPointerFixup Rebase(int regionOffset)
-            => new GlobalPointerFixup(checked(ByteOffset + regionOffset), Target, Text, Addend);
+        public GlobalPointerFixup Rebase(int regionOffset, int unitIndex)
+            => new GlobalPointerFixup(checked(ByteOffset + regionOffset), Target, Text, Addend, unitIndex);
     }
 
     private static bool IsReadOnlyGlobal(LirGlobal global)
@@ -979,10 +994,12 @@ public sealed class RegisterBytecodeCodeGenerator
     private readonly struct GlobalDeclaration
     {
         public LirGlobal Global { get; }
+        public int UnitIndex { get; }
 
-        public GlobalDeclaration(LirGlobal global)
+        public GlobalDeclaration(LirGlobal global, int unitIndex)
         {
             Global = global ?? throw new ArgumentNullException(nameof(global));
+            UnitIndex = unitIndex;
         }
     }
 
@@ -1044,7 +1061,6 @@ public sealed class RegisterBytecodeCodeGenerator
         private readonly Dictionary<LirBlock, LirBlock?> _nextBlocks;
         private readonly IReadOnlyDictionary<LirBlock, LirBlock> _jumpOnlyBlocks;
         private readonly Assembler _asm;
-        private ParameterState _parameters = new ParameterState();
         private LirBlock? _currentBlock;
 
         public FunctionEmissionContext(
@@ -1063,14 +1079,6 @@ public sealed class RegisterBytecodeCodeGenerator
             _jumpOnlyBlocks = jumpOnlyBlocks;
             _asm = owner._assembler;
             _nextBlocks = BuildNextBlockMap(function, jumpOnlyBlocks);
-
-            var returnType = function.Symbol?.FunctionType?.ReturnType ?? TypeCatalog.Instance.Builtin(BuiltinTypeKind.Void);
-            if (CAbi.RequiresHiddenReturnBuffer(owner._target, returnType))
-            {
-                var cursor = new AbiCursor();
-                _ = CAbi.AssignHiddenReturnBufferLocation(owner._target, ref cursor, owner._allocationOptions.StackArgumentSlotSize);
-                SyncParameterState(cursor);
-            }
         }
 
         private static Dictionary<LirBlock, LirBlock?> BuildNextBlockMap(LirFunction function, IReadOnlyDictionary<LirBlock, LirBlock> jumpOnlyBlocks)
@@ -1145,12 +1153,13 @@ public sealed class RegisterBytecodeCodeGenerator
         // The template carries zeros where an address belongs, and the address only exists now
         private void EmitGlobalPointerFixups()
         {
+            // Internal names belong to the initializer's translation unit, not the startup function's
             foreach (var fixup in _owner._globalPointerFixups)
             {
                 if (fixup.Text is not null)
                     LoadCStringLiteral(fixup.Text, GpScratch0);
-                else if (fixup.Target is null || !TryMaterializeStaticSymbolAddress(fixup.Target, GpScratch0) &&
-                         !(fixup.Target is FunctionSymbol function && TryMaterializeFunctionPointer(function, GpScratch0)))
+                else if (fixup.Target is null || !TryMaterializeStaticSymbolAddress(fixup.Target, GpScratch0, fixup.UnitIndex) &&
+                         !(fixup.Target is FunctionSymbol function && TryMaterializeFunctionPointer(function, GpScratch0, fixup.UnitIndex)))
                     throw new NotSupportedException($"Global initializer refers to '{fixup.Target?.Name}', which has no static address.");
 
                 if (fixup.Addend != 0)
@@ -1346,7 +1355,7 @@ public sealed class RegisterBytecodeCodeGenerator
 
             var type = instruction.Result.Type;
             var value = CAbi.ClassifyValue(_owner._target, type, isReturn: false, isVariadicUnnamedArgument: false);
-            var cursor = ToAbiCursor(_parameters);
+            var cursor = GetParameterCursor(instruction);
             var placement = CAbi.PlaceArgument(value, ref cursor, _owner._allocationOptions.StackArgumentSlotSize);
             value = placement.Value;
 
@@ -1372,7 +1381,6 @@ public sealed class RegisterBytecodeCodeGenerator
                     }
                 }
 
-                SyncParameterState(cursor);
                 return;
             }
 
@@ -1382,7 +1390,6 @@ public sealed class RegisterBytecodeCodeGenerator
                 var destinationAddress = MaterializeVirtualRegisterStorageAddress(instruction.Result, GpScratch0);
                 MaterializeIncomingStackAddress(loc.StackByteOffset(_owner._allocationOptions.StackArgumentSlotSize), GpScratch1);
                 EmitRaw(Op.CpBlk, destinationAddress, GpScratch1, MachineRegister.Invalid, imm: value.Size);
-                SyncParameterState(cursor);
                 return;
             }
 
@@ -1401,16 +1408,14 @@ public sealed class RegisterBytecodeCodeGenerator
                 throw Unsupported(instruction, "Invalid scalar parameter ABI location.");
             }
 
-            SyncParameterState(cursor);
             StoreWritableRegisterIfSpilled(instruction.Result, destination);
         }
 
-        // Every segment starts from the cursor before the parameter, and the last one moves it past
         private void EmitParameterSegment(LirInstruction instruction, int segment)
         {
             var parameter = _function.Symbol!.FunctionType!.Parameters.First(parameter => parameter.Name == instruction.Operator);
             var value = CAbi.ClassifyValue(_owner._target, parameter.Type, isReturn: false, isVariadicUnnamedArgument: false);
-            var cursor = ToAbiCursor(_parameters);
+            var cursor = GetParameterCursor(instruction);
             var location = CAbi.AssignParameterSegmentLocation(value, segment, ref cursor, _owner._allocationOptions.StackArgumentSlotSize);
             var partType = instruction.Result!.Type;
             var destination = GetWritableRegister(instruction.Result, GpScratch0, FpScratch0);
@@ -1421,8 +1426,6 @@ public sealed class RegisterBytecodeCodeGenerator
                     MachineRegister.Invalid, MemoryBase.ThreadPointer, AlignmentOf(partType));
             else
                 throw Unsupported(instruction, "Invalid parameter segment ABI location.");
-            if (value.PassingKind != AbiPassingKind.MultiRegister || segment == value.Segments.Length - 1)
-                SyncParameterState(cursor);
             StoreWritableRegisterIfSpilled(instruction.Result, destination);
         }
 
@@ -1896,7 +1899,7 @@ public sealed class RegisterBytecodeCodeGenerator
                     return;
                 }
 
-                var isHostExtern = _owner._hostExternMethodIds.Contains(methodId);
+                var isHostExtern = methodId == HeapMapMethodId || _owner._hostExternMethodIds.Contains(methodId);
                 var directCallFlags = BuildCallFlags(instruction);
                 MarshalCallArguments(instruction, startOperand: 1);
                 PrepareVariadicCall(instruction);
@@ -2625,7 +2628,7 @@ public sealed class RegisterBytecodeCodeGenerator
                    TryGetCallableMethodId(function, out methodId, out isPrintf);
         }
 
-        private bool TryGetCallableMethodId(FunctionSymbol function, out int methodId, out bool isPrintf)
+        private bool TryGetCallableMethodId(FunctionSymbol function, out int methodId, out bool isPrintf, int? unitIndex = null)
         {
             methodId = 0;
             isPrintf = false;
@@ -2641,15 +2644,21 @@ public sealed class RegisterBytecodeCodeGenerator
                 return true;
             }
 
-            return _owner.TryGetMethodId(function, _unitIndex, out methodId)
+            if (function.IntrinsicKind == RuntimeIntrinsicKind.HeapMap)
+            {
+                methodId = HeapMapMethodId;
+                return true;
+            }
+
+            return _owner.TryGetMethodId(function, unitIndex ?? _unitIndex, out methodId)
                    || _owner._hostExternMethodIdsByName.TryGetValue(function.Name, out methodId);
         }
 
-        private bool TryMaterializeFunctionPointer(FunctionSymbol function, MachineRegister destination)
+        private bool TryMaterializeFunctionPointer(FunctionSymbol function, MachineRegister destination, int? unitIndex = null)
         {
-            if (!TryGetCallableMethodId(function, out var methodId, out var isPrintf))
+            if (!TryGetCallableMethodId(function, out var methodId, out var isPrintf, unitIndex))
                 return false;
-            if (isPrintf || _owner._hostExternMethodIds.Contains(methodId))
+            if (isPrintf || methodId == HeapMapMethodId || _owner._hostExternMethodIds.Contains(methodId))
                 return false;
 
             var pc = _owner._target.PointerSize == 4
@@ -3055,16 +3064,23 @@ public sealed class RegisterBytecodeCodeGenerator
             }
         }
 
-        private static AbiCursor ToAbiCursor(ParameterState state)
-            => new AbiCursor { Integer = state.Integer, Float = state.Float, Stack = state.Stack };
-
-        private void SyncParameterState(AbiCursor cursor)
+        private AbiCursor GetParameterCursor(LirInstruction instruction)
         {
-            _parameters.Integer = cursor.Integer;
-            _parameters.Float = cursor.Float;
-            _parameters.Stack = cursor.Stack;
-        }
+            var functionType = _function.Symbol?.FunctionType ?? throw Unsupported(instruction, "Parameter instruction requires function type.");
+            var cursor = new AbiCursor();
+            if (_allocation.Frame.HasHiddenReturnBuffer)
+                _ = CAbi.AssignHiddenReturnBufferLocation(_owner._target, ref cursor, _owner._allocationOptions.StackArgumentSlotSize);
 
+            foreach (var parameter in functionType.Parameters)
+            {
+                if (parameter.Name == instruction.Operator)
+                    return cursor;
+
+                var value = CAbi.ClassifyValue(_owner._target, parameter.Type, isReturn: false, isVariadicUnnamedArgument: false);
+                _ = CAbi.AssignArgumentLocations(value, ref cursor, _owner._allocationOptions.StackArgumentSlotSize);
+            }
+            throw Unsupported(instruction, "Cannot map parameter to function signature.");
+        }
 
         private void EmitImmediate(MachineRegister destination, object? value, QualifiedType type)
         {
@@ -3126,9 +3142,9 @@ public sealed class RegisterBytecodeCodeGenerator
             EmitRaw(_owner._entryFunctionName is null ? Op.GlobalData : Op.StaticData, destination, MachineRegister.Invalid, MachineRegister.Invalid, imm: packed);
         }
 
-        private bool TryMaterializeStaticSymbolAddress(Symbol symbol, MachineRegister destination)
+        private bool TryMaterializeStaticSymbolAddress(Symbol symbol, MachineRegister destination, int? unitIndex = null)
         {
-            if (_owner.TryGetGlobalStorage(symbol, _unitIndex, out var storage))
+            if (_owner.TryGetGlobalStorage(symbol, unitIndex ?? _unitIndex, out var storage))
             {
                 if (storage.IsWritable)
                     EmitI64Imm(Op.I64AddImm, destination, MachineRegisters.GlobalPointer, storage.WritableOffset);
@@ -3770,13 +3786,6 @@ public sealed class RegisterBytecodeCodeGenerator
 
             public AddressParts WithIndex(MachineRegister indexRegister, int scaleLog2)
                 => new AddressParts(BaseRegister, indexRegister, Offset, BaseKind, scaleLog2);
-        }
-
-        private struct ParameterState
-        {
-            public int Integer;
-            public int Float;
-            public int Stack;
         }
 
         private enum ValueKind

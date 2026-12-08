@@ -542,6 +542,7 @@ namespace Cnidaria.Cs
                 {
                     EmitStartup = false,
                     EntryFunctionName = InitializeSymbol,
+                    CompressInstructions = false,
                     RecordUnwindInfo = info => unwind.Add(info.Symbol, info),
                 });
             HashSet<string> collecting = TrimAnalyses.GetValue(result, Analyze).Trimmer.FindReferencingDefinitions(CollectSymbol);

@@ -1072,8 +1072,8 @@ internal static class LoopInvariantCodeMotion
                         {
                             if (!_analysis.Spend())
                                 return;
-                            if (loop.Blocks.Contains(operand.Predecessor))
-                                CountUse(operand.Value, useCounts);
+                            if (loop.Blocks.Contains(operand.Predecessor) && operand.Name is GimpleName name)
+                                CountUse(name, useCounts);
                         }
                     }
                 }
@@ -1177,7 +1177,7 @@ internal static class LoopInvariantCodeMotion
                 foreach (GimplePhiOperand operand in phi.Operands)
                 {
                     if (ReferenceEquals(operand.Predecessor, loop.Preheader))
-                        return operand.Value;
+                        return operand.Name;
                 }
             }
             return null;

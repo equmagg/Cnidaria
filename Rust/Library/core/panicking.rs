@@ -37,4 +37,34 @@ pub mod panic_const {
     pub fn panic_const_rem_overflow() -> ! {
         panic_fmt(fmt::Arguments::new_const(&["attempt to calculate the remainder with overflow"]))
     }
+
+    #[lang = "panic_const_add_overflow"]
+    pub fn panic_const_add_overflow() -> ! {
+        panic_fmt(fmt::Arguments::new_const(&["attempt to add with overflow"]))
+    }
+
+    #[lang = "panic_const_sub_overflow"]
+    pub fn panic_const_sub_overflow() -> ! {
+        panic_fmt(fmt::Arguments::new_const(&["attempt to subtract with overflow"]))
+    }
+
+    #[lang = "panic_const_mul_overflow"]
+    pub fn panic_const_mul_overflow() -> ! {
+        panic_fmt(fmt::Arguments::new_const(&["attempt to multiply with overflow"]))
+    }
+
+    #[lang = "panic_const_neg_overflow"]
+    pub fn panic_const_neg_overflow() -> ! {
+        panic_fmt(fmt::Arguments::new_const(&["attempt to negate with overflow"]))
+    }
+
+    #[lang = "panic_const_shl_overflow"]
+    pub fn panic_const_shl_overflow() -> ! {
+        panic_fmt(fmt::Arguments::new_const(&["attempt to shift left with overflow"]))
+    }
+
+    #[lang = "panic_const_shr_overflow"]
+    pub fn panic_const_shr_overflow() -> ! {
+        panic_fmt(fmt::Arguments::new_const(&["attempt to shift right with overflow"]))
+    }
 }

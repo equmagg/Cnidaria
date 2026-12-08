@@ -59,6 +59,9 @@ public abstract class RVVirtioMmioDevice
     private uint _status;
     private uint _configGeneration;
 
+    /// <summary>Counts used chains: the device writes guest RAM for a request only before handing it back</summary>
+    internal ulong Completions { get; private set; }
+
     protected RVVirtioMmioDevice(ulong baseAddress, uint deviceId, int interruptSource, int queueCount, uint queueSizeMax, ulong deviceFeatures)
     {
         if (baseAddress % RegisterWindowSize != 0)
@@ -282,6 +285,7 @@ public abstract class RVVirtioMmioDevice
     /// <summary>Hands a chain back to the driver with the number of bytes the device wrote into it</summary>
     protected void PushUsed(int queueIndex, byte[] ram, ulong ramBase, ushort head, uint written)
     {
+        Completions++;
         ref Virtqueue queue = ref _queues[queueIndex];
         if (!RVGuestMemory.TryReadU16(ram, ramBase, queue.Device + 2, out ushort usedIndex))
             return;

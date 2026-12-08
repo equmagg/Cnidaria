@@ -20,6 +20,8 @@ public sealed class RiscVCodeGeneratorOptions
     public string EntryFunctionName { get; set; } = "main";
     /// <summary>Starts the program through the C library's __libc_start_main, so returning from main runs exit</summary>
     public bool CLibraryStartup { get; set; }
+    // The managed backend lays imported runtime code out again assuming every instruction takes 4 bytes
+    internal bool CompressInstructions { get; set; } = true;
 }
 
 public sealed class RiscVCodeGenerator
@@ -113,6 +115,263 @@ public sealed class RiscVCodeGenerator
         return list.ToImmutableArray();
     }
 
+    // Counts the low bits each value has to hold right for its uses, the way extension elimination does, demand flows back through the operations whose low result bits come from the low operand bits
+    internal sealed class LowBitsDemand
+    {
+        private readonly TargetInfo _target;
+        private readonly Dictionary<LirVirtualRegister, int> _bits = new();
+        private readonly HashSet<LirVirtualRegister> _zeroExtendedLoads = new();
+
+        public LirFunction Function { get; }
+
+        public LowBitsDemand(LirFunction function, TargetInfo target)
+        {
+            Function = function;
+            _target = target;
+            int registerBits = RegisterBits;
+            for (bool changed = true; changed;)
+            {
+                changed = false;
+                for (int blockIndex = function.Blocks.Length - 1; blockIndex >= 0; blockIndex--)
+                {
+                    ImmutableArray<LirInstruction> instructions = function.Blocks[blockIndex].Instructions;
+                    for (int index = instructions.Length - 1; index >= 0; index--)
+                    {
+                        LirInstruction instruction = instructions[index];
+                        for (int i = 0; i < instruction.Operands.Length; i++)
+                        {
+                            LirOperand operand = instruction.Operands[i];
+                            changed |= operand.Kind == LirOperandKind.Register && operand.Register is LirVirtualRegister used
+                                ? Demand(used, OperandDemand(instruction, i))
+                                : DemandWhole(operand);
+                        }
+
+                        foreach (LirParallelCopy copy in instruction.ParallelCopies)
+                        {
+                            if (copy.Source.Kind == LirOperandKind.Register && copy.Source.Register is LirVirtualRegister copied)
+                            {
+                                bool sameWidth = IsPlainInteger(copied.Type) && IsPlainInteger(copy.Destination.Type) &&
+                                    _target.SizeOf(copied.Type) == _target.SizeOf(copy.Destination.Type);
+                                changed |= Demand(copied, sameWidth ? Of(copy.Destination) : registerBits);
+                            }
+                            else
+                            {
+                                changed |= DemandWhole(copy.Source);
+                            }
+                        }
+
+                        changed |= DemandWhole(instruction.Address);
+                    }
+                }
+            }
+
+            if (_target.Is64Bit)
+                FindZeroExtendedLoads();
+        }
+
+        private int RegisterBits => _target.RegisterSize * 8;
+
+        private void FindZeroExtendedLoads()
+        {
+            var uses = new Dictionary<LirVirtualRegister, int>();
+            foreach (LirBlock block in Function.Blocks)
+            {
+                foreach (LirInstruction instruction in block.Instructions)
+                    LirFunctionBuilder.CountUses(instruction, uses);
+            }
+
+            foreach (LirBlock block in Function.Blocks)
+            {
+                for (int i = 1; i < block.Instructions.Length; i++)
+                {
+                    LirInstruction load = block.Instructions[i - 1];
+                    LirInstruction conversion = block.Instructions[i];
+                    if (load is { Kind: LirInstructionKind.Load, Result: LirVirtualRegister loaded } && IsPlainInteger(loaded.Type) && !IsPointerLike(loaded.Type) &&
+                        _target.SizeOf(loaded.Type) == 4 && !GimpleTypes.IsSigned(loaded.Type, _target) && uses.GetValueOrDefault(loaded) == 1 &&
+                        conversion.Kind is LirInstructionKind.Convert or LirInstructionKind.Cast && conversion.Operands.Length == 1 &&
+                        ReferenceEquals(conversion.Operands[0].Register, loaded) && conversion.Result is LirVirtualRegister widened &&
+                        IsPlainInteger(widened.Type) && !IsPointerLike(widened.Type) && _target.SizeOf(widened.Type) == 8 && !PassesLowBits(conversion))
+                    {
+                        _zeroExtendedLoads.Add(loaded);
+                    }
+                }
+            }
+        }
+
+        public bool LoadsZeroExtended(LirInstruction load)
+            => load.Result is LirVirtualRegister loaded && _zeroExtendedLoads.Contains(loaded);
+
+        public bool ReadsZeroExtendedLoad(LirInstruction conversion)
+            => conversion.Kind is LirInstructionKind.Convert or LirInstructionKind.Cast && conversion.Operands.Length == 1 &&
+               conversion.Operands[0].Register is LirVirtualRegister source && _zeroExtendedLoads.Contains(source);
+
+        public int Of(LirVirtualRegister register)
+            => _bits.GetValueOrDefault(register);
+
+        public bool IsLowBitsOnly(LirVirtualRegister register)
+            => IsPlainInteger(register.Type) && _target.SizeOf(register.Type) * 8 < RegisterBits && Of(register) <= _target.SizeOf(register.Type) * 8;
+
+        public bool PassesLowBits(LirInstruction instruction)
+            => instruction.Kind is LirInstructionKind.Convert or LirInstructionKind.Cast && instruction.Result is LirVirtualRegister result &&
+               instruction.Operands.Length == 1 && IsPlainInteger(result.Type) && IsPlainInteger(instruction.Operands[0].Type) &&
+               result.Type.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } &&
+               Of(result) <= Math.Min(_target.SizeOf(instruction.Operands[0].Type), _target.SizeOf(result.Type)) * 8;
+
+        private bool DemandWhole(LirOperand? operand)
+        {
+            if (operand is null)
+                return false;
+            bool changed = operand.Register is LirVirtualRegister register && Demand(register, RegisterBits);
+            if (!operand.Parts.IsDefault)
+            {
+                foreach (LirOperand part in operand.Parts)
+                    changed |= DemandWhole(part);
+            }
+            return changed | DemandWhole(operand.Address);
+        }
+
+        private bool DemandWhole(LirAddress? address)
+        {
+            bool changed = false;
+            for (; address is not null; address = address.BaseAddress)
+                changed |= DemandWhole(address.BaseOperand) | DemandWhole(address.Index);
+            return changed;
+        }
+
+        private bool Demand(LirVirtualRegister register, int bits)
+        {
+            if (bits <= Of(register))
+                return false;
+            _bits[register] = bits;
+            return true;
+        }
+
+        private bool IsPlainInteger(QualifiedType type)
+            => IsIntegerLike(type) && !IsRiscVVectorType(type) && _target.SizeOf(type) <= _target.RegisterSize;
+
+        private int OperandDemand(LirInstruction instruction, int index)
+        {
+            int storedBits = NarrowStoreValueBits(instruction);
+            if (storedBits != 0 && index == 0)
+                return storedBits;
+
+            LirVirtualRegister? result = instruction.Result;
+            if (result is null || !IsPlainInteger(result.Type) || instruction.Operands.Any(operand => !IsPlainInteger(operand.Type)))
+                return RegisterBits;
+
+            int demanded = Of(result);
+            switch (instruction.Kind)
+            {
+                case LirInstructionKind.Convert:
+                case LirInstructionKind.Cast:
+                    // Narrowing extends again from the low bits of the narrower type, widening may lean on the source being extended already
+                    int resultBits = _target.SizeOf(result.Type) * 8;
+                    return PassesLowBits(instruction) ? demanded
+                        : _target.SizeOf(instruction.Operands[0].Type) * 8 > resultBits && result.Type.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } ? resultBits
+                        : RegisterBits;
+                case LirInstructionKind.Copy:
+                    return _target.SizeOf(instruction.Operands[0].Type) == _target.SizeOf(result.Type) ? demanded : RegisterBits;
+                case LirInstructionKind.Unary:
+                    return instruction.Operator switch
+                    {
+                        "+" or "~" => demanded,
+                        "-" => Math.Min(demanded, OperationBits(instruction.Operands[0].Type)),
+                        _ => RegisterBits,
+                    };
+                case LirInstructionKind.Binary when instruction.Operands.Length == 2:
+                    return BinaryOperandDemand(instruction, index, demanded);
+                default:
+                    return RegisterBits;
+            }
+        }
+
+        private int BinaryOperandDemand(LirInstruction instruction, int index, int demanded)
+        {
+            LirOperand left = instruction.Operands[0];
+            LirOperand other = instruction.Operands[1 - index];
+            switch (instruction.Operator)
+            {
+                case "+":
+                case "-":
+                case "*":
+                    int wordBits = Math.Min(OperationBits(left.Type), OperationBits(instruction.Operands[1].Type));
+                    return Math.Min(demanded, wordBits);
+                case "|":
+                case "^":
+                    return demanded;
+                case "&":
+                    if (!IsIntegerImmediate(other))
+                        return demanded;
+                    ulong mask = ImmediateBits(other) & (demanded >= 64 ? ulong.MaxValue : (1UL << demanded) - 1);
+                    return 64 - BitOperations.LeadingZeroCount(mask);
+                case "<<" when index == 0:
+                    return IsIntegerImmediate(other)
+                        ? Math.Max(0, Math.Min(demanded, OperationBits(left.Type)) - ShiftAmount(other, left.Type))
+                        : Math.Min(demanded, OperationBits(left.Type));
+                case ">>" when index == 0:
+                    return IsIntegerImmediate(other)
+                        ? Math.Min(OperationBits(left.Type), demanded + ShiftAmount(other, left.Type))
+                        : OperationBits(left.Type);
+                default:
+                    return RegisterBits;
+            }
+        }
+
+        // The *w forms read the low word only
+        private int OperationBits(QualifiedType type)
+            => _target.RegisterSize == 8 && _target.SizeOf(type) <= 4 ? 32 : RegisterBits;
+
+        private int ShiftAmount(LirOperand amount, QualifiedType shifted)
+            => (int)(ImmediateBits(amount) & (ulong)(OperationBits(shifted) - 1));
+
+        private static bool IsIntegerImmediate(LirOperand operand)
+            => operand.Kind == LirOperandKind.Immediate && operand.Immediate is not string && !IsFloatType(operand.Type);
+
+        private ulong ImmediateBits(LirOperand operand)
+        {
+            ulong raw = unchecked((ulong)ConvertIntegerConstant(operand.Immediate));
+            int typeBits = _target.SizeOf(operand.Type) * 8;
+            if (typeBits is <= 0 or >= 64)
+                return raw;
+            ulong typeMask = (1UL << typeBits) - 1;
+            raw &= typeMask;
+            return GimpleTypes.IsSigned(operand.Type, _target) && (raw >> (typeBits - 1) & 1) != 0 ? raw | ~typeMask : raw;
+        }
+
+        // The width a store or an fmv keeps of its first operand, or zero when the instruction reads it whole
+        private int NarrowStoreValueBits(LirInstruction instruction)
+        {
+            if (instruction.Operands.Length == 0 || instruction.Operands[0].Register is not LirVirtualRegister value || !IsPlainInteger(value.Type))
+                return 0;
+
+            int bits;
+            if (instruction.Kind == LirInstructionKind.Store && instruction.Address is not null && IsPlainInteger(instruction.Address.ElementType))
+                bits = _target.SizeOf(instruction.Address.ElementType) * 8;
+            else if (instruction.Kind == LirInstructionKind.Cast && instruction.Result is LirVirtualRegister result && IsFloatType(result.Type) &&
+                     CAbi.UsesHardwareFloatingRegister(_target, result.Type, isVariadicUnnamedArgument: false) &&
+                     _target.SizeOf(result.Type) == _target.SizeOf(value.Type))
+                bits = _target.SizeOf(result.Type) * 8;
+            else
+                return 0;
+            return bits > 0 && bits <= _target.SizeOf(value.Type) * 8 ? bits : 0;
+        }
+    }
+
+    internal enum OperandFusion
+    {
+        None,
+        BitSet,
+        BitInvert,
+        BitTest,
+        BitExtract,
+        AndNot,
+        OrNot,
+        XorNot,
+        ZeroExtendedShift,
+        ZeroExtendedAdd,
+        ZeroExtendedIndex,
+    }
+
     /// <summary>Says from its shape alone which scratch registers an instruction's code works in, following the emission routines</summary>
     internal sealed class ScratchNeeds : IScratchNeeds
     {
@@ -128,8 +387,19 @@ public sealed class RiscVCodeGenerator
             _hasB = hasB;
         }
 
+        private LowBitsDemand? _lowBits;
+
         // Room to park two general and two floating registers, one 16-byte slot each
         public int BorrowAreaSize => 64;
+
+        public LowBitsDemand LowBitsFor(LirFunction function)
+            => _lowBits is LowBitsDemand lowBits && ReferenceEquals(lowBits.Function, function) ? lowBits : _lowBits = new LowBitsDemand(function, _target);
+
+        public bool PassesBitsUnchanged(LirFunction function, LirInstruction conversion)
+        {
+            LowBitsDemand lowBits = LowBitsFor(function);
+            return lowBits.PassesLowBits(conversion) || lowBits.ReadsZeroExtendedLoad(conversion);
+        }
 
         public ImmutableHashSet<MachineRegister> Registers(ScratchClass classes)
             => classes switch
@@ -145,6 +415,122 @@ public sealed class RiscVCodeGenerator
 
         public bool MayFoldLoad(LirInstruction? previous, LirInstruction instruction)
             => false;
+
+        public LirInstruction? FoldedOperandSource(ImmutableArray<LirInstruction> instructions, int index)
+            => FoldableDefinition(instructions, index, out _);
+
+        // A load or two may stand between a value and its reader, as long as nothing there calls or overwrites what the value is computed from
+        public LirInstruction? FoldableDefinition(ImmutableArray<LirInstruction> instructions, int index, out OperandFusion fusion)
+        {
+            fusion = OperandFusion.None;
+            for (var back = 1; back <= 3 && index - back >= 0; back++)
+            {
+                LirInstruction definition = instructions[index - back];
+                if (definition.Kind is LirInstructionKind.Call or LirInstructionKind.InlineAssembly)
+                    return null;
+                fusion = FusionOf(definition, instructions[index]);
+                if (fusion == OperandFusion.None)
+                    continue;
+                for (var between = index - back + 1; between < index; between++)
+                {
+                    if (Overwrites(instructions[between], definition))
+                    {
+                        fusion = OperandFusion.None;
+                        return null;
+                    }
+                }
+                return definition;
+            }
+            return null;
+        }
+
+        private static bool Overwrites(LirInstruction instruction, LirInstruction definition)
+        {
+            if (instruction.Kind is LirInstructionKind.Call or LirInstructionKind.InlineAssembly || !instruction.ParallelCopies.IsDefaultOrEmpty)
+                return true;
+            foreach (LirOperand operand in definition.Operands)
+            {
+                if (operand.Register is LirVirtualRegister read && ReferenceEquals(instruction.Result, read))
+                    return true;
+            }
+            return false;
+        }
+
+        public OperandFusion FusionOf(LirInstruction? previous, LirInstruction reader)
+        {
+            if (!_hasB || previous?.Result is not LirVirtualRegister value || previous.Address is not null || !previous.ParallelCopies.IsDefaultOrEmpty ||
+                reader.Result is null || reader.Address is not null || !reader.ParallelCopies.IsDefaultOrEmpty || !IsBitInteger(value.Type))
+            {
+                return OperandFusion.None;
+            }
+
+            int read = ReadingOperand(reader, value);
+            if (read < 0)
+                return OperandFusion.None;
+            LirOperand? other = reader.Operands.Length == 2 ? reader.Operands[1 - read] : null;
+            bool binary = reader.Kind == LirInstructionKind.Binary && other is not null;
+            ImmutableArray<LirOperand> operands = previous.Operands;
+            switch (previous.Kind)
+            {
+                case LirInstructionKind.Binary when previous.Operator == "<<" && IsOne(operands[0]) && IsRegister(operands[1]):
+                    return binary && IsRegister(other) && IsBitInteger(reader.Result.Type)
+                        ? reader.Operator switch { "|" => OperandFusion.BitSet, "^" => OperandFusion.BitInvert, "&" => OperandFusion.BitTest, _ => OperandFusion.None }
+                        : OperandFusion.None;
+                case LirInstructionKind.Binary when previous.Operator == ">>" && IsRegister(operands[0]) && IsBitInteger(operands[0].Type) &&
+                                                    (IsRegister(operands[1]) || IsInteger(operands[1])):
+                    return binary && reader.Operator == "&" && IsOne(other) && IsBitInteger(reader.Result.Type) ? OperandFusion.BitExtract : OperandFusion.None;
+                case LirInstructionKind.Unary when previous.Operator == "~" && IsRegister(operands[0]):
+                    return binary && IsRegister(other) && IsBitInteger(reader.Result.Type)
+                        ? reader.Operator switch { "&" => OperandFusion.AndNot, "|" => OperandFusion.OrNot, _ => OperandFusion.None }
+                        : OperandFusion.None;
+                case LirInstructionKind.Binary when previous.Operator == "^" && IsRegister(operands[0]) && IsRegister(operands[1]):
+                    return reader.Kind == LirInstructionKind.Unary && reader.Operator == "~" ? OperandFusion.XorNot : OperandFusion.None;
+                case LirInstructionKind.Convert or LirInstructionKind.Cast when IsZeroExtendedWord(previous):
+                    if (!binary)
+                        return OperandFusion.None;
+                    if (reader.Operator == "<<")
+                        return read == 0 && IsInteger(other) && (ConvertIntegerConstant(other!.Immediate) & 63) != 0 ? OperandFusion.ZeroExtendedShift : OperandFusion.None;
+                    if (reader.Operator != "+" || !IsRegister(other))
+                        return OperandFusion.None;
+                    return IsPointerLike(other!.Type) ? OperandFusion.ZeroExtendedIndex
+                        : IsBitInteger(other.Type) && _target.SizeOf(other.Type) == 8 ? OperandFusion.ZeroExtendedAdd
+                        : OperandFusion.None;
+                default:
+                    return OperandFusion.None;
+            }
+        }
+
+        internal static int ReadingOperand(LirInstruction reader, LirVirtualRegister value)
+        {
+            var read = -1;
+            for (var i = 0; i < reader.Operands.Length; i++)
+            {
+                if (reader.Operands[i].Kind != LirOperandKind.Register || !ReferenceEquals(reader.Operands[i].Register, value))
+                    continue;
+                if (read >= 0)
+                    return -1;
+                read = i;
+            }
+            return read;
+        }
+
+        private bool IsZeroExtendedWord(LirInstruction conversion)
+            => _target.Is64Bit && conversion.Operands.Length == 1 && IsRegister(conversion.Operands[0]) && conversion.Result is LirVirtualRegister result &&
+               IsBitInteger(conversion.Operands[0].Type) && !GimpleTypes.IsSigned(conversion.Operands[0].Type, _target) &&
+               _target.SizeOf(conversion.Operands[0].Type) == 4 && IsBitInteger(result.Type) && _target.SizeOf(result.Type) == 8;
+
+        private bool IsBitInteger(QualifiedType type)
+            => IsIntegerLike(type) && !IsPointerLike(type) && !IsFloatType(type) && !IsRiscVVectorType(type) &&
+               type.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } && _target.SizeOf(type) <= _target.RegisterSize;
+
+        private static bool IsRegister(LirOperand? operand)
+            => operand is { Kind: LirOperandKind.Register, Register: LirVirtualRegister };
+
+        private static bool IsInteger(LirOperand? operand)
+            => operand is { Kind: LirOperandKind.Immediate } && operand.Immediate is not string && !IsFloatType(operand.Type);
+
+        private static bool IsOne(LirOperand? operand)
+            => IsInteger(operand) && ConvertIntegerConstant(operand!.Immediate) == 1;
 
         public bool ReadsRightAfterWrite(LirInstruction instruction)
             => false;
@@ -450,6 +836,8 @@ public sealed class RiscVCodeGenerator
 
         _text.RelaxBranches(_symbols);
         AddSectionSymbols();
+        if (_options.CompressInstructions)
+            _text.Compress(_symbols, _machineTarget);
         var dataSections = ImmutableArray.CreateBuilder<RVDataSection>();
         dataSections.Add(_rodata.ToSection());
         dataSections.Add(_strings.ToSection());
@@ -1010,13 +1398,16 @@ public sealed class RiscVCodeGenerator
             case LirInstructionKind.Binary:
                 return op switch
                 {
-                    "*" => index == 0 || (value & (value - 1)) != 0 || value < 0,
+                    "*" => index == 0 || (value & (value - 1)) != 0 && !TryPlanMultiply(value, target.HasFeature(TargetArchitectureFeatures.RiscVB), out _) || value < 0,
                     "/" or "%" => false,
-                    "<<" or ">>" or "rotr" => index == 0,
+                    "<<" => index == 0 && (value != 1 || !target.HasFeature(TargetArchitectureFeatures.RiscVB)),
+                    ">>" or "rotr" => index == 0,
                     "rotl" => true,
                     "-" => index == 0 || !FitsImmediate12(-value),
-                    "&" => !FitsImmediate12(value) && !TryGetBitRun(unchecked((ulong)value), Math.Min(target.SizeOf(constant.Type), target.RegisterSize) * 8, out _, out _),
-                    "+" or "|" or "^" or "==" or "!=" => !FitsImmediate12(value),
+                    "&" => !FitsImmediate12(value) && !IsSingleBit(~value) &&
+                           !TryGetBitRun(unchecked((ulong)value), Math.Min(target.SizeOf(constant.Type), target.RegisterSize) * 8, out _, out _),
+                    "|" or "^" => !FitsImmediate12(value) && !IsSingleBit(value),
+                    "+" or "==" or "!=" => !FitsImmediate12(value),
                     "<" or ">=" => !FitsImmediate12(index == 1 ? value : value + 1),
                     "<=" or ">" => !FitsImmediate12(index == 1 ? value + 1 : value),
                     _ => false,
@@ -1029,6 +1420,9 @@ public sealed class RiscVCodeGenerator
 
         static bool FitsImmediate12(long value)
             => value is >= -2048 and <= 2047;
+
+        bool IsSingleBit(long value)
+            => target.HasFeature(TargetArchitectureFeatures.RiscVB) && BitOperations.IsPow2(unchecked((ulong)value));
 
         static bool IsSameConstant(LirOperand constant, LirOperand other)
             => other.Kind == LirOperandKind.Immediate && Equals(constant.Immediate, other.Immediate) && ReferenceEquals(constant.Type.Type, other.Type.Type);
@@ -1043,6 +1437,42 @@ public sealed class RiscVCodeGenerator
         keepsLow = (mask & (mask + 1)) == 0;
         shift = System.Numerics.BitOperations.TrailingZeroCount(keepsLow ? ~mask : mask);
         return mask != 0 && mask != full && (keepsLow || (cleared & (cleared + 1)) == 0);
+    }
+
+    internal readonly record struct MultiplyPlan(long Odd, int FirstShift, bool FirstSubtracts, int SecondShift, bool SecondFromFirst, int FinalShift);
+
+    // At most as many operations as li and mul, (x << a) + x, (x << a) - x, then (v << j) + v or (v << j) + x and a final shift, each a cycle where mul takes several
+    internal static bool TryPlanMultiply(long multiplier, bool hasB, out MultiplyPlan plan)
+    {
+        plan = default;
+        if (multiplier <= 1)
+            return false;
+        int finalShift = BitOperations.TrailingZeroCount(multiplier);
+        long odd = multiplier >> finalShift;
+        int budget = finalShift != 0 ? 1 : 2;
+        for (var first = 1; first < 63 && odd != 1; first++)
+        {
+            if (odd == (1L << first) + 1 && (hasB && first <= 3 ? 1 : 2) <= budget || first >= 2 && odd == (1L << first) - 1 && budget >= 2)
+            {
+                plan = new MultiplyPlan(odd, first, odd != (1L << first) + 1, 0, false, finalShift);
+                return true;
+            }
+        }
+
+        for (var first = 1; hasB && budget >= 2 && first <= 3; first++)
+        {
+            long value = (1L << first) + 1;
+            for (var second = 1; second <= 3; second++)
+            {
+                if (odd != value * ((1L << second) + 1) && odd != (value << second) + 1)
+                    continue;
+                plan = new MultiplyPlan(odd, first, false, second, odd == value * ((1L << second) + 1), finalShift);
+                return true;
+            }
+        }
+
+        plan = new MultiplyPlan(odd, 0, false, 0, false, finalShift);
+        return odd == 1;
     }
 
     private static long ConvertIntegerConstant(object? value)
@@ -1185,7 +1615,9 @@ public sealed class RiscVCodeGenerator
         private readonly string _functionLabel;
         private readonly IReadOnlyDictionary<LirBlock, string> _labels;
         private readonly IReadOnlyDictionary<LirBlock, LirBlock> _jumpOnlyBlocks;
-        private readonly HashSet<LirVirtualRegister> _narrowStoreOnlyValues = new();
+        private LowBitsDemand _lowBits = null!;
+        private readonly Dictionary<LirInstruction, (LirInstruction Definition, OperandFusion Fusion)> _fusedReaders = new();
+        private readonly HashSet<LirInstruction> _fusedDefinitions = new();
         private LirBlock? _currentBlock;
         private readonly bool _hasCalls;
         private readonly int _raSaveOffset;
@@ -1481,7 +1913,7 @@ public sealed class RiscVCodeGenerator
             _jumpOnlyBlocks = jumpOnlyBlocks;
             _hasCalls = function.Blocks.SelectMany(static b => b.Instructions).Any(i =>
                 i.Kind == LirInstructionKind.InlineAssembly && (i.SourceStatement is not GimpleAsmStatement asmStatement || InlineAsmConstraints.MayCall(asmStatement, owner._target)) ||
-                i.Kind == LirInstructionKind.Call && !IsRiscVVectorIntrinsicCall(i));
+                i.Kind == LirInstructionKind.Call && !i.IsTailCall && !IsRiscVVectorIntrinsicCall(i));
             _raSaveOffset = _hasCalls ? AlignUp(_allocation.Frame.FrameSize, _owner._target.PointerAlignment) : -1;
             _riscVVarArgsSaveAreaSize = ComputeRiscVVarArgsSaveAreaSize();
             var baseFrameSize = _allocation.Frame.FrameSize;
@@ -1553,7 +1985,8 @@ public sealed class RiscVCodeGenerator
 
         public void EmitBlocks()
         {
-            FindNarrowStoreOnlyValues();
+            _lowBits = _owner._scratchNeeds.LowBitsFor(_function);
+            FindFusions();
             _currentInstructionPosition = 0;
             for (var blockIndex = 0; blockIndex < _function.Blocks.Length; blockIndex++)
             {
@@ -1573,7 +2006,10 @@ public sealed class RiscVCodeGenerator
                 foreach (var instruction in block.Instructions)
                 {
                     _currentInstruction = instruction;
-                    EmitInstruction(instruction);
+                    if (_fusedReaders.TryGetValue(instruction, out (LirInstruction Definition, OperandFusion Fusion) fused))
+                        EmitFused(instruction, fused.Definition, fused.Fusion);
+                    else if (!_fusedDefinitions.Contains(instruction))
+                        EmitInstruction(instruction);
                     if (_placeholdersIssued)
                     {
                         RestoreBorrowedScratch(null);
@@ -1590,89 +2026,107 @@ public sealed class RiscVCodeGenerator
                 EmitSharedEpilogue();
         }
 
-        /// <summary>Marks the narrow values whose every use is a store or a bitcast that keeps only their own width</summary>
-        private void FindNarrowStoreOnlyValues()
+        private void FindFusions()
         {
-            var candidates = new HashSet<LirVirtualRegister>();
-            foreach (var register in _function.VirtualRegisters)
+            var uses = new Dictionary<LirVirtualRegister, int>();
+            foreach (LirBlock block in _function.Blocks)
             {
-                if (!IsIntegerLike(register.Type) || IsPointerLike(register.Type) || IsFloatType(register.Type) ||
-                    IsAggregateType(register.Type) || RequiresSoftwareScalar(register.Type) ||
-                    RequiresStackBackedScalar(register.Type))
-                {
-                    continue;
-                }
-
-                var bits = SizeOf(register.Type) * 8;
-                if (bits > 0 && bits < _owner._target.RegisterSize * 8)
-                    candidates.Add(register);
+                foreach (LirInstruction instruction in block.Instructions)
+                    LirFunctionBuilder.CountUses(instruction, uses);
             }
 
-            if (candidates.Count == 0)
-                return;
-
-            foreach (var block in _function.Blocks)
+            var zeroTests = new Dictionary<LirVirtualRegister, int>();
+            foreach (LirBlock block in _function.Blocks)
             {
-                foreach (var instruction in block.Instructions)
+                foreach (LirInstruction instruction in block.Instructions)
                 {
-                    var valueIndex = NarrowStoreValueOperandIndex(instruction);
-                    for (var i = 0; i < instruction.Operands.Length; i++)
-                    {
-                        if (i == valueIndex)
-                            continue;
-                        if (instruction.Operands[i].Register is { } used)
-                            candidates.Remove(used);
-                    }
-
-                    foreach (var copy in instruction.ParallelCopies)
-                    {
-                        if (copy.Source.Register is { } copied)
-                            candidates.Remove(copied);
-                    }
-
-                    RemoveAddressRegisters(instruction.Address, candidates);
+                    if (ZeroTested(instruction) is LirVirtualRegister tested)
+                        zeroTests[tested] = zeroTests.GetValueOrDefault(tested) + 1;
                 }
             }
 
-            _narrowStoreOnlyValues.UnionWith(candidates);
+            foreach (LirBlock block in _function.Blocks)
+            {
+                for (var i = 1; i < block.Instructions.Length; i++)
+                {
+                    LirInstruction reader = block.Instructions[i];
+                    if (_owner._scratchNeeds.FoldableDefinition(block.Instructions, i, out OperandFusion fusion) is not LirInstruction definition ||
+                        _fusedReaders.ContainsKey(definition) || uses.GetValueOrDefault(definition.Result!) != 1 ||
+                        !_allocation.TryGetAllocation(definition.Result!, out var allocation) || allocation.IsSpilled || _lowBits.ReadsZeroExtendedLoad(definition) ||
+                        fusion == OperandFusion.BitTest && zeroTests.GetValueOrDefault(reader.Result!) != uses.GetValueOrDefault(reader.Result!))
+                    {
+                        continue;
+                    }
+                    _fusedReaders.Add(reader, (definition, fusion));
+                    _fusedDefinitions.Add(definition);
+                }
+            }
         }
 
-        // Reports the operand a store or an fmv keeps only the low bytes of, or -1 when the instruction reads any wider
-        private int NarrowStoreValueOperandIndex(LirInstruction instruction)
+        // A masked bit read only by tests against zero reads the same as the bit brought down to bit 0
+        private static LirVirtualRegister? ZeroTested(LirInstruction instruction)
         {
-            if (IsBitcast(instruction) && IsFloatType(instruction.Result!.Type) && UsesHardwareFloating(instruction.Result.Type))
-                return 0;
-            if (instruction.Kind != LirInstructionKind.Store || instruction.Address is null ||
-                instruction.Operands.Length == 0)
+            ImmutableArray<LirOperand> operands = instruction.Operands;
+            if (operands.Length == 0 || operands[0].Register is not LirVirtualRegister tested || !instruction.ParallelCopies.IsDefaultOrEmpty)
+                return null;
+            bool zeroTest = instruction.Kind switch
             {
-                return -1;
-            }
-
-            var storeType = instruction.Address.ElementType;
-            if (!IsIntegerLike(storeType) || IsPointerLike(storeType) || IsFloatType(storeType) ||
-                IsAggregateType(storeType) || RequiresSoftwareScalar(storeType) || RequiresStackBackedScalar(storeType))
-            {
-                return -1;
-            }
-
-            var value = instruction.Operands[0];
-            if (value.Register is null)
-                return -1;
-
-            var storeBits = Math.Min(SizeOfRegisterType(storeType), SizeOf(storeType)) * 8;
-            return storeBits > 0 && storeBits <= SizeOf(value.Register.Type) * 8 ? 0 : -1;
+                LirInstructionKind.Branch => operands.Length == 1 || operands.Length == 2 && instruction.Operator is "==" or "!=" && IsZeroOperand(operands[1]),
+                LirInstructionKind.Binary => operands.Length == 2 && instruction.Operator is "==" or "!=" && IsZeroOperand(operands[1]),
+                LirInstructionKind.Unary => instruction.Operator == "!",
+                _ => false,
+            };
+            return zeroTest ? tested : null;
         }
 
-        private static void RemoveAddressRegisters(LirAddress? address, HashSet<LirVirtualRegister> candidates)
+        private static bool IsZeroOperand(LirOperand operand)
+            => IsIntegerImmediate(operand) && ConvertIntegerConstant(operand.Immediate) == 0;
+
+        private void EmitFused(LirInstruction reader, LirInstruction definition, OperandFusion fusion)
         {
-            while (address is not null)
+            LirVirtualRegister result = reader.Result!;
+            MachineRegister dst = GetWritableRegister(result, GpScratch0);
+            ImmutableArray<LirOperand> sources = definition.Operands;
+            LirOperand other = reader.Operands.Length == 2 ? reader.Operands[1 - ScratchNeeds.ReadingOperand(reader, definition.Result!)] : sources[0];
+            switch (fusion)
             {
-                if (address.BaseOperand?.Register is { } baseRegister)
-                    candidates.Remove(baseRegister);
-                if (address.Index?.Register is { } indexRegister)
-                    candidates.Remove(indexRegister);
-                address = address.BaseAddress;
+                case OperandFusion.BitSet:
+                case OperandFusion.BitInvert:
+                    Emit(RVInstruction.R(fusion == OperandFusion.BitSet ? RVInstrKind.Bset : RVInstrKind.Binv, ToRegister(dst),
+                        ToRegister(LoadIntegerSourceOperand(other, GpScratch1)), ToRegister(LoadOperand(sources[1], GpScratch2))));
+                    break;
+                case OperandFusion.BitTest:
+                    Emit(RVInstruction.R(RVInstrKind.Bext, ToRegister(dst), ToRegister(LoadIntegerSourceOperand(other, GpScratch1)), ToRegister(LoadOperand(sources[1], GpScratch2))));
+                    break;
+                case OperandFusion.BitExtract when IsIntegerImmediate(sources[1]):
+                    EmitShiftImmediate(RVInstrKind.Bexti, dst, LoadOperand(sources[0], GpScratch1),
+                        GetShiftImmediate(sources[1], _owner._target.Is64Bit && SizeOf(sources[0].Type) <= 4 ? 32 : _owner._target.RegisterSize * 8));
+                    break;
+                case OperandFusion.BitExtract:
+                    Emit(RVInstruction.R(RVInstrKind.Bext, ToRegister(dst), ToRegister(LoadOperand(sources[0], GpScratch1)), ToRegister(LoadOperand(sources[1], GpScratch2))));
+                    break;
+                case OperandFusion.AndNot:
+                case OperandFusion.OrNot:
+                    Emit(RVInstruction.R(fusion == OperandFusion.AndNot ? RVInstrKind.Andn : RVInstrKind.Orn, ToRegister(dst),
+                        ToRegister(LoadOperand(other, GpScratch1)), ToRegister(LoadOperand(sources[0], GpScratch2))));
+                    break;
+                case OperandFusion.XorNot:
+                    Emit(RVInstruction.R(RVInstrKind.Xnor, ToRegister(dst), ToRegister(LoadOperand(sources[0], GpScratch1)), ToRegister(LoadOperand(sources[1], GpScratch2))));
+                    break;
+                case OperandFusion.ZeroExtendedShift:
+                    EmitShiftImmediate(RVInstrKind.SlliUw, dst, LoadOperand(sources[0], GpScratch1), GetShiftImmediate(other, 64));
+                    break;
+                case OperandFusion.ZeroExtendedAdd:
+                    Emit(RVInstruction.R(RVInstrKind.AddUw, ToRegister(dst), ToRegister(LoadOperand(sources[0], GpScratch1)), ToRegister(LoadOperand(other, GpScratch2))));
+                    break;
+                case OperandFusion.ZeroExtendedIndex:
+                    EmitAddScaledIndex(dst, LoadOperand(other, GpScratch1), sources[0], PointerScale(other.Type), GpScratch2, GpScratch3);
+                    break;
+                default:
+                    throw Unsupported(reader, $"Unknown operand fusion {fusion}.");
             }
+            NormalizeResultRegister(dst, result);
+            StoreWritableRegisterIfSpilled(result, dst);
         }
 
         // Zicond turns a conditional expression into two masked moves and an or, with no branch at all
@@ -2832,7 +3286,7 @@ public sealed class RiscVCodeGenerator
                     throw Unsupported(instruction, $"Unsupported unary operator '{instruction.Operator}'.");
             }
 
-            NormalizeIntegerRegister(dst, instruction.Result.Type);
+            NormalizeResultRegister(dst, instruction.Result);
             StoreWritableRegisterIfSpilled(instruction.Result, dst);
         }
 
@@ -3409,7 +3863,7 @@ public sealed class RiscVCodeGenerator
 
             var dst = GetWritableRegister(instruction.Result, GpScratch0);
             EmitIntegerBinary(instruction, dst);
-            NormalizeIntegerRegister(dst, instruction.Result.Type);
+            NormalizeResultRegister(dst, instruction.Result);
             StoreWritableRegisterIfSpilled(instruction.Result, dst);
         }
 
@@ -3638,12 +4092,25 @@ public sealed class RiscVCodeGenerator
 
         private void EmitIntegerBinary(LirInstruction instruction, MachineRegister dst)
         {
-            if (TryEmitIntegerBinaryImmediate(instruction, dst))
+            if (TryEmitIntegerBinaryImmediate(instruction, dst) || TryEmitShiftedOne(instruction, dst))
                 return;
 
             var left = LoadIntegerSourceOperand(instruction.Operands[0], GpScratch1);
             var right = LoadIntegerSourceOperand(instruction.Operands[1], GpScratch2);
             EmitIntegerBinaryRegisters(instruction, dst, left, right);
+        }
+
+        private bool TryEmitShiftedOne(LirInstruction instruction, MachineRegister dst)
+        {
+            LirOperand one = instruction.Operands[0];
+            LirOperand amount = instruction.Operands[1];
+            if (!_owner._machineTarget.HasB || instruction.Operator != "<<" || !IsIntegerImmediate(one) || GetIntegerImmediateBits(one, 64) != 1 ||
+                amount.Kind != LirOperandKind.Register || _owner._target.Is64Bit && SizeOf(one.Type) <= 4 && !_lowBits.IsLowBitsOnly(instruction.Result!))
+            {
+                return false;
+            }
+            Emit(RVInstruction.R(RVInstrKind.Bset, ToRegister(dst), RVRegister.X0, ToRegister(LoadOperand(amount, GpScratch2))));
+            return true;
         }
 
         private bool TryEmitIntegerBinaryImmediate(LirInstruction instruction, MachineRegister dst)
@@ -3682,7 +4149,7 @@ public sealed class RiscVCodeGenerator
                 return false;
 
             var signed = IsSignedIntegerType(instruction.Operands[0].Type) || IsSignedIntegerType(instruction.Operands[1].Type);
-            var wordOp = _owner._target.Is64Bit && Math.Max(SizeOf(instruction.Operands[0].Type), SizeOf(instruction.Operands[1].Type)) <= 4;
+            bool wordOp = IsWordOperation(instruction);
             var operationBits = wordOp ? 32 : _owner._target.RegisterSize * 8;
 
             switch (op)
@@ -3701,10 +4168,16 @@ public sealed class RiscVCodeGenerator
                 case "|":
                 case "^":
                     if (!TryGetSignedImmediate12(rightOperand, operationBits, out var bitwiseImmediate))
-                        return op == "&" && TryEmitBitMask(dst, leftOperand, GetIntegerImmediateBits(rightOperand, operationBits), wordOp, operationBits);
+                    {
+                        ulong bitwiseBits = GetIntegerImmediateBits(rightOperand, operationBits);
+                        return TryEmitSingleBit(op, dst, leftOperand, bitwiseBits, operationBits) ||
+                               op == "&" && TryEmitBitMask(dst, leftOperand, bitwiseBits, wordOp, operationBits);
+                    }
                     var bitwiseOpcode = op == "&" ? RVInstrKind.Andi : op == "|" ? RVInstrKind.Ori : RVInstrKind.Xori;
                     EmitImm(bitwiseOpcode, dst, LoadOperand(leftOperand, GpScratch1), bitwiseImmediate);
                     return true;
+                case "*":
+                    return TryEmitMultiplyByConstant(dst, leftOperand, unchecked((long)GetIntegerImmediateBits(rightOperand, operationBits)), wordOp, operationBits, instruction.Result!);
                 case "<<":
                 case ">>":
                     // A shift takes no usual arithmetic conversions: only the left operand decides
@@ -3822,29 +4295,73 @@ public sealed class RiscVCodeGenerator
             return true;
         }
 
+        // Bit 31 of a word is left out, since the copies of it above would go stale
+        // A word product ends in a *w form, or in a shNadd the result normalization sign-extends, one operation more than two shNadd may take
+        private bool TryEmitMultiplyByConstant(MachineRegister dst, LirOperand leftOperand, long multiplier, bool wordOp, int bits, LirVirtualRegister result)
+        {
+            if (bits == 32 && multiplier >= 1L << 31 || !TryPlanMultiply(multiplier, _owner._machineTarget.HasB, out MultiplyPlan plan) ||
+                wordOp && plan.SecondShift != 0 && !_lowBits.IsLowBitsOnly(result))
+            {
+                return false;
+            }
+            EmitMultiply(dst, LoadOperand(leftOperand, GpScratch1), plan, wordOp, GpScratch2);
+            return true;
+        }
+
+        private void EmitMultiply(MachineRegister destination, MachineRegister source, MultiplyPlan plan, bool wordOp, MachineRegister scratch)
+        {
+            bool hasB = _owner._machineTarget.HasB;
+            if (plan.Odd != 1)
+            {
+                bool single = plan.SecondShift == 0;
+                MachineRegister first = single ? destination : scratch;
+                if (hasB && plan.FirstShift <= 3 && !plan.FirstSubtracts)
+                {
+                    Emit(RVInstruction.R(ShiftAddOpcode(plan.FirstShift), ToRegister(first), ToRegister(source), ToRegister(source)));
+                }
+                else
+                {
+                    EmitShiftImmediate(RVInstrKind.Slli, scratch, source, plan.FirstShift);
+                    RVInstrKind opcode = plan.FirstSubtracts ? wordOp && single ? RVInstrKind.Subw : RVInstrKind.Sub : wordOp && single ? RVInstrKind.Addw : RVInstrKind.Add;
+                    Emit(RVInstruction.R(opcode, ToRegister(first), ToRegister(scratch), ToRegister(source)));
+                }
+                if (!single)
+                    Emit(RVInstruction.R(ShiftAddOpcode(plan.SecondShift), ToRegister(destination), ToRegister(scratch), ToRegister(plan.SecondFromFirst ? scratch : source)));
+                source = destination;
+            }
+            if (plan.FinalShift != 0)
+                EmitShiftImmediate(wordOp ? RVInstrKind.Slliw : RVInstrKind.Slli, destination, source, plan.FinalShift);
+        }
+
+        private static RVInstrKind ShiftAddOpcode(int shift)
+            => shift switch
+            {
+                1 => RVInstrKind.Sh1Add,
+                2 => RVInstrKind.Sh2Add,
+                _ => RVInstrKind.Sh3Add,
+            };
+
+        private bool TryEmitSingleBit(string op, MachineRegister dst, LirOperand leftOperand, ulong immediate, int bits)
+        {
+            ulong bit = op == "&" ? MaskIntegerBits(~immediate, bits) : immediate;
+            if (!_owner._machineTarget.HasB || !BitOperations.IsPow2(bit) || bits == 32 && _owner._target.Is64Bit && bit == 1UL << 31)
+                return false;
+
+            RVInstrKind opcode = op == "&" ? RVInstrKind.Bclri : op == "|" ? RVInstrKind.Bseti : RVInstrKind.Binvi;
+            EmitShiftImmediate(opcode, dst, LoadOperand(leftOperand, GpScratch1), BitOperations.TrailingZeroCount(bit));
+            return true;
+        }
+
         private bool TryEmitBitMask(MachineRegister dst, LirOperand leftOperand, ulong mask, bool wordOp, int bits)
         {
             if (!TryGetBitRun(mask, bits, out int shift, out bool keepsLow))
                 return false;
 
             if (keepsLow)
-                EmitKeepLowBits(dst, LoadOperand(leftOperand, GpScratch1), shift, wordOp, bits);
+                ExtendIntegerRegister(dst, LoadOperand(leftOperand, GpScratch1), IntegerRepresentationFact.ZeroExtended(shift));
             else
                 EmitClearLowBits(dst, LoadOperand(leftOperand, GpScratch1), shift, wordOp, bits);
             return true;
-        }
-
-        // andi reaches twelve signed bits, and past that a pair of shifts still beats materializing the mask
-        private void EmitKeepLowBits(MachineRegister destination, MachineRegister source, int shift, bool wordOp, int bits)
-        {
-            var mask = (1L << shift) - 1;
-            if (FitsSignedImmediate(mask, 12))
-            {
-                EmitImm(RVInstrKind.Andi, destination, source, (int)mask);
-                return;
-            }
-            EmitShiftImmediate(wordOp ? RVInstrKind.Slliw : RVInstrKind.Slli, destination, source, bits - shift);
-            EmitShiftImmediate(wordOp ? RVInstrKind.Srliw : RVInstrKind.Srli, destination, destination, bits - shift);
         }
 
         private void EmitClearLowBits(MachineRegister destination, MachineRegister source, int shift, bool wordOp, int bits)
@@ -3859,10 +4376,15 @@ public sealed class RiscVCodeGenerator
             EmitShiftImmediate(wordOp ? RVInstrKind.Slliw : RVInstrKind.Slli, destination, destination, shift);
         }
 
+        private bool IsWordOperation(LirInstruction instruction)
+            => _owner._target.Is64Bit &&
+               (Math.Max(SizeOf(instruction.Operands[0].Type), SizeOf(instruction.Operands[1].Type)) <= 4 ||
+                instruction.Operator is "+" or "-" or "*" && instruction.Result is LirVirtualRegister result && _lowBits.Of(result) <= 32);
+
         private void EmitIntegerBinaryRegisters(LirInstruction instruction, MachineRegister dst, MachineRegister left, MachineRegister right)
         {
             var signed = IsSignedIntegerType(instruction.Operands[0].Type) || IsSignedIntegerType(instruction.Operands[1].Type);
-            var wordOp = _owner._target.Is64Bit && Math.Max(SizeOf(instruction.Operands[0].Type), SizeOf(instruction.Operands[1].Type)) <= 4;
+            bool wordOp = IsWordOperation(instruction);
             var shiftWord = _owner._target.Is64Bit && SizeOf(instruction.Operands[0].Type) <= 4;
             switch (instruction.Operator)
             {
@@ -4032,9 +4554,19 @@ public sealed class RiscVCodeGenerator
 
             var dst = GetWritableRegister(instruction.Result, GpScratch0);
             var src = LoadOperand(instruction.Operands[0], GpScratch1);
-            src = ExtendOperandToWidth(src, instruction.Operands[0].Type, SizeOfRegisterType(instruction.Result.Type) * 8, dst);
-            MoveRegister(dst, src);
-            NormalizeResultRegister(dst, instruction.Result);
+            if (!_lowBits.PassesLowBits(instruction))
+                src = ExtendOperandToWidth(src, instruction.Operands[0].Type, SizeOfRegisterType(instruction.Result.Type) * 8, dst);
+            IntegerRepresentationFact required = CanonicalIntegerRepresentation(instruction.Result.Type);
+            if (src != dst && !_lowBits.IsLowBitsOnly(instruction.Result) && required.IsKnown &&
+                !IntegerRepresentationSatisfies(GetIntegerRepresentation(src), required))
+            {
+                ExtendIntegerRegister(dst, src, required);
+            }
+            else
+            {
+                MoveRegister(dst, src);
+                NormalizeResultRegister(dst, instruction.Result);
+            }
             StoreWritableRegisterIfSpilled(instruction.Result, dst);
         }
 
@@ -4180,12 +4712,14 @@ public sealed class RiscVCodeGenerator
             var dst = GetWritableRegister(instruction.Result, PreferredScratch(instruction.Result.Type, GpScratch0, FpScratch0, VecScratch0));
             var address = BuildAddress(instruction.Address, GpScratch1, GpScratch2, pcrelAccess: !IsVectorRegister(dst));
             var size = SizeOfRegisterType(instruction.Result.Type);
-            var signed = IsCanonicallySignExtended(instruction.Result.Type);
+            bool zeroExtended = _lowBits.LoadsZeroExtended(instruction);
+            bool signed = IsCanonicallySignExtended(instruction.Result.Type) && !zeroExtended;
             if (address.PcrelSymbol is not null)
                 EmitPcrelAccess(IsFloatRegister(dst) ? FloatingLoadOpcode(size) : LoadOpcode(size, signed), dst, address, isStore: false);
             else
                 LoadFromMemory(dst, address.BaseRegister, address.Offset, size, signed);
-            NormalizeScalarRegister(dst, instruction.Result.Type);
+            if (!zeroExtended)
+                NormalizeScalarRegister(dst, instruction.Result.Type);
             StoreWritableRegisterIfSpilled(instruction.Result, dst);
         }
 
@@ -4280,7 +4814,11 @@ public sealed class RiscVCodeGenerator
             {
                 MarshalCallArguments(instruction, 1);
                 var callee = instruction.Operands[0];
-                if (TryResolveDirectCallLabel(callee, out var label))
+                if (instruction.IsTailCall)
+                {
+                    EmitTailJump(callee);
+                }
+                else if (TryResolveDirectCallLabel(callee, out var label))
                 {
                     EmitCall(label);
                 }
@@ -4297,6 +4835,34 @@ public sealed class RiscVCodeGenerator
 
             EmitCallResult(instruction);
             RestoreCallPreservations(preservations);
+        }
+
+        // The teardown builds large offsets in t0 and t3 as the shared epilogue does, so an indirect target waits in t1 as the psABI tail sequence has it
+        private void EmitTailJump(LirOperand callee)
+        {
+            bool direct = TryResolveDirectCallLabel(callee, out var label);
+            if (!direct)
+                MoveRegister(MachineRegister.X6, LoadOperand(callee, GpScratch1));
+            if (_owner._text.ScratchBorrowed)
+                RestoreBorrowedScratch(null);
+
+            LirInstruction? call = _currentInstruction;
+            _currentInstruction = null;
+            EmitFrameTeardown();
+            _currentInstruction = call;
+            if (direct)
+                EmitRelocatedJal(RVRegister.X0, label);
+            else
+                Emit(RVInstruction.I(RVInstrKind.Jalr, RVRegister.X0, RVRegister.X6, 0));
+        }
+
+        // A tail call hands its stack arguments over in the area this function's own arguments came in
+        private (MachineRegister Base, int Offset) OutgoingArgument(AbiLocation location)
+        {
+            int offset = location.StackByteOffset(_allocationOptions.StackArgumentSlotSize);
+            return _currentInstruction is LirInstruction call && call.IsTailCall
+                ? (FrameBase, IncomingStackOffset(offset))
+                : (Sp, _allocation.Frame.OutgoingArgumentAreaOffset + offset);
         }
 
         private void SaveCallPreservations(ImmutableArray<CallPreservation> preservations)
@@ -5734,9 +6300,9 @@ public sealed class RiscVCodeGenerator
 
             if (value.PassingKind == AbiPassingKind.Stack && IsAggregateType(operand.Type))
             {
-                var loc = placement.Locations[0];
                 MaterializeOperandStorageAddress(operand, GpScratch0, instruction);
-                AddImmediate(GpScratch1, Sp, _allocation.Frame.OutgoingArgumentAreaOffset + loc.StackByteOffset(_allocationOptions.StackArgumentSlotSize));
+                (MachineRegister destinationBase, int destinationOffset) = OutgoingArgument(placement.Locations[0]);
+                AddImmediate(GpScratch1, destinationBase, destinationOffset);
                 CopyMemory(GpScratch1, GpScratch0, value.Size, BlockAlignment(operand.Type));
                 return;
             }
@@ -5809,7 +6375,8 @@ public sealed class RiscVCodeGenerator
 
             if (location.Kind == AbiLocationKind.Stack)
             {
-                StoreToMemory(source, Sp, _allocation.Frame.OutgoingArgumentAreaOffset + location.StackByteOffset(_allocationOptions.StackArgumentSlotSize), size);
+                (MachineRegister destinationBase, int destinationOffset) = OutgoingArgument(location);
+                StoreToMemory(source, destinationBase, destinationOffset, size);
                 return;
             }
 
@@ -6383,6 +6950,12 @@ public sealed class RiscVCodeGenerator
 
             ClearIntegerRepresentationFacts();
             _owner._text.DefineLabel(_epilogueLabel);
+            EmitFrameTeardown();
+            EmitReturnInstruction();
+        }
+
+        private void EmitFrameTeardown()
+        {
             var secondStep = _totalFrameSize - _firstStackStep;
             if (_allocation.Frame.HasDynamicStack)
             {
@@ -6395,7 +6968,6 @@ public sealed class RiscVCodeGenerator
             foreach (var pair in _allocation.Frame.SavedRegisterOffsets.OrderByDescending(static p => p.Value))
                 LoadFromMemory(pair.Key, Sp, pair.Value - secondStep, RegisterSaveSize(pair.Key), signed: false);
             AdjustStack(_firstStackStep);
-            EmitReturnInstruction();
         }
 
         private void EmitParallelCopy(LirInstruction instruction)
@@ -6749,7 +7321,7 @@ public sealed class RiscVCodeGenerator
                 }
 
                 var canonical = CanonicalIntegerRepresentation(register.Type);
-                if (canonical.IsKnown && !_narrowStoreOnlyValues.Contains(register) && !GetIntegerRepresentation(alloc.PhysicalRegister).IsKnown)
+                if (canonical.IsKnown && !_lowBits.IsLowBitsOnly(register) && !GetIntegerRepresentation(alloc.PhysicalRegister).IsKnown)
                     SetIntegerRepresentation(alloc.PhysicalRegister, canonical);
                 return alloc.PhysicalRegister;
             }
@@ -7116,6 +7688,11 @@ public sealed class RiscVCodeGenerator
             if (IsPowerOfTwo(scale))
             {
                 EmitShiftImmediate(RVInstrKind.Slli, destination, index, Log2(scale));
+                return destination;
+            }
+            if (TryPlanMultiply(scale, _owner._machineTarget.HasB, out MultiplyPlan plan))
+            {
+                EmitMultiply(destination, index, plan, wordOp: false, scratch);
                 return destination;
             }
             if (!_owner._machineTarget.HasM)
@@ -7594,6 +8171,13 @@ public sealed class RiscVCodeGenerator
                 return;
             }
 
+            ulong bits = size == 4 ? BitConverter.SingleToUInt32Bits((float)number) : BitConverter.DoubleToUInt64Bits(number);
+            if (IsFloatRegister(destination) && _owner._machineTarget.Has(RVIsaFlags.Zfa) && RVFloatConstants.TryFind(bits, size == 8, out int index))
+            {
+                Emit(new RVInstruction(size == 4 ? RVInstrKind.FliS : RVInstrKind.FliD, ToAnyRegister(destination), RVRegister.Invalid, RVRegister.Invalid, index));
+                return;
+            }
+
             if (Math.Round(number) == number && Math.Abs(number) < 2048 && BitConverter.DoubleToInt64Bits(number) != long.MinValue)
             {
                 var integer = MachineRegister.X0;
@@ -7741,6 +8325,13 @@ public sealed class RiscVCodeGenerator
 
             if (!_owner._target.Is64Bit)
                 throw new OverflowException("Immediate does not fit RV32 register.");
+
+            if (_owner._machineTarget.HasB && BitOperations.IsPow2(unchecked((ulong)value)))
+            {
+                EmitShiftImmediate(RVInstrKind.Bseti, destination, MachineRegister.X0, BitOperations.TrailingZeroCount(unchecked((ulong)value)));
+                SetIntegerRepresentation(destination, representation);
+                return;
+            }
 
             // A short shift-and-add chain beats the pool, which costs the same instructions plus a load
             var plan = new List<WideImmediateStep>();
@@ -8011,7 +8602,7 @@ public sealed class RiscVCodeGenerator
         // A value nothing reads above its own width is already what its every use wants
         private void NormalizeResultRegister(MachineRegister destination, LirVirtualRegister result)
         {
-            if (_narrowStoreOnlyValues.Contains(result))
+            if (_lowBits.IsLowBitsOnly(result))
                 return;
             NormalizeScalarRegister(destination, result.Type);
         }
@@ -8361,6 +8952,36 @@ public sealed class RiscVCodeGenerator
                 case RVInstrKind.CzeroNez:
                     fact = source;
                     break;
+                case RVInstrKind.Bclri when source.Kind == IntegerRepresentationKind.ZeroExtended:
+                    fact = source;
+                    break;
+                case RVInstrKind.Bclri:
+                    fact = CommonSignExtension(source, RepresentationForConstant(~(1L << instruction.Immediate)));
+                    break;
+                case RVInstrKind.Bseti:
+                case RVInstrKind.Binvi:
+                    {
+                        IntegerRepresentationFact bit = RepresentationForConstant(1L << instruction.Immediate);
+                        fact = source.Kind == IntegerRepresentationKind.ZeroExtended && bit.IsKnown
+                            ? IntegerRepresentationFact.ZeroExtended(Math.Max(source.Bits, bit.Bits))
+                            : CommonSignExtension(source, bit);
+                        break;
+                    }
+                case RVInstrKind.Bext:
+                case RVInstrKind.Bexti:
+                    fact = IntegerRepresentationFact.ZeroExtended(1);
+                    break;
+                case RVInstrKind.Andn when source.Kind == IntegerRepresentationKind.ZeroExtended:
+                    fact = source;
+                    break;
+                case RVInstrKind.Andn:
+                case RVInstrKind.Orn:
+                case RVInstrKind.Xnor:
+                    fact = CommonSignExtension(source, GetIntegerRepresentation(instruction.Rs2));
+                    break;
+                case RVInstrKind.SlliUw when instruction.Immediate < 32:
+                    fact = IntegerRepresentationFact.ZeroExtended(32 + instruction.Immediate);
+                    break;
                 case RVInstrKind.AddUw when instruction.Rs2 == RVRegister.X0:
                     fact = IntegerRepresentationFact.ZeroExtended(32);
                     break;
@@ -8387,28 +9008,19 @@ public sealed class RiscVCodeGenerator
             _integerRepresentationFacts[rd] = fact;
         }
 
+        // The narrowest fact holds, so 0xffffff zero-extended from 24 bits needs no sign extension as an int
         private static IntegerRepresentationFact RepresentationForConstant(long value)
         {
             if (value >= 0)
             {
-                if (value <= 1)
-                    return IntegerRepresentationFact.ZeroExtended(1);
-                if (value <= byte.MaxValue)
-                    return IntegerRepresentationFact.ZeroExtended(8);
-                if (value <= ushort.MaxValue)
-                    return IntegerRepresentationFact.ZeroExtended(16);
-                if ((ulong)value <= uint.MaxValue)
-                    return IntegerRepresentationFact.ZeroExtended(32);
-                return IntegerRepresentationFact.Unknown;
+                return value <= uint.MaxValue
+                    ? IntegerRepresentationFact.ZeroExtended(Math.Max(1, 64 - BitOperations.LeadingZeroCount((ulong)value)))
+                    : IntegerRepresentationFact.Unknown;
             }
 
-            if (value >= sbyte.MinValue)
-                return IntegerRepresentationFact.SignExtended(8);
-            if (value >= short.MinValue)
-                return IntegerRepresentationFact.SignExtended(16);
-            if (value >= int.MinValue)
-                return IntegerRepresentationFact.SignExtended(32);
-            return IntegerRepresentationFact.Unknown;
+            return value >= int.MinValue
+                ? IntegerRepresentationFact.SignExtended(65 - BitOperations.LeadingZeroCount((ulong)~value))
+                : IntegerRepresentationFact.Unknown;
         }
 
         // Bitwise results and min/max keep the extension both sources share; zero-extended from n bits is sign-extended from n + 1
@@ -8433,9 +9045,12 @@ public sealed class RiscVCodeGenerator
         }
 
         private void EmitCall(string label)
+            => EmitRelocatedJal(RVRegister.X1, label);
+
+        private void EmitRelocatedJal(RVRegister link, string label)
         {
             var offset = _owner._text.ByteLength;
-            Emit(RVInstruction.J(RVInstrKind.Jal, RVRegister.X1, label));
+            Emit(RVInstruction.J(RVInstrKind.Jal, link, label));
             _owner._text.AddRelocation(offset, label, 0, RVObjectRelocationKind.Jal20);
         }
 
@@ -8972,6 +9587,300 @@ public sealed class RiscVCodeGenerator
                 _instructions.AddRange(rewritten);
             }
         }
+
+        // Every instruction a 16-bit form expresses takes it, then each branch and jump whose label the shrinking layout brings within reach, which only ever shortens other distances
+        public void Compress(List<RVObjectSymbol> symbols, RVTarget target)
+        {
+            if (!target.HasC || _labels.Values.Any(static offset => offset % 4 != 0) || _relocations.Any(static relocation => relocation.Offset % 4 != 0))
+                return;
+
+            int count = _instructions.Count;
+            var relocated = new HashSet<int>();
+            foreach (RVObjectRelocation relocation in _relocations)
+            {
+                if (relocation.Kind is not (RVObjectRelocationKind.Branch12 or RVObjectRelocationKind.Jal20))
+                    relocated.Add(relocation.Offset / 4);
+            }
+
+            var jumps = new List<int>();
+            for (int i = 0; i < count; i++)
+            {
+                RVInstruction instruction = _instructions[i];
+                if (instruction.Symbol is not null)
+                {
+                    if (IsLocalLabel(instruction.Symbol) && _labels.ContainsKey(instruction.Symbol) && !relocated.Contains(i))
+                        jumps.Add(i);
+                }
+                else if (!relocated.Contains(i) && TryCompress(instruction, target, out RVInstruction compressed))
+                {
+                    _instructions[i] = compressed;
+                }
+            }
+
+            var offsets = new int[count + 1];
+            for (bool changed = true; changed;)
+            {
+                for (int i = 0; i < count; i++)
+                    offsets[i + 1] = offsets[i] + RVInstructionTable.GetEncodedSize(_instructions[i].Opcode);
+                changed = false;
+                foreach (int i in jumps)
+                {
+                    RVInstruction jump = _instructions[i];
+                    if (RVInstructionTable.IsCompressed(jump.Opcode))
+                        continue;
+                    int displacement = offsets[_labels[jump.Symbol!] / 4] - offsets[i];
+                    if (TryCompressJump(jump, target, displacement, out RVInstruction compressed))
+                    {
+                        _instructions[i] = compressed;
+                        changed = true;
+                    }
+                }
+            }
+
+            foreach (string label in _labels.Keys.ToArray())
+                _labels[label] = offsets[_labels[label] / 4];
+            for (int i = 0; i < _relocations.Count; i++)
+            {
+                RVObjectRelocation relocation = _relocations[i];
+                _relocations[i] = new RVObjectRelocation(relocation.SectionName, offsets[relocation.Offset / 4], relocation.SymbolName, relocation.Addend, relocation.Kind);
+            }
+
+            for (int i = 0; i < symbols.Count; i++)
+            {
+                RVObjectSymbol symbol = symbols[i];
+                if (symbol.SectionName != Name)
+                    continue;
+                int start = offsets[symbol.Offset / 4];
+                int end = offsets[(symbol.Offset + symbol.Size) / 4];
+                symbols[i] = new RVObjectSymbol(symbol.Name, symbol.SectionName, start, end - start, symbol.Binding, symbol.Kind, symbol.IsTentative);
+            }
+        }
+
+        // A function label may be bound elsewhere when programs are composed, a block label never is
+        private static bool IsLocalLabel(string label)
+            => label.StartsWith(".L", StringComparison.Ordinal) || label.StartsWith("__riscv_relax_skip_", StringComparison.Ordinal);
+
+        private static bool TryCompress(RVInstruction instruction, RVTarget target, out RVInstruction compressed)
+        {
+            compressed = default;
+            if (!target.HasC || instruction.HasSymbol)
+                return false;
+
+            RVRegister rd = instruction.Rd;
+            RVRegister rs1 = instruction.Rs1;
+            RVRegister rs2 = instruction.Rs2;
+            int immediate = instruction.Immediate;
+            bool zcb = target.Has(RVIsaFlags.Zcb);
+            RVInstrKind opcode = RVInstrKind.Invalid;
+            switch (instruction.Opcode)
+            {
+                case RVInstrKind.Addi when rd == RVRegister.X0:
+                    if (rs1 == RVRegister.X0 && immediate == 0)
+                        opcode = RVInstrKind.CNop;
+                    break;
+                case RVInstrKind.Addi when rs1 == RVRegister.X0:
+                    if (FitsSigned6(immediate))
+                        (opcode, rs1) = (RVInstrKind.CLi, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Addi when immediate == 0:
+                    (opcode, rs2, rs1) = (RVInstrKind.CMv, rs1, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Addi when rd == rs1 && rd == RVRegister.X2:
+                    if (immediate % 16 == 0 && immediate is >= -512 and <= 496)
+                        (opcode, rd, rs1) = (RVInstrKind.CAddi16Sp, RVRegister.Invalid, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Addi when rd == rs1:
+                    if (FitsSigned6(immediate))
+                        (opcode, rs1) = (RVInstrKind.CAddi, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Addi when rs1 == RVRegister.X2:
+                    if (IsShort(rd) && immediate % 4 == 0 && immediate is > 0 and <= 1020)
+                        (opcode, rs1) = (RVInstrKind.CAddi4Spn, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Addiw when rd == rs1 && rd != RVRegister.X0:
+                    if (FitsSigned6(immediate))
+                        (opcode, rs1) = (RVInstrKind.CAddiw, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Lui when rd is not (RVRegister.X0 or RVRegister.X2):
+                    // lui takes its 20-bit field either sign-extended or as the raw pattern
+                    int upper = immediate >= 0x80000 ? immediate - 0x100000 : immediate;
+                    if (upper != 0 && FitsSigned6(upper))
+                        (opcode, immediate) = (RVInstrKind.CLui, upper);
+                    break;
+                case RVInstrKind.Slli when rd == rs1 && rd != RVRegister.X0 && immediate > 0:
+                    opcode = RVInstrKind.CSlli;
+                    rs1 = RVRegister.Invalid;
+                    break;
+                case RVInstrKind.Srli or RVInstrKind.Srai when rd == rs1 && IsShort(rd) && immediate > 0:
+                    opcode = instruction.Opcode == RVInstrKind.Srli ? RVInstrKind.CSrli : RVInstrKind.CSrai;
+                    rs1 = RVRegister.Invalid;
+                    break;
+                case RVInstrKind.Andi when rd == rs1 && IsShort(rd):
+                    if (FitsSigned6(immediate))
+                        (opcode, rs1) = (RVInstrKind.CAndi, RVRegister.Invalid);
+                    else if (zcb && immediate == 0xff)
+                        (opcode, rs1, immediate) = (RVInstrKind.CZextB, RVRegister.Invalid, 0);
+                    break;
+                case RVInstrKind.Xori when rd == rs1 && IsShort(rd) && zcb && immediate == -1:
+                    (opcode, rs1, immediate) = (RVInstrKind.CNot, RVRegister.Invalid, 0);
+                    break;
+                case RVInstrKind.Add when rd != RVRegister.X0:
+                    if (rs1 == RVRegister.X0 || rs2 == RVRegister.X0)
+                    {
+                        RVRegister source = rs1 == RVRegister.X0 ? rs2 : rs1;
+                        if (source != RVRegister.X0)
+                            (opcode, rs1, rs2) = (RVInstrKind.CMv, RVRegister.Invalid, source);
+                    }
+                    else if (rd == rs1 || rd == rs2)
+                    {
+                        (opcode, rs2, rs1) = (RVInstrKind.CAdd, rd == rs1 ? rs2 : rs1, RVRegister.Invalid);
+                    }
+                    break;
+                case RVInstrKind.Sub:
+                    opcode = ShortPair(ref rd, ref rs1, ref rs2, commutative: false) ? RVInstrKind.CSub : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Subw:
+                    opcode = ShortPair(ref rd, ref rs1, ref rs2, commutative: false) ? RVInstrKind.CSubw : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Xor:
+                    opcode = ShortPair(ref rd, ref rs1, ref rs2, commutative: true) ? RVInstrKind.CXor : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Or:
+                    opcode = ShortPair(ref rd, ref rs1, ref rs2, commutative: true) ? RVInstrKind.COr : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.And:
+                    opcode = ShortPair(ref rd, ref rs1, ref rs2, commutative: true) ? RVInstrKind.CAnd : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Addw:
+                    opcode = ShortPair(ref rd, ref rs1, ref rs2, commutative: true) ? RVInstrKind.CAddw : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Mul when zcb:
+                    opcode = ShortPair(ref rd, ref rs1, ref rs2, commutative: true) ? RVInstrKind.CMul : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.AddUw when zcb && rd == rs1 && IsShort(rd) && rs2 == RVRegister.X0:
+                    (opcode, rs1, rs2) = (RVInstrKind.CZextW, RVRegister.Invalid, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.ZextH or RVInstrKind.SextB or RVInstrKind.SextH when zcb && rd == rs1 && IsShort(rd):
+                    opcode = instruction.Opcode switch
+                    {
+                        RVInstrKind.ZextH => RVInstrKind.CZextH,
+                        RVInstrKind.SextB => RVInstrKind.CSextB,
+                        _ => RVInstrKind.CSextH,
+                    };
+                    (rs1, rs2) = (RVRegister.Invalid, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Lw:
+                    opcode = rs1 == RVRegister.X2 && rd != RVRegister.X0 && IsScaled(immediate, 4, 252) ? RVInstrKind.CLwSp
+                        : IsShort(rd) && IsShort(rs1) && IsScaled(immediate, 4, 124) ? RVInstrKind.CLw
+                        : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Ld:
+                    opcode = rs1 == RVRegister.X2 && rd != RVRegister.X0 && IsScaled(immediate, 8, 504) ? RVInstrKind.CLdSp
+                        : IsShort(rd) && IsShort(rs1) && IsScaled(immediate, 8, 248) ? RVInstrKind.CLd
+                        : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Lbu when zcb && IsShort(rd) && IsShort(rs1) && immediate is >= 0 and <= 3:
+                    opcode = RVInstrKind.CLbu;
+                    break;
+                case RVInstrKind.Lhu or RVInstrKind.Lh when zcb && IsShort(rd) && IsShort(rs1) && immediate is 0 or 2:
+                    opcode = instruction.Opcode == RVInstrKind.Lhu ? RVInstrKind.CLhu : RVInstrKind.CLh;
+                    break;
+                case RVInstrKind.Fld when IsShortFloat(rd) && IsShort(rs1) && IsScaled(immediate, 8, 248):
+                    opcode = RVInstrKind.CFld;
+                    break;
+                case RVInstrKind.Sw:
+                    opcode = rs1 == RVRegister.X2 && IsScaled(immediate, 4, 252) ? RVInstrKind.CSwSp
+                        : IsShort(rs2) && IsShort(rs1) && IsScaled(immediate, 4, 124) ? RVInstrKind.CSw
+                        : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Sd:
+                    opcode = rs1 == RVRegister.X2 && IsScaled(immediate, 8, 504) ? RVInstrKind.CSdSp
+                        : IsShort(rs2) && IsShort(rs1) && IsScaled(immediate, 8, 248) ? RVInstrKind.CSd
+                        : RVInstrKind.Invalid;
+                    break;
+                case RVInstrKind.Sb when zcb && IsShort(rs2) && IsShort(rs1) && immediate is >= 0 and <= 3:
+                    opcode = RVInstrKind.CSb;
+                    break;
+                case RVInstrKind.Sh when zcb && IsShort(rs2) && IsShort(rs1) && immediate is 0 or 2:
+                    opcode = RVInstrKind.CSh;
+                    break;
+                case RVInstrKind.Fsd when IsShortFloat(rs2) && IsShort(rs1) && IsScaled(immediate, 8, 248):
+                    opcode = RVInstrKind.CFsd;
+                    break;
+                case RVInstrKind.Jalr when immediate == 0 && rs1 != RVRegister.X0 && rd is RVRegister.X0 or RVRegister.X1:
+                    (opcode, rd) = (rd == RVRegister.X0 ? RVInstrKind.CJr : RVInstrKind.CJalr, RVRegister.Invalid);
+                    break;
+                case RVInstrKind.Ebreak:
+                    opcode = RVInstrKind.CEbreak;
+                    break;
+            }
+
+            if (opcode == RVInstrKind.Invalid || !target.Has(RVInstructionTable.Get(opcode).RequiredIsa) ||
+                RVInstructionTable.Get(opcode).Requires64Bit && !target.Is64Bit || RVInstructionTable.Get(opcode).Requires32Bit && target.Is64Bit)
+            {
+                return false;
+            }
+
+            compressed = new RVInstruction(opcode, rd, rs1, rs2, immediate, flags: instruction.Flags);
+            return true;
+        }
+
+        private static bool TryCompressJump(RVInstruction instruction, RVTarget target, int displacement, out RVInstruction compressed)
+        {
+            compressed = default;
+            if (!target.HasC || (displacement & 1) != 0)
+                return false;
+
+            switch (instruction.Opcode)
+            {
+                case RVInstrKind.Beq or RVInstrKind.Bne when displacement is >= -256 and <= 254:
+                    RVRegister tested = instruction.Rs2 == RVRegister.X0 ? instruction.Rs1 : instruction.Rs1 == RVRegister.X0 ? instruction.Rs2 : RVRegister.Invalid;
+                    if (!IsShort(tested))
+                        return false;
+                    compressed = new RVInstruction(instruction.Opcode == RVInstrKind.Beq ? RVInstrKind.CBeqz : RVInstrKind.CBnez,
+                        rs1: tested, symbol: instruction.Symbol, relocationKind: instruction.RelocationKind);
+                    return true;
+                case RVInstrKind.Jal when displacement is >= -2048 and <= 2046:
+                    if (instruction.Rd == RVRegister.X0)
+                        compressed = new RVInstruction(RVInstrKind.CJ, symbol: instruction.Symbol, relocationKind: instruction.RelocationKind);
+                    else if (instruction.Rd == RVRegister.X1 && target.Is32Bit)
+                        compressed = new RVInstruction(RVInstrKind.CJal, symbol: instruction.Symbol, relocationKind: instruction.RelocationKind);
+                    else
+                        return false;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool ShortPair(ref RVRegister rd, ref RVRegister rs1, ref RVRegister rs2, bool commutative)
+        {
+            if (!IsShort(rd))
+                return false;
+            if (rd == rs1 && IsShort(rs2))
+            {
+                rs1 = RVRegister.Invalid;
+                return true;
+            }
+            if (commutative && rd == rs2 && IsShort(rs1))
+            {
+                (rs2, rs1) = (rs1, RVRegister.Invalid);
+                return true;
+            }
+            return false;
+        }
+
+        private static bool FitsSigned6(int value)
+            => value is >= -32 and <= 31;
+
+        private static bool IsScaled(int value, int scale, int max)
+            => value >= 0 && value <= max && value % scale == 0;
+
+        private static bool IsShort(RVRegister register)
+            => RVRegisters.IsInteger(register) && RVRegisters.IntegerIndex(register) is >= 8 and <= 15;
+
+        private static bool IsShortFloat(RVRegister register)
+            => RVRegisters.IsFloat(register) && RVRegisters.FloatIndex(register) is >= 8 and <= 15;
 
         private string CreateRelaxationLabel()
         {

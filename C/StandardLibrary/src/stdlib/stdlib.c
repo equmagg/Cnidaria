@@ -117,26 +117,13 @@ static void* __heap_system_map(size_t size)
 #else
 
 #define __HEAP_GRANULARITY 16
-#define __HEAP_STATIC_BYTES 1048576
 
-// No system allocator here: the arena is one static block
-typedef union __heap_static_block
-{
-    void* pointer;
-    size_t size;
-    long double alignment;
-    unsigned char bytes[__HEAP_STATIC_BYTES];
-} __heap_static_block;
-
-static __heap_static_block __heap_static_storage;
-static int __heap_static_taken;
+// The register VM grants native blocks from its own memory budget
+void* __heap_map(size_t size);
 
 static void* __heap_system_map(size_t size)
 {
-    if (__heap_static_taken != 0 || size > sizeof(__heap_static_storage.bytes))
-        return (void*)0;
-    __heap_static_taken = 1;
-    return (void*)__heap_static_storage.bytes;
+    return __heap_map(size);
 }
 
 #endif

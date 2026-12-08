@@ -155,7 +155,6 @@ public sealed partial class RiscVEmulator : IDisposable
     private const int VectorRegisterCount = 32;
     private readonly int VectorRegisterBytes;
     private const int CacheBlockSize = 64;
-    private const ulong VectorTypeTailAgnostic = 1UL << 6;
     private const ulong VectorTypeMaskAgnostic = 1UL << 7;
     private int VectorLengthBytes => VectorRegisterBytes;
     private const int VectorElementLengthBits = 64;
@@ -212,6 +211,7 @@ public sealed partial class RiscVEmulator : IDisposable
     private bool _hasTrap;
     private RVTrapInfo _lastTrap;
     private ulong _cycle;
+    private bool _devicesPolledAhead;
     private ulong _instret;
     private ulong _reservationAddress;
     private bool _hasReservation;
@@ -418,6 +418,7 @@ public sealed partial class RiscVEmulator : IDisposable
         _hasTrap = false;
         _lastTrap = default;
         _cycle = 0;
+        _devicesPolledAhead = false;
         _instret = 0;
         _reservationAddress = 0;
         _hasReservation = false;
@@ -547,8 +548,13 @@ public sealed partial class RiscVEmulator : IDisposable
             steps++;
             _cycle++;
             _clint.Tick();
-            if ((_cycle & (DevicePollInterval - 1)) == 0 && _polledDevices.Length != 0)
-                PollDevices();
+            if ((_cycle & (DevicePollInterval - 1)) == 0)
+            {
+                if (_devicesPolledAhead)
+                    _devicesPolledAhead = false;
+                else if (_polledDevices.Length != 0)
+                    PollDevices(_clint.MTime);
+            }
             UpdatePendingInterrupts();
 
             ulong interrupt = SelectInterrupt();
@@ -1027,8 +1033,13 @@ public sealed partial class RiscVEmulator : IDisposable
                 case 0x0F: // MISC
                     {
                         uint funct3 = instruction & Funct3Mask;
-                        if (funct3 == 0x0000U || funct3 == 0x1000U)
+                        if (funct3 == 0x0000U)
                             break;
+                        if (funct3 == 0x1000U)
+                        {
+                            _jit?.ClearDispatch();
+                            break;
+                        }
                         if (funct3 != 0x2000U)
                         {
                             trapped = true;
@@ -1122,6 +1133,8 @@ public sealed partial class RiscVEmulator : IDisposable
                                     {
                                         if (_mode < RVPrivilegeMode.Supervisor || (_mode == RVPrivilegeMode.Supervisor && (_mstatus & MstatusTvm) != 0))
                                             trapped = true;
+                                        else
+                                            _jit?.FlushTlb();
                                         goto outer_break;
                                     }
                                     trapped = true;
@@ -1502,9 +1515,6 @@ public sealed partial class RiscVEmulator : IDisposable
                             trapped = true;
                             break;
                         }
-
-                        if (!maskDestination)
-                            FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
 
                         _vstart = 0;
                         _mstatus |= MstatusVsMask;
@@ -2204,10 +2214,10 @@ public sealed partial class RiscVEmulator : IDisposable
     // Devices act on their own this often, in instructions, which at the default clock is every 0.1 ms of guest time
     private const ulong DevicePollInterval = 1024;
 
-    private void PollDevices()
+    private void PollDevices(ulong time)
     {
         foreach (var device in _polledDevices)
-            device.Poll(_clint.MTime, _ram, _ramBase);
+            device.Poll(time, _ram, _ramBase);
         RefreshDeviceInterrupts();
     }
 
@@ -3262,7 +3272,7 @@ public sealed partial class RiscVEmulator : IDisposable
         if (address >= _ramBase && offset <= (ulong)(_ram.Length - size))
         {
             if (_jit is JitState jit && jit.TrackingPageTables)
-                jit.ProtectPage((int)(offset >> 12));
+                jit.ProtectTableEntry((int)offset);
             value = size switch
             {
                 1 => _ram[(int)offset],
@@ -3335,6 +3345,14 @@ public sealed partial class RiscVEmulator : IDisposable
         return false;
     }
 
+    // Native code and the JIT's TLBs were built from protected pages; a write spans at most two
+    private void NoteRamWrite(int offset, int length)
+    {
+        if (_jit is JitState jit && (jit.ProtectedPages[offset >> 12] || jit.ProtectedPages[(offset + length - 1) >> 12])
+            && jit.Invalidates(offset, length))
+            jit.FlushTlb();
+    }
+
     private bool TryWritePhysical(ulong address, int size, ulong value, out ulong trapCause, out ulong trapValue)
     {
         trapCause = 0;
@@ -3342,6 +3360,7 @@ public sealed partial class RiscVEmulator : IDisposable
         ulong offset = address - _ramBase;
         if (address >= _ramBase && offset <= (ulong)(_ram.Length - size))
         {
+            NoteRamWrite((int)offset, size);
             _ram[(int)offset] = (byte)value;
             if (size >= 2)
                 _ram[(int)offset + 1] = (byte)(value >> 8);
@@ -3511,18 +3530,13 @@ public sealed partial class RiscVEmulator : IDisposable
         bool unmasked = ((instruction >> 25) & 1) != 0;
         int vl = (int)_vl;
         int start = (int)_vstart;
-        int elementVlmax = groupBytes / elementBytes;
         ref byte vectorBytes = ref Unsafe.As<VectorRegisterArray, byte>(ref _v);
 
         // The plain case still goes through one memory copy
         if (fields == 1 && addressing == 0 && !faultOnlyFirst && unmasked && start == 0)
         {
             if (TryVectorLoadStore(baseAddress, register, elementBytes, vl * elementBytes, load, out bool trapped, out trapCause, out trapValue))
-            {
-                if (load)
-                    FillVectorAgnosticTail(ref vectorBytes, register, elementBytes, vl, elementVlmax);
                 return true;
-            }
             if (trapped)
                 return false;
         }
@@ -3561,12 +3575,6 @@ public sealed partial class RiscVEmulator : IDisposable
                 _mstatus |= MstatusVsMask;
                 return true;
             }
-        }
-
-        if (load)
-        {
-            for (int f = 0; f < fields; f++)
-                FillVectorAgnosticTail(ref vectorBytes, register + f * groupRegisters, elementBytes, vl, elementVlmax);
         }
 
         _vstart = 0;
@@ -3686,6 +3694,7 @@ public sealed partial class RiscVEmulator : IDisposable
             _ram.AsSpan(firstOffset, firstLength).CopyTo(vector);
         else
         {
+            NoteRamWrite(firstOffset, firstLength);
             vector.Slice(0, firstLength).CopyTo(_ram.AsSpan(firstOffset, firstLength));
             _hasReservation = false;
         }
@@ -3702,7 +3711,10 @@ public sealed partial class RiscVEmulator : IDisposable
             if (load)
                 _ram.AsSpan(secondOffset, secondLength).CopyTo(vector.Slice(firstLength));
             else
+            {
+                NoteRamWrite(secondOffset, secondLength);
                 vector.Slice(firstLength, secondLength).CopyTo(_ram.AsSpan(secondOffset, secondLength));
+            }
         }
 
         _vstart = 0;
@@ -4086,21 +4098,6 @@ public sealed partial class RiscVEmulator : IDisposable
         }
     }
 
-    /// <summary>A tail element is agnostic under vta, and this machine leaves ones there</summary>
-    private void FillVectorAgnosticTail(ref byte vectorBytes, int register, int elementBytes, int vl, int vlmax)
-    {
-        if ((_vtype & VectorTypeTailAgnostic) == 0)
-            return;
-
-        ulong ones = ElementMask(elementBytes * 8);
-        int offset = register * VectorRegisterBytes + vl * elementBytes;
-        for (int i = vl; i < vlmax; i++)
-        {
-            WriteVectorElement(ref vectorBytes, offset, elementBytes, ones);
-            offset += elementBytes;
-        }
-    }
-
     private bool ExecuteVectorScalarMove(uint instruction, int funct3, int vs2, int sewBytes, int vlmax)
     {
         int rd = (int)((instruction >> 7) & 31);
@@ -4124,7 +4121,6 @@ public sealed partial class RiscVEmulator : IDisposable
         if (_vstart < _vl)
         {
             WriteVectorElement(ref vectorBytes, rd * VectorRegisterBytes, sewBytes, _x[rs1] & ElementMask(sewBytes * 8));
-            FillVectorAgnosticTail(ref vectorBytes, rd, sewBytes, 1, vlmax);
         }
         _vstart = 0;
         _mstatus |= MstatusVsMask;
@@ -4164,7 +4160,6 @@ public sealed partial class RiscVEmulator : IDisposable
         if (_vl != 0)
         {
             WriteVectorElement(ref vectorBytes, vd * VectorRegisterBytes, sewBytes, accumulator);
-            FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, 1, VectorRegisterBytes / sewBytes);
         }
         _vstart = 0;
         _mstatus |= MstatusVsMask;
@@ -4308,7 +4303,6 @@ public sealed partial class RiscVEmulator : IDisposable
                 WriteVectorElement(ref vectorBytes, vd * VectorRegisterBytes + packed * sewBytes, sewBytes, element);
                 packed++;
             }
-            FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, packed, vlmax);
             _vstart = 0;
             _mstatus |= MstatusVsMask;
             return true;
@@ -4415,8 +4409,6 @@ public sealed partial class RiscVEmulator : IDisposable
                 WriteVectorElement(ref vectorBytes, destinationOffset, sewBytes, sum & mask);
         }
 
-        if (!maskResult)
-            FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -4446,7 +4438,6 @@ public sealed partial class RiscVEmulator : IDisposable
                 }
                 WriteVectorElement(ref vectorBytes, offset, sewBytes, (ulong)i & mask);
             }
-            FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
             _vstart = 0;
             _mstatus |= MstatusVsMask;
             return true;
@@ -4472,7 +4463,6 @@ public sealed partial class RiscVEmulator : IDisposable
                 if (ReadVectorMaskBitOf(ref vectorBytes, vs2, i))
                     running++;
             }
-            FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
             _vstart = 0;
             _mstatus |= MstatusVsMask;
             return true;
@@ -4558,7 +4548,6 @@ public sealed partial class RiscVEmulator : IDisposable
             WriteVectorElement(ref vectorBytes, destinationOffset, sewBytes, result & mask);
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -4625,7 +4614,6 @@ public sealed partial class RiscVEmulator : IDisposable
             WriteVectorElement(ref vectorBytes, destinationOffset, sewBytes, element & mask);
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -4714,7 +4702,6 @@ public sealed partial class RiscVEmulator : IDisposable
             WriteVectorElement(ref vectorBytes, destinationOffset, wideBytes, wide & wideMask);
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, wideBytes, vl, groupBytes * 2 / wideBytes);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -4746,7 +4733,6 @@ public sealed partial class RiscVEmulator : IDisposable
         if (vl != 0)
         {
             WriteVectorElement(ref vectorBytes, vd * VectorRegisterBytes, wideBytes, accumulator);
-            FillVectorAgnosticTail(ref vectorBytes, vd, wideBytes, 1, VectorRegisterBytes / wideBytes);
         }
         _vstart = 0;
         _mstatus |= MstatusVsMask;
@@ -4785,7 +4771,6 @@ public sealed partial class RiscVEmulator : IDisposable
                 index < (ulong)vlmax ? ReadVectorElement(ref vectorBytes, vs2 * VectorRegisterBytes + (int)index * sewBytes, sewBytes) : 0);
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -4850,7 +4835,6 @@ public sealed partial class RiscVEmulator : IDisposable
             WriteVectorElement(ref vectorBytes, destinationOffset, sewBytes, result);
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -5027,7 +5011,6 @@ public sealed partial class RiscVEmulator : IDisposable
             WriteVectorElement(ref vectorBytes, destinationOffset, 8, VectorFloat64(result));
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, 8, vl, groupBytes >> 2);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -5055,7 +5038,6 @@ public sealed partial class RiscVEmulator : IDisposable
         if (vl != 0)
         {
             WriteVectorElement(ref vectorBytes, vd * VectorRegisterBytes, 8, VectorFloat64(accumulator));
-            FillVectorAgnosticTail(ref vectorBytes, vd, 8, 1, VectorRegisterBytes / 8);
         }
         _vstart = 0;
         _mstatus |= MstatusVsMask;
@@ -5144,7 +5126,6 @@ public sealed partial class RiscVEmulator : IDisposable
             WriteVectorElement(ref vectorBytes, destinationOffset, destinationBytes, result & destinationMask);
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, destinationBytes, vl, wideGroupBytes / destinationBytes);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -5233,7 +5214,6 @@ public sealed partial class RiscVEmulator : IDisposable
             WriteVectorElement(ref vectorBytes, destinationOffset, sewBytes, result);
         }
 
-        FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, vl, vlmax);
         _vstart = 0;
         _mstatus |= MstatusVsMask;
         return true;
@@ -5310,7 +5290,6 @@ public sealed partial class RiscVEmulator : IDisposable
         if (_vstart < _vl)
         {
             WriteVectorElement(ref vectorBytes, rd * VectorRegisterBytes, sewBytes, _f[rs1] & ElementMask(sewBytes * 8));
-            FillVectorAgnosticTail(ref vectorBytes, rd, sewBytes, 1, vlmax);
         }
         _vstart = 0;
         _mstatus |= MstatusVsMask;
@@ -5360,7 +5339,6 @@ public sealed partial class RiscVEmulator : IDisposable
         if (_vl != 0)
         {
             WriteVectorElement(ref vectorBytes, vd * VectorRegisterBytes, sewBytes, accumulator);
-            FillVectorAgnosticTail(ref vectorBytes, vd, sewBytes, 1, VectorRegisterBytes / sewBytes);
         }
         _vstart = 0;
         _mstatus |= MstatusVsMask;

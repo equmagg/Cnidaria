@@ -13,12 +13,13 @@ internal sealed class LoweringException(SyntaxNode syntax, string message) : Exc
 
 internal sealed class Lowerer
 {
+    private readonly Compilation _compilation;
     private readonly TypeSystem _types;
     private readonly Dictionary<LabelSymbol, (LabelSymbol Break, LabelSymbol Continue, LocalSymbol? Result)> _targets = new();
     private FunctionSymbol _function = null!;
     private int _ordinal;
 
-    private Lowerer(Compilation compilation) => _types = compilation.Binding.Types;
+    private Lowerer(Compilation compilation) { _compilation = compilation; _types = compilation.Binding.Types; }
 
     internal static BoundCompilationUnit Lower(Compilation compilation)
     {
@@ -85,7 +86,7 @@ internal sealed class Lowerer
 
     private BoundExpression Rewrite(BoundExpression expression) => expression switch
     {
-        BoundLiteralExpression or BoundVariableExpression or BoundFunctionReference or BoundPanicExpression => expression,
+        BoundLiteralExpression or BoundVariableExpression or BoundFunctionReference or BoundConstantReference or BoundPanicExpression => expression,
         // Folded expressions become literals, so constant expressions keep their shape for promotion after lowering
         _ when expression.ConstantValue.HasValue => new BoundLiteralExpression(expression.Syntax, expression.Type, expression.ConstantValue.Value),
         BoundBlockExpression block => Block(block),
@@ -95,6 +96,9 @@ internal sealed class Lowerer
         BoundMatchExpression match => Match(match),
         BoundPatternTestExpression test => PatternTest(test),
         BoundControlFlowExpression control => Control(control),
+        BoundClosureExpression closure => Closure(closure),
+        BoundAsmExpression asm => new BoundAsmExpression(asm.Syntax, asm.Type, asm.Template,
+            asm.Operands.Select(o => o with { Input = o.Input is null ? null : Rewrite(o.Input), Output = o.Output is null ? null : Rewrite(o.Output) }).ToImmutableArray(), asm.Options, asm.ClobberAbis),
         BoundBinaryExpression binary when binary.Operator is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken => ShortCircuit(binary),
         BoundBinaryExpression binary => new BoundBinaryExpression(binary.Syntax, binary.Type, binary.Operator, Rewrite(binary.Left), Rewrite(binary.Right)),
         BoundUnaryExpression unary => new BoundUnaryExpression(unary.Syntax, unary.Type, unary.Operator, Rewrite(unary.Operand), unary.ValueCategory, unary.IsRawBorrow),
@@ -232,6 +236,18 @@ internal sealed class Lowerer
         _targets.Remove(loop.Label);
         return Sequence(loop.Syntax, _types.Unit, statements);
     }
+    private BoundClosureExpression Closure(BoundClosureExpression closure)
+    {
+        var prologue = new List<BoundStatement>();
+        for (int i = 0; i < closure.Parameters.Length; i++)
+            if (closure.Parameters[i].Variable != closure.ParameterVariables[i]) BindPattern(closure.Parameters[i], Read(closure.ParameterVariables[i]), null, prologue);
+        BoundExpression body = Rewrite(closure.Body);
+        var lowered = new BoundClosureExpression(closure.Syntax, closure.Closure, closure.Captures.Select(Rewrite).ToImmutableArray(), [], closure.ParameterVariables,
+            new BoundBlockExpression(body.Syntax, body.Type, prologue.ToImmutableArray(), body, []));
+        _compilation.AddLoweredClosure(lowered);
+        return lowered;
+    }
+
     private BoundExpression Control(BoundControlFlowExpression control)
     {
         if (control.Kind == BoundNodeKind.Return)
@@ -343,6 +359,30 @@ internal sealed class Lowerer
                     BindPattern(child, new BoundFieldExpression(child.Syntax, child.InputType, value, field, index, value.ValueCategory), fail, statements);
                 }
                 return;
+            case BoundPatternKind.Slice:
+            {
+                var sequence = (SequenceTypeSymbol)value.Type;
+                ImmutableArray<BoundPattern> elements = pattern.Subpatterns;
+                int rest = elements.IndexOf(elements.FirstOrDefault(e => e.IsRest)!), count = elements.Length - (rest >= 0 ? 1 : 0);
+                BoundExpression? length = sequence.Length is null ? new BoundLengthExpression(pattern.Syntax, _types.Usize, value) : null;
+                if (length is not null)
+                    Check(new BoundBinaryExpression(pattern.Syntax, _types.Bool, rest >= 0 ? SyntaxKind.GreaterThanEqualsToken : SyntaxKind.EqualsEqualsToken,
+                        length, Literal(pattern.Syntax, _types.Usize, new BigInteger(count))));
+                for (int i = 0; i < elements.Length; i++)
+                {
+                    BoundPattern element = elements[i];
+                    if (i == rest)
+                    {
+                        BindPattern(element, new BoundSubsliceExpression(element.Syntax, element.InputType, value, i, elements.Length - i - 1), fail, statements);
+                        continue;
+                    }
+                    BoundExpression index = rest < 0 || i < rest ? Literal(element.Syntax, _types.Usize, new BigInteger(i))
+                        : length is null ? Literal(element.Syntax, _types.Usize, (BigInteger)sequence.Length!.Value - (elements.Length - i))
+                        : new BoundBinaryExpression(element.Syntax, _types.Usize, SyntaxKind.MinusToken, length, Literal(element.Syntax, _types.Usize, new BigInteger(elements.Length - i)));
+                    BindPattern(element, new BoundIndexExpression(element.Syntax, element.InputType, value, index, value.ValueCategory), fail, statements);
+                }
+                return;
+            }
             case BoundPatternKind.Or:
                 LabelSymbol done = Label(pattern.Syntax);
                 foreach (BoundPattern alternative in pattern.Subpatterns)

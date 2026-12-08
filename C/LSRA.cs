@@ -24,8 +24,10 @@ internal interface IScratchNeeds
     ImmutableHashSet<MachineRegister> Registers(ScratchClass classes);
     int SpareCount(ScratchClass scratchClass);
     bool MayFoldLoad(LirInstruction? previous, LirInstruction instruction);
+    LirInstruction? FoldedOperandSource(ImmutableArray<LirInstruction> instructions, int index);
     bool ReadsRightAfterWrite(LirInstruction instruction);
     int StackAccessScratch(int spillAreaEnd, bool dynamicStack);
+    bool PassesBitsUnchanged(LirFunction function, LirInstruction conversion);
 }
 
 public sealed class LSRAOptions
@@ -120,12 +122,15 @@ internal sealed class LinearScanRegisterAllocator
     private readonly ClobberTable _instructionClobbers = new();
     private readonly Dictionary<int, ScratchClass> _scratchKills = new();
     private readonly Dictionary<int, LirAddress> _foldableLoadAddresses = new();
+    private readonly Dictionary<int, LirInstruction> _foldableOperandSources = new();
     private readonly List<InlineAssemblySite> _inlineAssemblySites = new();
     private readonly Dictionary<MachineRegister, int> _incomingRegisterReleasePositions = new();
     private readonly Dictionary<string, ImmutableArray<MachineRegister>> _incomingParameterRegisters = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ImmutableArray<AbiLocation>> _incomingParameterLocations = new(StringComparer.Ordinal);
     private readonly Dictionary<LirVirtualRegister, List<MachineRegister>> _abiPreferences = new();
     private readonly Dictionary<LirVirtualRegister, List<LirVirtualRegister>> _phiWebs = new();
+    private readonly List<(LirVirtualRegister Destination, LirVirtualRegister Source, int Position)> _webCopies = new();
+    private readonly Dictionary<(LirVirtualRegister, LirVirtualRegister), long> _webCopyWeights = new();
     private readonly Dictionary<LirVirtualRegister, LirVirtualRegister> _sameBitsSources = new();
     private readonly Dictionary<LirVirtualRegister, LirInstruction> _definingInstructions = new();
     private readonly IScratchNeeds? _scratchNeeds;
@@ -178,10 +183,13 @@ internal sealed class LinearScanRegisterAllocator
         _instructionClobbers.Clear();
         _scratchKills.Clear();
         _foldableLoadAddresses.Clear();
+        _foldableOperandSources.Clear();
         _inlineAssemblySites.Clear();
         _incomingRegisterReleasePositions.Clear();
         _abiPreferences.Clear();
         _phiWebs.Clear();
+        _webCopies.Clear();
+        _webCopyWeights.Clear();
         _sameBitsSources.Clear();
         _definingInstructions.Clear();
         _generalRegisters = _options.GeneralRegisters;
@@ -200,9 +208,9 @@ internal sealed class LinearScanRegisterAllocator
                 allocations[interval.Register] = VirtualRegisterAllocation.Spilled(interval.Register, interval.Register.RegisterClass);
         }
 
-        AllocateClasses(intervals, new[] { LirRegisterClass.General, LirRegisterClass.Address }, _generalRegisters, allocations, _copyPreferences, _abiPreferences, _phiWebs, _sameBitsSources, _definingInstructions, _target, _options.CallBoundarySplitClasses, _callPositions, _callArgumentTargets, _instructionClobbers, _inlineAssemblySites, _incomingRegisterReleasePositions, CheaperInMemory, SpillWeight);
-        AllocateClasses(intervals, new[] { LirRegisterClass.Floating }, _options.FloatingRegisters, allocations, _copyPreferences, _abiPreferences, _phiWebs, _sameBitsSources, _definingInstructions, _target, _options.CallBoundarySplitClasses, _callPositions, _callArgumentTargets, _instructionClobbers, _inlineAssemblySites, _incomingRegisterReleasePositions, CheaperInMemory, SpillWeight);
-        AllocateClasses(intervals, new[] { LirRegisterClass.Vector }, _options.VectorRegisters, allocations, _copyPreferences, _abiPreferences, _phiWebs, _sameBitsSources, _definingInstructions, _target, _options.CallBoundarySplitClasses, _callPositions, _callArgumentTargets, _instructionClobbers, _inlineAssemblySites, _incomingRegisterReleasePositions, CheaperInMemory, SpillWeight);
+        AllocateClasses(intervals, new[] { LirRegisterClass.General, LirRegisterClass.Address }, _generalRegisters, allocations, _copyPreferences, _abiPreferences, _phiWebs, _webCopyWeights, _sameBitsSources, _definingInstructions, _target, _options.CallBoundarySplitClasses, _callPositions, _callArgumentTargets, _instructionClobbers, _inlineAssemblySites, _incomingRegisterReleasePositions, CheaperInMemory, SpillWeight);
+        AllocateClasses(intervals, new[] { LirRegisterClass.Floating }, _options.FloatingRegisters, allocations, _copyPreferences, _abiPreferences, _phiWebs, _webCopyWeights, _sameBitsSources, _definingInstructions, _target, _options.CallBoundarySplitClasses, _callPositions, _callArgumentTargets, _instructionClobbers, _inlineAssemblySites, _incomingRegisterReleasePositions, CheaperInMemory, SpillWeight);
+        AllocateClasses(intervals, new[] { LirRegisterClass.Vector }, _options.VectorRegisters, allocations, _copyPreferences, _abiPreferences, _phiWebs, _webCopyWeights, _sameBitsSources, _definingInstructions, _target, _options.CallBoundarySplitClasses, _callPositions, _callArgumentTargets, _instructionClobbers, _inlineAssemblySites, _incomingRegisterReleasePositions, CheaperInMemory, SpillWeight);
 
         var scratchOccupants = new Dictionary<MachineRegister, List<(int Start, int End, int Reach, LiveInterval Interval)>>();
         var managedScratch = _scratchNeeds?.Registers(ScratchClass.All);
@@ -372,8 +380,10 @@ internal sealed class LinearScanRegisterAllocator
             var firstDefs = new Dictionary<LirVirtualRegister, int>();
 
             LirInstruction? previous = null;
+            var index = -1;
             foreach (var instruction in block.Instructions)
             {
+                index++;
                 var pos = position;
                 position += 2;
                 RecordInstructionClobbers(instruction, previous, pos);
@@ -386,7 +396,7 @@ internal sealed class LinearScanRegisterAllocator
                     _inlineAssemblySites.Add(CreateInlineAssemblySite(instruction, pos));
                 else if (instruction.Kind == LirInstructionKind.Parameter)
                     RecordIncomingRegisterRelease(instruction, pos);
-                RecordCopyPreferences(instruction);
+                RecordCopyPreferences(instruction, pos);
                 RecordAbiPreferences(instruction);
                 void OnUse(LirVirtualRegister register)
                 {
@@ -403,6 +413,18 @@ internal sealed class LinearScanRegisterAllocator
                 {
                     VisitAddress(previous!.Address!, pos, intervals, OnUse);
                     _foldableLoadAddresses[pos] = previous!.Address!;
+                }
+
+                // The RISC-V emitter may compute a value's one reader from the operands that value is computed from
+                if (_scratchNeeds?.FoldedOperandSource(block.Instructions, index) is LirInstruction folded)
+                {
+                    VisitInstructionUses(folded, pos, intervals, OnUse);
+                    _foldableOperandSources[pos] = folded;
+                    if (instruction.Result is not null && folded.Operands[0].Register is LirVirtualRegister source && ShouldTrack(instruction.Result) &&
+                        ShouldTrack(source) && AreCoalescableClasses(instruction.Result.RegisterClass, source.RegisterClass))
+                    {
+                        AddPreferenceEdge(instruction.Result, source);
+                    }
                 }
 
                 // The result is written before the right operand is read, so the two cannot share a register
@@ -523,7 +545,8 @@ internal sealed class LinearScanRegisterAllocator
                 }
                 else
                 {
-                    end = start;
+                    // Even an unused result overwrites its physical register at the definition
+                    end = start + 1;
                 }
 
                 // A value that arrives live and is written again later in the block is dead between
@@ -537,11 +560,11 @@ internal sealed class LinearScanRegisterAllocator
                     lastRead < rewrite)
                 {
                     interval.AddRange(range.Start, lastRead + 1);
-                    interval.AddRange(rewrite, Math.Max(rewrite, end));
+                    interval.AddRange(rewrite, Math.Max(rewrite + 1, end));
                     continue;
                 }
 
-                interval.AddRange(start, Math.Max(start, end));
+                interval.AddRange(start, Math.Max(start + 1, end));
             }
         }
 
@@ -551,6 +574,13 @@ internal sealed class LinearScanRegisterAllocator
                 continue;
 
             intervals.Add(register, new LiveInterval(register, 0, 0));
+        }
+
+        foreach (var (destination, source, copyPosition) in _webCopies)
+        {
+            long weight = WeightAt(copyPosition);
+            _webCopyWeights[(destination, source)] = _webCopyWeights.GetValueOrDefault((destination, source)) + weight;
+            _webCopyWeights[(source, destination)] = _webCopyWeights.GetValueOrDefault((source, destination)) + weight;
         }
 
         return intervals;
@@ -1152,7 +1182,7 @@ internal sealed class LinearScanRegisterAllocator
         }
     }
 
-    private void RecordCopyPreferences(LirInstruction instruction)
+    private void RecordCopyPreferences(LirInstruction instruction, int position)
     {
         // Convert is included because most conversions are register no-ops or an in-place
         // extension: sharing a register with the source removes the move that carries them
@@ -1186,7 +1216,7 @@ internal sealed class LinearScanRegisterAllocator
                 if (instruction.Operands[i].Register is LirVirtualRegister value)
                 {
                     AddCopyPreference(instruction.Result, value);
-                    JoinPhiWeb(instruction.Result, value);
+                    JoinPhiWeb(instruction.Result, value, position);
                 }
             }
             return;
@@ -1200,7 +1230,7 @@ internal sealed class LinearScanRegisterAllocator
             if (copy.Source.Kind == LirOperandKind.Register && copy.Source.Register is not null)
             {
                 AddCopyPreference(copy.Destination, copy.Source.Register);
-                JoinPhiWeb(copy.Destination, copy.Source.Register);
+                JoinPhiWeb(copy.Destination, copy.Source.Register, position);
             }
         }
     }
@@ -1219,7 +1249,7 @@ internal sealed class LinearScanRegisterAllocator
         LirVirtualRegister result = instruction.Result;
         if (source is null || !ShouldTrack(source) || !ShouldTrack(result) ||
             !IsGeneralLikeClass(source.RegisterClass) || !IsGeneralLikeClass(result.RegisterClass) ||
-            !HoldsSameBits(source.Type, result.Type))
+            !HoldsSameBits(source.Type, result.Type) && _scratchNeeds?.PassesBitsUnchanged(_function, instruction) != true)
         {
             return;
         }
@@ -1247,11 +1277,12 @@ internal sealed class LinearScanRegisterAllocator
         return size >= _target.RegisterSize;
     }
 
-    private void JoinPhiWeb(LirVirtualRegister destination, LirVirtualRegister source)
+    private void JoinPhiWeb(LirVirtualRegister destination, LirVirtualRegister source, int position)
     {
         if (!ShouldTrack(destination) || !ShouldTrack(source) || !AreCoalescableClasses(destination.RegisterClass, source.RegisterClass))
             return;
 
+        _webCopies.Add((destination, source, position));
         var web = PhiWebOf(destination);
         var other = PhiWebOf(source);
         if (ReferenceEquals(web, other))
@@ -1484,6 +1515,7 @@ internal sealed class LinearScanRegisterAllocator
         IReadOnlyDictionary<LirVirtualRegister, List<LirVirtualRegister>> copyPreferences,
         IReadOnlyDictionary<LirVirtualRegister, List<MachineRegister>> abiPreferences,
         IReadOnlyDictionary<LirVirtualRegister, List<LirVirtualRegister>> phiWebs,
+        IReadOnlyDictionary<(LirVirtualRegister, LirVirtualRegister), long> webCopyWeights,
         IReadOnlyDictionary<LirVirtualRegister, LirVirtualRegister> sameBitsSources,
         IReadOnlyDictionary<LirVirtualRegister, LirInstruction> definingInstructions,
         TargetInfo target,
@@ -1500,6 +1532,16 @@ internal sealed class LinearScanRegisterAllocator
             return;
 
         var sharedValueRoots = new Dictionary<LirVirtualRegister, LirVirtualRegister>();
+        var sameBitsResults = new Dictionary<LirVirtualRegister, List<LirVirtualRegister>>();
+        foreach (var (result, source) in sameBitsSources)
+        {
+            if (!sameBitsResults.TryGetValue(source, out var results))
+            {
+                results = new List<LirVirtualRegister>();
+                sameBitsResults.Add(source, results);
+            }
+            results.Add(result);
+        }
 
         var intervals = allIntervals.Values
             .Where(i => !allocations.ContainsKey(i.Register) && registerClasses.Contains(i.Register.RegisterClass))
@@ -1513,6 +1555,23 @@ internal sealed class LinearScanRegisterAllocator
         bool CrossesCalls(LirVirtualRegister register)
             => callBoundarySplitClasses.Contains(register.RegisterClass) &&
                allIntervals.TryGetValue(register, out var other) && IntervalSpansPosition(other, callPositions);
+
+        // The value lives on in the no-op conversions that will share its register
+        List<LiveInterval> Lifetime(LiveInterval interval)
+        {
+            var lifetime = new List<LiveInterval> { interval };
+            for (var i = 0; i < lifetime.Count; i++)
+            {
+                if (!sameBitsResults.TryGetValue(lifetime[i].Register, out var results))
+                    continue;
+                foreach (var result in results)
+                {
+                    if (allIntervals.TryGetValue(result, out var continued) && !lifetime.Contains(continued))
+                        lifetime.Add(continued);
+                }
+            }
+            return lifetime;
+        }
 
         foreach (var interval in intervals)
         {
@@ -1535,7 +1594,7 @@ internal sealed class LinearScanRegisterAllocator
                 continue;
             }
 
-            MachineRegister reg = PreferredFreeRegister(interval, allowedRegisters, active, allocations, copyPreferences, abiPreferences, phiWebs, valueNumberPreferredRegisters, definingInstructions, target, CrossesCalls(interval.Register), CrossesCalls);
+            MachineRegister reg = PreferredFreeRegister(interval, Lifetime(interval), allowedRegisters, active, allocations, allIntervals, copyPreferences, abiPreferences, phiWebs, webCopyWeights, valueNumberPreferredRegisters, definingInstructions, target, CrossesCalls(interval.Register), CrossesCalls);
             if (reg == MachineRegister.Invalid)
             {
                 SpillAtInterval(interval, active, allocations, valueNumberPreferredRegisters, allowedRegisters, spillWeight);
@@ -1580,18 +1639,22 @@ internal sealed class LinearScanRegisterAllocator
             return false;
         }
 
+        LirVirtualRegister sourceRoot = sharedValueRoots.TryGetValue(source, out LirVirtualRegister? sharedRoot) ? sharedRoot : source;
         LiveInterval? sourceInterval = null;
         foreach (LiveInterval candidate in active)
         {
+            if (!candidate.Overlaps(interval))
+                continue;
             if (ReferenceEquals(candidate.Register, source))
             {
                 sourceInterval = candidate;
                 break;
             }
+            if (ReferenceEquals(candidate.Register, sourceRoot))
+                sourceInterval = candidate;
         }
 
-        if (sourceInterval is null || sourceInterval.RegisterCount != 1 || sourceInterval.Register.HasFixedRegister ||
-            !sourceInterval.Overlaps(interval))
+        if (sourceInterval is null || sourceInterval.RegisterCount != 1 || sourceInterval.Register.HasFixedRegister)
         {
             return false;
         }
@@ -1615,7 +1678,7 @@ internal sealed class LinearScanRegisterAllocator
             }
         }
 
-        root = sharedValueRoots.TryGetValue(source, out LirVirtualRegister? sourceRoot) ? sourceRoot : source;
+        root = sourceRoot;
         if (allIntervals.TryGetValue(root, out LiveInterval? rootInterval))
         {
             foreach (int definition in rootInterval.DefinitionPositions)
@@ -2003,12 +2066,15 @@ internal sealed class LinearScanRegisterAllocator
 
     private static MachineRegister PreferredFreeRegister(
         LiveInterval interval,
+        List<LiveInterval> lifetime,
         ImmutableArray<MachineRegister> physicalRegisters,
         List<LiveInterval> active,
         IReadOnlyDictionary<LirVirtualRegister, VirtualRegisterAllocation> allocations,
+        IReadOnlyDictionary<LirVirtualRegister, LiveInterval> allIntervals,
         IReadOnlyDictionary<LirVirtualRegister, List<LirVirtualRegister>> copyPreferences,
         IReadOnlyDictionary<LirVirtualRegister, List<MachineRegister>> abiPreferences,
         IReadOnlyDictionary<LirVirtualRegister, List<LirVirtualRegister>> phiWebs,
+        IReadOnlyDictionary<(LirVirtualRegister, LirVirtualRegister), long> webCopyWeights,
         IReadOnlyDictionary<ValueNumber, MachineRegister> valueNumberPreferredRegisters,
         IReadOnlyDictionary<LirVirtualRegister, LirInstruction> definingInstructions,
         TargetInfo target,
@@ -2021,16 +2087,18 @@ internal sealed class LinearScanRegisterAllocator
         abiPreferences.TryGetValue(interval.Register, out var preferredRegisters);
         phiWebs.TryGetValue(interval.Register, out var web);
 
-        // A web shares one register: each member placed in one saves its copy, the ABI register the one at the use
+        // A web shares one register: the loop-weighted copies it saves decide, then the members placed in it and the ABI register
         var webPlaced = false;
         if (web is not null)
         {
             Span<int> placed = stackalloc int[256];
+            Span<long> copies = stackalloc long[256];
             foreach (var member in web)
             {
                 if (allocations.TryGetValue(member, out var memberAllocation) && !memberAllocation.IsSpilled)
                 {
                     placed[(int)memberAllocation.PhysicalRegister]++;
+                    copies[(int)memberAllocation.PhysicalRegister] += webCopyWeights.GetValueOrDefault((interval.Register, member));
                     webPlaced = true;
                 }
             }
@@ -2038,18 +2106,21 @@ internal sealed class LinearScanRegisterAllocator
             if (webPlaced)
             {
                 var joined = MachineRegister.Invalid;
+                long joinedCopies = 0;
                 var joinedScore = 0;
                 foreach (var member in web)
                 {
                     if (!allocations.TryGetValue(member, out var memberAllocation) || memberAllocation.IsSpilled)
                         continue;
                     var candidate = memberAllocation.PhysicalRegister;
+                    var candidateCopies = copies[(int)candidate];
                     var score = placed[(int)candidate] + (preferredRegisters is not null && preferredRegisters.Contains(candidate) ? 1 : 0);
-                    if (score <= joinedScore ||
+                    if (candidateCopies < joinedCopies || candidateCopies == joinedCopies && score <= joinedScore ||
                         preferCalleeSaved && !TargetRegisterInfo.IsCalleeSaved(target, candidate) ||
                         !IsFreeRegister(interval, candidate, physicalRegisters, active))
                         continue;
                     joined = candidate;
+                    joinedCopies = candidateCopies;
                     joinedScore = score;
                 }
                 if (joined != MachineRegister.Invalid)
@@ -2133,7 +2204,8 @@ internal sealed class LinearScanRegisterAllocator
         {
             foreach (var register in physicalRegisters)
             {
-                if (TargetRegisterInfo.IsCalleeSaved(target, register) && IsFreeRegister(interval, register, physicalRegisters, active))
+                if (TargetRegisterInfo.IsCalleeSaved(target, register) && IsFreeRegister(interval, register, physicalRegisters, active) &&
+                    !IsHeldForOtherWeb(lifetime, register, web, active, allocations, phiWebs, allIntervals))
                     return register;
             }
         }
@@ -2143,14 +2215,26 @@ internal sealed class LinearScanRegisterAllocator
             foreach (MachineRegister register in physicalRegisters)
             {
                 if (IsFreeRegister(interval, register, physicalRegisters, active) &&
-                    !HoldsOperandOfOtherWeb(definition, register, web, allocations, phiWebs))
+                    !HoldsOperandOfOtherWeb(definition, register, web, allocations, phiWebs) &&
+                    !IsHeldForOtherWeb(lifetime, register, web, active, allocations, phiWebs, allIntervals))
                 {
                     return register;
                 }
             }
         }
 
-        return FirstFreeRegister(interval, physicalRegisters, active);
+        var fallback = MachineRegister.Invalid;
+        foreach (var register in physicalRegisters)
+        {
+            if (!IsFreeRegister(interval, register, physicalRegisters, active))
+                continue;
+            if (!IsHeldForOtherWeb(lifetime, register, web, active, allocations, phiWebs, allIntervals))
+                return register;
+            if (fallback == MachineRegister.Invalid)
+                fallback = register;
+        }
+
+        return fallback;
 
         MachineRegister FreeAbiRegister()
         {
@@ -2165,6 +2249,35 @@ internal sealed class LinearScanRegisterAllocator
             }
             return MachineRegister.Invalid;
         }
+    }
+
+    // A register free only in the hole of a web member's interval is where that web's members still to come want to go
+    private static bool IsHeldForOtherWeb(
+        List<LiveInterval> lifetime,
+        MachineRegister register,
+        List<LirVirtualRegister>? web,
+        List<LiveInterval> active,
+        IReadOnlyDictionary<LirVirtualRegister, VirtualRegisterAllocation> allocations,
+        IReadOnlyDictionary<LirVirtualRegister, List<LirVirtualRegister>> phiWebs,
+        IReadOnlyDictionary<LirVirtualRegister, LiveInterval> allIntervals)
+    {
+        foreach (var holder in active)
+        {
+            if (!holder.Occupies(register) || !phiWebs.TryGetValue(holder.Register, out var holderWeb) || ReferenceEquals(holderWeb, web))
+                continue;
+            foreach (var member in holderWeb)
+            {
+                if (allocations.ContainsKey(member) || !allIntervals.TryGetValue(member, out var pending))
+                    continue;
+                foreach (var part in lifetime)
+                {
+                    if (pending.Overlaps(part))
+                        return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     // A web member in the register of another web's operand dying under it turns that loop's latch copies into a cycle
@@ -2225,17 +2338,6 @@ internal sealed class LinearScanRegisterAllocator
         }
 
         return true;
-    }
-
-    private static MachineRegister FirstFreeRegister(LiveInterval current, ImmutableArray<MachineRegister> physicalRegisters, List<LiveInterval> active)
-    {
-        foreach (var register in physicalRegisters)
-        {
-            if (IsFreeRegister(current, register, physicalRegisters, active))
-                return register;
-        }
-
-        return MachineRegister.Invalid;
     }
 
     private static void SpillAtInterval(
@@ -2720,7 +2822,7 @@ internal sealed class LinearScanRegisterAllocator
         var maxSize = 0;
         foreach (var instruction in _function.Blocks.SelectMany(static b => b.Instructions))
         {
-            if (instruction.Kind != LirInstructionKind.Call || IsInlineIntrinsicCall(instruction))
+            if (instruction.Kind != LirInstructionKind.Call || instruction.IsTailCall || IsInlineIntrinsicCall(instruction))
                 continue;
 
             var size = CAbi.ComputeOutgoingArgumentAreaSize(
@@ -3176,6 +3278,11 @@ internal sealed class LinearScanRegisterAllocator
         vector = Math.Min(vector, roleLimit);
         if (_foldableLoadAddresses.TryGetValue(position, out var foldedAddress))
             CountAddress(foldedAddress);
+        if (_foldableOperandSources.TryGetValue(position, out LirInstruction? foldedSource))
+        {
+            foreach (LirOperand operand in foldedSource.Operands)
+                CountOperand(operand);
+        }
         if (general + vector != 0)
             general += stackAccessScratch;
         var needs = _scratchNeeds!;

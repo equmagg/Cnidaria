@@ -1110,7 +1110,8 @@ public sealed class LirInstruction
     public GimpleStatementAnnotations? SourceInstruction { get; }
     public ValueNumber? ValueNumber { get; }
     public bool IsTerminator => Kind is LirInstructionKind.Jump or LirInstructionKind.Branch or LirInstructionKind.Switch or LirInstructionKind.Return or LirInstructionKind.Unreachable ||
-        (Kind == LirInstructionKind.InlineAssembly && SourceStatement is GimpleAsmStatement { IsGoto: true });
+        IsTailCall || (Kind == LirInstructionKind.InlineAssembly && SourceStatement is GimpleAsmStatement { IsGoto: true });
+    public bool IsTailCall => Kind == LirInstructionKind.Call && Operator == TailCall;
 
     internal LirInstruction(
         int ordinal,
@@ -1161,6 +1162,9 @@ public sealed class LirInstruction
 
     /// <summary>Marks an aggregate return whose value is already stored through the return buffer</summary>
     public const string BufferReturn = "buffer";
+
+    /// <summary>Marks a call that ends the block: the frame is gone before it, and the callee returns to this function's caller</summary>
+    public const string TailCall = "tail";
 
     internal LirInstruction WithResult(LirVirtualRegister result)
         => new LirInstruction(Ordinal, Kind, result, Operands, Address, Operator, ConversionKind, CallSignature,
@@ -1366,6 +1370,7 @@ internal sealed class LirFunctionBuilder
     private ValueRangeTable? _threadingConstants;
     private readonly Dictionary<LirVirtualRegister, LirVirtualRegister> _widenedIndices = new();
     private readonly Dictionary<(LirVirtualRegister Base, long High), (LirVirtualRegister Register, ControlFlowBlock Block)> _displacedBases = new();
+    private readonly Dictionary<(LirVirtualRegister Base, LirVirtualRegister Index, int Scale), (LirVirtualRegister Register, ControlFlowBlock Block)> _indexedBases = new();
     private readonly Dictionary<Symbol, (LirVirtualRegister Register, ControlFlowBlock Block)> _symbolBases = new();
     private readonly HashSet<Symbol> _sharedSymbols = new();
     private readonly Dictionary<ControlFlowBlock, NaturalLoop?> _hoistingLoops = new();
@@ -1407,11 +1412,14 @@ internal sealed class LirFunctionBuilder
     private readonly Dictionary<GimpleTemporaryValue, GimpleVariable> _promotedTemporaries = new();
     private readonly Dictionary<(ControlFlowBlock Source, ControlFlowBlock Target), LirBlock> _edgeSplitBlocks = new();
     private readonly Dictionary<(ControlFlowBlock Source, ControlFlowBlock Target), List<LirParallelCopy>> _edgeCopies = new();
+    private readonly Dictionary<ControlFlowBlock, List<(LirVirtualRegister Register, LirOperand Value)>> _edgeConstants = new();
     private readonly Dictionary<LirBlock, List<LirInstruction>> _instructions = new();
     private readonly HashSet<GimpleName> _usedGimpleNames = new();
     private readonly Dictionary<GimpleName, FoldedOffset> _foldedPointers = new();
     private readonly Dictionary<GimpleName, FoldedOffset> _foldedIndices = new();
     private readonly Dictionary<GimpleName, LirOperand> _materializedFolds = new();
+    private readonly Dictionary<LirVirtualRegister, LirAddress> _frameAddresses = new();
+    private int? _frameLocalBytes;
     private readonly Dictionary<GimpleName, int> _gimpleUseCounts = new();
     private readonly HashSet<ControlFlowBlock> _reachableControlFlowBlocks = new();
     private readonly Dictionary<ControlFlowBlock, GimpleBlockAnnotations> _gimpleBlocksByControlFlowBlock = new();
@@ -1559,8 +1567,29 @@ internal sealed class LirFunctionBuilder
         _selectPlansSealed = true;
     }
 
+    private static bool EndsInTailCall(GimpleBlockAnnotations block)
+    {
+        for (int i = block.Statements.Length - 1; i >= 0; i--)
+        {
+            switch (block.Statements[i].Statement)
+            {
+                case GimpleCallStatement call:
+                    return call.IsTailCall;
+                case GimpleGotoStatement or GimpleReturnStatement or GimpleNopStatement or GimpleDeclarationStatement:
+                    continue;
+                default:
+                    return false;
+            }
+        }
+
+        return false;
+    }
+
     private IEnumerable<ControlFlowBlock> EnumerateOptimizedSuccessors(GimpleBlockAnnotations block)
     {
+        if (EndsInTailCall(block))
+            yield break;
+
         var terminator = block.Statements.Length == 0 ? null : block.Statements[^1].Statement;
         switch (terminator)
         {
@@ -1813,7 +1842,7 @@ internal sealed class LirFunctionBuilder
                 continue;
             foreach (GimplePhiOperand operand in phi.Operands)
             {
-                if (_function.ValueNumbering.TryGetConstantValue(operand.Value, out _))
+                if (_function.ValueNumbering.TryGetConstantValue(operand, out _))
                     return true;
             }
         }
@@ -1835,8 +1864,8 @@ internal sealed class LirFunctionBuilder
             if (phi.Variable.Kind == GimpleVariableKind.Memory)
                 continue;
             if (phis.Count == MaxSelectsPerJoin || !IsSelectableScalar(phi.Result.Type) ||
-                FindPhiInput(phi, trueSide) is not GimpleName whenTrue || whenTrue.IsUndefined ||
-                FindPhiInput(phi, falseSide) is not GimpleName whenFalse || whenFalse.IsUndefined)
+                FindPhiInput(phi, trueSide) is not GimpleValue whenTrue || whenTrue is GimpleName { IsUndefined: true } ||
+                FindPhiInput(phi, falseSide) is not GimpleValue whenFalse || whenFalse is GimpleName { IsUndefined: true })
                 return null;
             phis.Add(phi);
         }
@@ -1957,11 +1986,15 @@ internal sealed class LirFunctionBuilder
         }
     }
 
-    private LirOperand SelectInput(LirBlock block, GimpleName input)
+    private LirOperand SelectInput(LirBlock block, GimpleValue input)
         => TryGetSelectConstant(input, out object? value) ? LirOperand.ImmediateValue(value, input.Type) : EmitValue(block, input);
 
-    private bool TryGetSelectConstant(GimpleName input, [NotNullWhen(true)] out object? value)
-        => _function.ValueNumbering.TryGetConstantValue(input, out value) && value is not null && ScalarEvolution.TryGetInteger(value, out _);
+    private bool TryGetSelectConstant(GimpleValue input, [NotNullWhen(true)] out object? value)
+    {
+        value = input is GimpleConstantValue constant ? constant.Value
+            : _function.ValueNumbering.TryGetConstantValue((GimpleName)input, out object? numbered) ? numbered : null;
+        return value is not null && ScalarEvolution.TryGetInteger(value, out _);
+    }
 
     // The outer test of a clamp chooses the same on the inner select's result, and a select taking its bound above the input is a min
     private GimpleName? FindClampedValue(SelectPlan outer)
@@ -2012,16 +2045,16 @@ internal sealed class LirFunctionBuilder
             test.Rhs is GimpleConstantValue constant && ScalarEvolution.TryGetInteger(constant.Value, out bound);
     }
 
-    private bool IsConstantInput(GimpleName? input, long expected, QualifiedType type)
+    private bool IsConstantInput(GimpleValue? input, long expected, QualifiedType type)
     {
-        if (input is null || !_function.ValueNumbering.TryGetConstantValue(input, out object? value) || !ScalarEvolution.TryGetInteger(value, out long actual))
+        if (input is null || !TryGetSelectConstant(input, out object? value) || !ScalarEvolution.TryGetInteger(value, out long actual))
             return false;
 
         int bits = Math.Min(64, Math.Max(1, _target.SizeOf(type)) * 8);
         return ZeroExtend(actual ^ expected, bits) == 0;
     }
 
-    private static GimpleName? FindPhiInput(GimplePhi phi, ControlFlowBlock predecessor)
+    private static GimpleValue? FindPhiInput(GimplePhi phi, ControlFlowBlock predecessor)
     {
         foreach (GimplePhiOperand operand in phi.Operands)
         {
@@ -2032,7 +2065,7 @@ internal sealed class LirFunctionBuilder
         return null;
     }
 
-    private static GimpleName RequirePhiInput(GimplePhi phi, ControlFlowBlock predecessor)
+    private static GimpleValue RequirePhiInput(GimplePhi phi, ControlFlowBlock predecessor)
         => FindPhiInput(phi, predecessor) ?? throw new InvalidOperationException("A selected phi lost the input of one of its sides.");
 
     private static bool HasOnlyPredecessor(ControlFlowBlock block, ControlFlowBlock predecessor)
@@ -2134,9 +2167,9 @@ internal sealed class LirFunctionBuilder
                 bool selected = _selectedPhis.Contains(phi);
                 foreach (var operand in phi.Operands)
                 {
-                    if (!operand.Value.IsUndefined && operand.Value.Variable.Kind != GimpleVariableKind.Memory &&
-                        StillReaches(operand.Predecessor, phi.Block) && !(selected && TryGetSelectConstant(operand.Value, out _)))
-                        RecordGimpleUse(operand.Value);
+                    if (operand.Name is GimpleName name && !name.IsUndefined && name.Variable.Kind != GimpleVariableKind.Memory &&
+                        StillReaches(operand.Predecessor, phi.Block) && !(selected && TryGetSelectConstant(name, out _)))
+                        RecordGimpleUse(name);
                 }
             }
 
@@ -2230,9 +2263,7 @@ internal sealed class LirFunctionBuilder
                 operands[0].Name is GimpleName source && !operands[0].IsAddress && source.Type.Type is PointerType)
             {
                 _pointers[name] = (block, new FoldedOffset(source, null, 0, 0));
-                if (!_aliases.TryGetValue(source, out List<GimpleName>? aliases))
-                    _aliases[source] = aliases = [];
-                aliases.Add(name);
+                AddAlias(source, name);
                 return;
             }
             if (operands.Length != 2 || assign.Subcode is not (GimpleTreeCode.PlusExpr or GimpleTreeCode.PointerPlusExpr or GimpleTreeCode.MinusExpr))
@@ -2251,7 +2282,10 @@ internal sealed class LirFunctionBuilder
                 {
                     long displacement = (subtract ? -elements : elements) * scale;
                     if (displacement is >= int.MinValue and <= int.MaxValue)
+                    {
                         _pointers[name] = (block, new FoldedOffset(pointer, null, scale, displacement));
+                        AddAlias(pointer, name);
+                    }
                 }
                 else if (!subtract && offset.Name is GimpleName index && !offset.IsAddress && GimpleTypes.IsIntegerLike(index.Type))
                     _pointers[name] = (block, new FoldedOffset(pointer, index, scale, 0));
@@ -2264,6 +2298,13 @@ internal sealed class LirFunctionBuilder
                 !ScalarEvolution.TryGetInteger(step.Value, out long amount) || !ReferenceEquals(value.Type.Type, name.Type.Type))
                 return;
             _indices[name] = (block, new FoldedOffset(value, null, 0, subtract ? -amount : amount));
+        }
+
+        private void AddAlias(GimpleName source, GimpleName name)
+        {
+            if (!_aliases.TryGetValue(source, out List<GimpleName>? aliases))
+                _aliases[source] = aliases = [];
+            aliases.Add(name);
         }
 
         public void Resolve(LirFunctionBuilder builder)
@@ -2318,20 +2359,33 @@ internal sealed class LirFunctionBuilder
         }
     }
 
-    private LirAddress PointerTarget(LirBlock block, GimpleValue original, GimpleOperandInfo? rewritten, QualifiedType type)
+    private LirAddress PointerTarget(LirBlock block, GimpleValue original, GimpleOperandInfo? rewritten, QualifiedType type, bool indexed = false)
     {
         GimpleName? name = rewritten is null ? original as GimpleName : rewritten.IsAddress ? null : rewritten.Name;
         if (name is not null && _foldedPointers.TryGetValue(name, out FoldedOffset offset))
-            return ShareDisplacedBase(block, FoldedAddress(block, offset, type));
+            return ShareDisplacedBase(block, FoldedAddress(block, offset, type, indexed));
 
-        return LirAddress.Indirect(rewritten is null ? EmitValue(block, original) : EmitValue(block, rewritten), type);
+        return AddressThrough(rewritten is null ? EmitValue(block, original) : EmitValue(block, rewritten), type, indexed);
     }
 
-    private LirAddress FoldedAddress(LirBlock block, FoldedOffset offset, QualifiedType type)
+    private LirAddress AddressThrough(LirOperand pointer, QualifiedType type, bool indexed)
+        => pointer.Register is LirVirtualRegister register && _frameAddresses.TryGetValue(register, out LirAddress? slot) &&
+           (TargetRegisterInfo.IsX86(_target) || !indexed && FrameLocalBytes() <= ShortFrameLocalBytes)
+            ? LirAddress.ForField(slot, null, type, 0)
+            : LirAddress.Indirect(pointer, type);
+
+    // Half the 12-bit offset RISC-V and the narrowest ARM accesses reach from the stack pointer, the rest left to spills and outgoing arguments
+    private const int ShortFrameLocalBytes = 1024;
+
+    private int FrameLocalBytes()
+        => _frameLocalBytes ??= _stackSlots.Sum(slot => AlignTo(slot.Size, Math.Max(1, slot.Alignment)));
+
+    private LirAddress FoldedAddress(LirBlock block, FoldedOffset offset, QualifiedType type, bool indexed = false)
     {
+        indexed |= offset.Index is not null;
         LirAddress address = _foldedPointers.TryGetValue(offset.Base, out FoldedOffset inner)
-            ? FoldedAddress(block, inner, type)
-            : LirAddress.Indirect(GetOperand(offset.Base), type);
+            ? FoldedAddress(block, inner, type, indexed)
+            : AddressThrough(GetOperand(offset.Base), type, indexed);
         if (offset.Index is GimpleName index)
         {
             LirOperand? indexOperand = GetOperand(index);
@@ -2400,8 +2454,7 @@ internal sealed class LirFunctionBuilder
 
         foreach ((ControlFlowBlock source, GimplePhi phi) in copied)
         {
-            GimpleName input = RequirePhiInput(phi, source);
-            if (!input.IsUndefined)
+            if (RequirePhiInput(phi, source) is GimpleName input && !input.IsUndefined)
                 RecordGimpleUse(input);
         }
     }
@@ -2475,7 +2528,7 @@ internal sealed class LirFunctionBuilder
                         !StillReaches(operand.Predecessor, phi.Block))
                         continue;
 
-                    var source = GetOperand(operand.Value);
+                    var source = GetPhiInputOperand(operand.Value);
                     if (source.ReferencesSameRegister(destination))
                         continue;
 
@@ -2491,6 +2544,12 @@ internal sealed class LirFunctionBuilder
             }
         }
 
+        foreach (var pair in _edgeCopies.ToList())
+        {
+            if (RequiresEdgeSplitForCopies(pair.Key.Source, pair.Key.Target))
+                MoveEdgeConstantsBeforeBranch(pair.Key.Source, pair.Key.Target, pair.Value);
+        }
+
         foreach (var pair in _edgeCopies)
         {
             var source = pair.Key.Source;
@@ -2501,6 +2560,52 @@ internal sealed class LirFunctionBuilder
             var name = "edge_" + source.Ordinal.ToString(CultureInfo.InvariantCulture) + "_to_" + target.Ordinal.ToString(CultureInfo.InvariantCulture);
             var split = NewBlock(name, sourceBlock: source, isEdgeSplit: true);
             _edgeSplitBlocks.Add(pair.Key, split);
+        }
+    }
+
+    // Unless its block dominates the branch the phi result is dead on the other side and can take the constant before it
+    private void MoveEdgeConstantsBeforeBranch(ControlFlowBlock source, ControlFlowBlock target, List<LirParallelCopy> copies)
+    {
+        if (target.Dominates(source) || !_gimpleBlocksByControlFlowBlock.TryGetValue(source, out var sourceBlock) ||
+            sourceBlock.Statements.Length == 0 || sourceBlock.Statements[^1].Statement is not GimpleCondStatement)
+            return;
+
+        for (var i = copies.Count - 1; i >= 0; i--)
+        {
+            if (copies[i].Source.Kind != LirOperandKind.Immediate)
+                continue;
+            if (!_edgeConstants.TryGetValue(source, out var constants))
+            {
+                constants = new List<(LirVirtualRegister Register, LirOperand Value)>();
+                _edgeConstants.Add(source, constants);
+            }
+            constants.Add((copies[i].Destination, copies[i].Source));
+            copies.RemoveAt(i);
+        }
+
+        if (copies.Count == 0)
+            _edgeCopies.Remove((source, target));
+    }
+
+    // A load the x86 emitter would fold into the branch stays next to it
+    private void EmitEdgeConstants(LirBlock block, ControlFlowBlock source)
+    {
+        if (!_edgeConstants.TryGetValue(source, out var constants))
+            return;
+
+        var start = _instructions.TryGetValue(block, out var emitted) ? emitted.Count : 0;
+        foreach (var (register, value) in constants)
+        {
+            Emit(block, LirInstructionKind.Constant, register, ImmutableArray.Create(value), address: null, op: string.Empty, conversionKind: null,
+                callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null, falseTarget: null,
+                sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
+        }
+
+        var instructions = _instructions[block];
+        if (start != 0 && instructions[start - 1] is { Kind: LirInstructionKind.Load } load)
+        {
+            instructions.RemoveAt(start - 1);
+            instructions.Add(load);
         }
     }
 
@@ -2556,6 +2661,7 @@ internal sealed class LirFunctionBuilder
         IndexHoistingLoops();
         _symbolBases.Clear();
         _displacedBases.Clear();
+        _indexedBases.Clear();
         foreach (var gimpleBlock in _function.Blocks)
         {
             if (!_blocksByControlFlowBlock.TryGetValue(gimpleBlock.ControlFlowBlock, out var block))
@@ -2570,7 +2676,11 @@ internal sealed class LirFunctionBuilder
                 EmitEntryParameters(block);
 
             foreach (var instruction in gimpleBlock.Statements)
+            {
                 TranslateInstruction(block, instruction);
+                if (instruction.Statement is GimpleCallStatement { IsTailCall: true })
+                    break;
+            }
 
             EnsureTerminator(block, gimpleBlock.ControlFlowBlock);
             _currentBlock = null;
@@ -2753,12 +2863,8 @@ internal sealed class LirFunctionBuilder
         {
             var key = pair.Key;
             var block = pair.Value;
-            var copies = _edgeCopies.TryGetValue(key, out var copyList)
-                ? copyList.ToImmutableArray()
-                : ImmutableArray<LirParallelCopy>.Empty;
-
-            if (copies.Length != 0)
-                Emit(block, LirInstructionKind.ParallelCopy, null, ImmutableArray<LirOperand>.Empty, address: null, op: string.Empty, conversionKind: null, callSignature: null, parallelCopies: copies, switchCases: default, target: null, trueTarget: null, falseTarget: null, sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
+            if (_edgeCopies.TryGetValue(key, out var copies))
+                EmitParallelCopies(block, copies);
 
             Emit(block, LirInstructionKind.Jump, null, ImmutableArray<LirOperand>.Empty, address: null, op: string.Empty, conversionKind: null, callSignature: null, parallelCopies: default, switchCases: default, target: GetBaseBlock(key.Target), trueTarget: null, falseTarget: null, sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
         }
@@ -2830,6 +2936,7 @@ internal sealed class LirFunctionBuilder
                 break;
 
             case GimpleCondStatement conditional:
+                EmitEdgeConstants(block, instruction.Block);
                 if (GetSelectPlan(instruction.Block) is SelectPlan plan)
                 {
                     EmitSelectRegion(block, plan);
@@ -3244,6 +3351,7 @@ internal sealed class LirFunctionBuilder
             treeCode: GimpleTreeCode.CallExpr);
         _symbolBases.Clear();
         _displacedBases.Clear();
+        _indexedBases.Clear();
         return result;
     }
 
@@ -3373,6 +3481,12 @@ internal sealed class LirFunctionBuilder
 
     private void TranslateCall(LirBlock block, GimpleStatementAnnotations instruction, GimpleCallStatement call)
     {
+        if (call.IsTailCall)
+        {
+            EmitCall(block, instruction, call, functionIndex: 0, destination: null);
+            return;
+        }
+
         var definition = GetPrimaryDefinition(instruction);
         var hasLhsAddress = call.Lhs is not null && definition is null;
         var functionIndex = hasLhsAddress ? 1 : 0;
@@ -4100,7 +4214,7 @@ internal sealed class LirFunctionBuilder
             }
         }
 
-        if (ReferenceEquals(current, place) || !TryGetLocalAggregateKey(current, out key) || !candidates.TryGetValue(key, out var aggregate))
+        if (ReferenceEquals(current, place) || GimpleTypes.IsAggregate(place.Type) || !TryGetLocalAggregateKey(current, out key) || !candidates.TryGetValue(key, out var aggregate))
             return false;
         for (var i = 0; i < aggregate.Leaves.Length; i++)
         {
@@ -4772,11 +4886,11 @@ internal sealed class LirFunctionBuilder
         // A destination the renamer left in memory still needs the result materialized before it is stored
         var storesToMemory = call.Lhs is not null && GetPrimaryDefinition(instruction) is null;
         var needsResult = destination is not null || storesToMemory || RequiresMaterializedCallResult(call.Type);
-        LirVirtualRegister? result = IsVoid(call.Type) || !needsResult
+        LirVirtualRegister? result = call.IsTailCall || IsVoid(call.Type) || !needsResult
             ? null
             : destination ?? NewVirtualRegister(call.Type, sourceName: null, valueNumber: null);
 
-        Emit(block, LirInstructionKind.Call, result, operands.ToImmutable(), address: null, op: string.Empty, conversionKind: null,
+        Emit(block, LirInstructionKind.Call, result, operands.ToImmutable(), address: null, op: call.IsTailCall ? LirInstruction.TailCall : string.Empty, conversionKind: null,
             callSignature: call.FunctionType, parallelCopies: default, switchCases: default, target: null, trueTarget: null, falseTarget: null,
             sourceStatement: call, sourceValue: null, sourceInstruction: instruction, valueNumber: GetDefinitionValueNumber(instruction),
             treeCode: GimpleTreeCode.CallExpr);
@@ -4784,6 +4898,7 @@ internal sealed class LirFunctionBuilder
         // and the prologue, every epilogue and the wider frame cost more than recomputing it does
         _symbolBases.Clear();
         _displacedBases.Clear();
+        _indexedBases.Clear();
         return result is null ? LirOperand.Void : LirOperand.ForRegister(result);
     }
 
@@ -4941,6 +5056,8 @@ internal sealed class LirFunctionBuilder
         Emit(block, LirInstructionKind.AddressOf, result, ImmutableArray<LirOperand>.Empty, address, op: string.Empty, conversionKind: null,
             callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null, falseTarget: null,
             sourceStatement: _currentInstruction?.Statement, sourceValue: sourceValue, sourceInstruction: _currentInstruction, valueNumber: GetValueNumber(expression));
+        if (address.Kind == LirAddressKind.StackSlot && !result.HasFixedRegister)
+            _frameAddresses[result] = address;
         return LirOperand.ForRegister(result);
     }
 
@@ -5007,7 +5124,8 @@ internal sealed class LirFunctionBuilder
         }
         else if (elementAccess.Expression.Type.Type is PointerType)
         {
-            baseAddress = PointerTarget(block, elementAccess.Expression, baseExpression, elementAccess.Type);
+            bool indexed = elementAccess.Index is not null && elementAccess.Index is not GimpleConstantValue;
+            baseAddress = PointerTarget(block, elementAccess.Expression, baseExpression, elementAccess.Type, indexed);
         }
         else if (baseExpression is not null && baseExpression.IsAddress)
         {
@@ -5041,12 +5159,38 @@ internal sealed class LirFunctionBuilder
         }
 
         var scale = _target.SizeOf(elementAccess.Type);
-        if (AddressIndexKey(indexName) is object indexKey && _sharedAddressKeys.Contains(indexKey))
+        bool sharedIndex = AddressIndexKey(indexName) is object indexKey && _sharedAddressKeys.Contains(indexKey);
+        if (sharedIndex)
             index = WidenAddressIndex(block, index);
         LirAddress element = LirAddress.Element(baseAddress, index, elementAccess.Type, scale);
+        if (sharedIndex)
+            element = ShareIndexedBase(block, element);
         if (steps != 0)
             element = LirAddress.ForField(element, null, elementAccess.Type, checked((int)(steps * scale)));
         return ShareDisplacedBase(block, element);
+    }
+
+    private LirAddress ShareIndexedBase(LirBlock block, LirAddress element)
+    {
+        if (_currentGimpleBlock is null || !_target.IsRiscV ||
+            element.Index is not { Kind: LirOperandKind.Register, Register: LirVirtualRegister indexRegister } ||
+            element.BaseAddress is not { Kind: LirAddressKind.Indirect, BaseOperand: { Kind: LirOperandKind.Register, Register: LirVirtualRegister baseRegister } })
+        {
+            return element;
+        }
+
+        (LirVirtualRegister, LirVirtualRegister, int) key = (baseRegister, indexRegister, element.Scale);
+        if (!_indexedBases.TryGetValue(key, out (LirVirtualRegister Register, ControlFlowBlock Block) cached) || !cached.Block.Dominates(_currentGimpleBlock))
+        {
+            LirVirtualRegister result = NewVirtualRegister(new QualifiedType(TypeCatalog.Instance.PointerTo(element.ElementType)), sourceName: null, valueNumber: null);
+            Emit(block, LirInstructionKind.AddressOf, result, ImmutableArray<LirOperand>.Empty, element,
+                op: string.Empty, conversionKind: null, callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null,
+                falseTarget: null, sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
+            cached = (result, _currentGimpleBlock);
+            _indexedBases[key] = cached;
+        }
+
+        return LirAddress.Indirect(LirOperand.ForRegister(cached.Register), element.ElementType);
     }
 
     // A displacement past what a memory operand carries is added to the base ahead of the access, once for the accesses near it
@@ -5536,15 +5680,29 @@ internal sealed class LirFunctionBuilder
         foreach (GimplePhi phi in phis)
         {
             LirVirtualRegister destination = GetRegister(phi.Result);
-            LirOperand source = GetOperand(RequirePhiInput(phi, predecessor));
+            LirOperand source = GetPhiInputOperand(RequirePhiInput(phi, predecessor));
             if (!source.ReferencesSameRegister(destination))
                 copies.Add(new LirParallelCopy(destination, source));
         }
 
-        if (copies.Count != 0)
-            Emit(block, LirInstructionKind.ParallelCopy, null, ImmutableArray<LirOperand>.Empty, address: null, op: string.Empty, conversionKind: null,
-                callSignature: null, parallelCopies: copies.ToImmutableArray(), switchCases: default, target: null, trueTarget: null, falseTarget: null,
-                sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
+        EmitParallelCopies(block, copies);
+    }
+
+    // An immediate reads nothing the other copies write, so it is set after them and never takes a cycle's detour through the frame
+    private void EmitParallelCopies(LirBlock block, List<LirParallelCopy> copies)
+    {
+        var moves = ImmutableArray.CreateBuilder<LirParallelCopy>(copies.Count);
+        var immediates = ImmutableArray.CreateBuilder<LirParallelCopy>();
+        foreach (var copy in copies)
+            (copy.Source.Kind == LirOperandKind.Immediate ? immediates : moves).Add(copy);
+
+        foreach (var group in new[] { moves, immediates })
+        {
+            if (group.Count != 0)
+                Emit(block, LirInstructionKind.ParallelCopy, null, ImmutableArray<LirOperand>.Empty, address: null, op: string.Empty, conversionKind: null,
+                    callSignature: null, parallelCopies: group.ToImmutable(), switchCases: default, target: null, trueTarget: null, falseTarget: null,
+                    sourceStatement: null, sourceValue: null, sourceInstruction: null, valueNumber: null);
+        }
     }
 
     private void EmitJumpToBlock(
@@ -5560,12 +5718,8 @@ internal sealed class LirFunctionBuilder
 
     private void EmitEdgeCopies(LirBlock block, ControlFlowBlock source, ControlFlowBlock target)
     {
-        if (!_edgeCopies.TryGetValue((source, target), out var copies) || copies.Count == 0)
-            return;
-
-        Emit(block, LirInstructionKind.ParallelCopy, null, ImmutableArray<LirOperand>.Empty, address: null, op: string.Empty, conversionKind: null, callSignature: null,
-            parallelCopies: copies.ToImmutableArray(), switchCases: default, target: null, trueTarget: null, falseTarget: null, sourceStatement: null, sourceValue: null,
-            sourceInstruction: null, valueNumber: null);
+        if (_edgeCopies.TryGetValue((source, target), out var copies))
+            EmitParallelCopies(block, copies);
     }
 
     private LirBlock ResolveTarget(ControlFlowBlock source, GimpleLabel label, GimpleStatement statement)
@@ -5682,7 +5836,7 @@ internal sealed class LirFunctionBuilder
             Add(definitions, copy.Destination);
     }
 
-    private static void CountUses(LirInstruction instruction, Dictionary<LirVirtualRegister, int> uses)
+    internal static void CountUses(LirInstruction instruction, Dictionary<LirVirtualRegister, int> uses)
     {
         foreach (var operand in instruction.Operands)
             CountOperandUses(operand, uses);
@@ -7086,6 +7240,9 @@ internal sealed class LirFunctionBuilder
         return register;
     }
 
+    private LirOperand GetPhiInputOperand(GimpleValue input)
+        => input is GimpleConstantValue constant ? LirOperand.ImmediateValue(constant.Value, constant.Type) : GetOperand((GimpleName)input);
+
     private LirOperand GetOperand(GimpleName name)
     {
         if (name.IsUndefined)
@@ -7505,7 +7662,7 @@ public sealed class LirPrinter
             case LirInstructionKind.Call:
                 if (instruction.Result is not null)
                     line += FormatResult(instruction) + " = ";
-                line += "call " + FormatOperand(instruction.Operands[0]) + "(" + string.Join(", ", instruction.Operands.Skip(1).Select(FormatOperand)) + ")";
+                line += (instruction.IsTailCall ? "tailcall " : "call ") + FormatOperand(instruction.Operands[0]) + "(" + string.Join(", ", instruction.Operands.Skip(1).Select(FormatOperand)) + ")";
                 break;
 
             case LirInstructionKind.VaStart:

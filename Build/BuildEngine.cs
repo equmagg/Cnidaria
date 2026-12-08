@@ -470,10 +470,13 @@ internal sealed class BuildEngine
             foreach (var dependency in dependencies) CompileModule(dependency, depth + 1);
             var first = items[0];
             var language = BuildCompilation.Resolve(first.Path, first.Compiler);
+            if (items.Any(item => BuildCompilation.Resolve(item.Path, item.Compiler) == Language.Python))
+                language = Language.Python;
             var backend = BuildCompilation.Backend(language);
             foreach (var item in items)
             {
-                if (BuildCompilation.Resolve(item.Path, item.Compiler) != language || item.Kind != first.Kind)
+                Language itemLanguage = BuildCompilation.Resolve(item.Path, item.Compiler);
+                if ((itemLanguage != language && !(language == Language.Python && itemLanguage == Language.C)) || item.Kind != first.Kind)
                     throw new BuildException($"Module '{module}' mixes compilers or output types. Split it into modules.");
             }
             if (dependencies.Length > 0 && backend != BuildBackend.Managed)
@@ -489,7 +492,7 @@ internal sealed class BuildEngine
                 nativeLibraries.Add(new BuildSource(artifact.Path, bytecode ? Read(artifact.Path, _limits.MaxFileBytes) : Array.Empty<byte>()));
             }
             var sources = new List<BuildSource>(items.Length);
-            foreach (var item in items) sources.Add(new BuildSource(item.Path, Read(item.Path, _limits.MaxFileBytes)));
+            foreach (var item in items) sources.Add(new BuildSource(item.Path, Read(item.Path, _limits.MaxFileBytes), BuildCompilation.Resolve(item.Path, item.Compiler)));
             var os = ParseEnum<OperatingSystemKind>(GetProperty("TargetOS"), "TargetOS");
             var features = ParseEnum<TargetArchitectureFeatures>(GetProperty("TargetFeatures"), "TargetFeatures");
             var config = GetProperty("Configuration");

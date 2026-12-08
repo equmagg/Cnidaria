@@ -153,6 +153,7 @@ public sealed class GimpleValueNumbering
     private readonly Dictionary<GimpleOperandInfo, ValueNumber> _expressionNumbers;
     private readonly Dictionary<GimpleDefinition, ValueNumber> _definitionNumbers;
     private readonly Dictionary<GimplePhi, ValueNumber> _phiNumbers;
+    private readonly Dictionary<GimpleConstantValue, ValueNumber> _phiConstantNumbers;
     private readonly Dictionary<GimpleOperandInfo, MemoryAccess> _readAccesses;
     private readonly Dictionary<GimpleName, MemoryAccess> _storeAccesses;
 
@@ -166,11 +167,13 @@ public sealed class GimpleValueNumbering
         Dictionary<GimpleOperandInfo, ValueNumber> expressionNumbers,
         Dictionary<GimpleDefinition, ValueNumber> definitionNumbers,
         Dictionary<GimplePhi, ValueNumber> phiNumbers,
+        Dictionary<GimpleConstantValue, ValueNumber>? phiConstantNumbers = null,
         Dictionary<GimpleOperandInfo, MemoryAccess>? readAccesses = null,
         Dictionary<GimpleName, MemoryAccess>? storeAccesses = null)
     {
         _readAccesses = readAccesses ?? new Dictionary<GimpleOperandInfo, MemoryAccess>();
         _storeAccesses = storeAccesses ?? new Dictionary<GimpleName, MemoryAccess>();
+        _phiConstantNumbers = phiConstantNumbers ?? new Dictionary<GimpleConstantValue, ValueNumber>(ReferenceEqualityComparer.Instance);
         Function = function ?? throw new ArgumentNullException(nameof(function));
         ValueNumbers = valueNumbers.IsDefault ? ImmutableArray<ValueNumber>.Empty : valueNumbers;
         _nameNumbers = nameNumbers is null
@@ -225,6 +228,22 @@ public sealed class GimpleValueNumbering
             throw new ArgumentNullException(nameof(phi));
 
         return _phiNumbers.TryGetValue(phi, out valueNumber);
+    }
+
+    public bool TryGetValueNumber(GimplePhiOperand operand, out ValueNumber? valueNumber)
+        => operand.Value is GimpleName name
+            ? _nameNumbers.TryGetValue(name, out valueNumber)
+            : _phiConstantNumbers.TryGetValue((GimpleConstantValue)operand.Value, out valueNumber);
+
+    public bool TryGetConstantValue(GimplePhiOperand operand, out object? value)
+    {
+        if (operand.Value is GimpleConstantValue constant)
+        {
+            value = constant.Value;
+            return true;
+        }
+
+        return TryGetConstantValue((GimpleName)operand.Value, out value);
     }
 
     public bool AreEquivalent(GimpleName left, GimpleName right)
@@ -409,6 +428,7 @@ internal sealed class ValueNumberingBuilder
     private readonly Dictionary<GimpleOperandInfo, ValueNumber> _expressionNumbers = new();
     private readonly Dictionary<GimpleDefinition, ValueNumber> _definitionNumbers = new();
     private readonly Dictionary<GimplePhi, ValueNumber> _phiNumbers = new();
+    private readonly Dictionary<GimpleConstantValue, ValueNumber> _phiConstantNumbers = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<GimplePhi> _stablePhis = new();
     private readonly List<ValueNumber> _numbers = new();
     private readonly Dictionary<QualifiedType, string> _typeKeys = new();
@@ -466,6 +486,7 @@ internal sealed class ValueNumberingBuilder
             _expressionNumbers,
             _definitionNumbers,
             _phiNumbers,
+            _phiConstantNumbers,
             _readAccesses,
             _storeAccesses);
     }
@@ -528,7 +549,7 @@ internal sealed class ValueNumberingBuilder
             return;
         }
 
-        var operandNumbers = phi.Operands.Select(operand => GetNameNumber(operand.Value)).ToImmutableArray();
+        var operandNumbers = phi.Operands.Select(GetOperandNumber).ToImmutableArray();
         var first = operandNumbers[0];
         if (operandNumbers.All(number => ReferenceEquals(number, first)))
         {
@@ -566,9 +587,7 @@ internal sealed class ValueNumberingBuilder
             if (!_phiNumbers.TryGetValue(phi, out var number))
                 continue;
 
-            var operands = phi.Operands
-                .Select(operand => GetNameNumber(operand.Value))
-                .ToImmutableArray();
+            var operands = phi.Operands.Select(GetOperandNumber).ToImmutableArray();
             number.SetOperands(operands);
         }
     }
@@ -945,7 +964,8 @@ internal sealed class ValueNumberingBuilder
             ValueNumber? common = null;
             foreach (var operand in phi.Operands)
             {
-                if (budget-- <= 0 || !_nameNumbers.TryGetValue(operand.Value, out var input) || input.Kind == ValueNumberKind.Unknown)
+                if (budget-- <= 0 || operand.Name is not GimpleName name || !_nameNumbers.TryGetValue(name, out var input) ||
+                    input.Kind == ValueNumberKind.Unknown)
                 {
                     common = null;
                     break;
@@ -1448,6 +1468,21 @@ internal sealed class ValueNumberingBuilder
 
     private static bool IsIntegerLike(QualifiedType type)
         => ValueNumberingOptions.IsIntegerLikeType(type);
+
+    private ValueNumber GetOperandNumber(GimplePhiOperand operand)
+    {
+        if (operand.Value is GimpleName name)
+            return GetNameNumber(name);
+
+        var constant = (GimpleConstantValue)operand.Value;
+        if (!_phiConstantNumbers.TryGetValue(constant, out var number))
+        {
+            number = NumberConstant(constant);
+            _phiConstantNumbers.Add(constant, number);
+        }
+
+        return number;
+    }
 
     private ValueNumber GetNameNumber(GimpleName name)
     {

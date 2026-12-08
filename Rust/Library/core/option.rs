@@ -1,3 +1,4 @@
+#[lang = "Option"]
 pub enum Option<T> {
     None,
     Some(T),

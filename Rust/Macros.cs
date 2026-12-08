@@ -8,7 +8,7 @@ using System.Text;
 namespace Cnidaria.Rust;
 
 internal enum FragmentKind : byte { Expression, Type, Pattern, PatternParameter, Identifier, Lifetime, Literal, TokenTree, Block, Statement, Item, Path, Visibility, Meta }
-internal enum BuiltinMacro : byte { None, Assert, Cfg, Column, CompileError, Concat, CorePanic, File, FormatArgs, Line, ModulePath, Stringify, Unreachable }
+internal enum BuiltinMacro : byte { None, Assert, Cfg, Column, CompileError, Concat, CorePanic, File, FormatArgs, Line, ModulePath, Stringify, Unreachable, Asm }
 
 internal abstract record MacroElement;
 internal sealed record MacroToken(SyntaxToken Token) : MacroElement;
@@ -75,7 +75,7 @@ internal sealed class MacroInput
     internal ImmutableArray<SyntaxToken> Slice(int start, int end) => ImmutableArray.Create(Tokens, start, end - start);
 }
 
-internal sealed record BuiltinContext(SyntaxTree Tree, TextSpan Span, int Mark, string ModulePath, int PointerWidth);
+internal sealed record BuiltinContext(SyntaxTree Tree, TextSpan Span, int Mark, string ModulePath, int PointerWidth, TargetArchitectureKind? Architecture);
 
 internal sealed class MacroExpander(RustEdition edition)
 {
@@ -84,7 +84,7 @@ internal sealed class MacroExpander(RustEdition edition)
     // Expanders that #[rustc_builtin_macro] or #[rustc_builtin_macro(name)] attaches to a declaration
     internal static readonly ImmutableDictionary<string, BuiltinMacro> Builtins = new Dictionary<string, BuiltinMacro>
     {
-        ["assert"] = BuiltinMacro.Assert, ["cfg"] = BuiltinMacro.Cfg, ["column"] = BuiltinMacro.Column, ["compile_error"] = BuiltinMacro.CompileError,
+        ["asm"] = BuiltinMacro.Asm, ["assert"] = BuiltinMacro.Assert, ["cfg"] = BuiltinMacro.Cfg, ["column"] = BuiltinMacro.Column, ["compile_error"] = BuiltinMacro.CompileError,
         ["concat"] = BuiltinMacro.Concat, ["const_format_args"] = BuiltinMacro.FormatArgs, ["core_panic"] = BuiltinMacro.CorePanic, ["file"] = BuiltinMacro.File,
         ["format_args"] = BuiltinMacro.FormatArgs, ["line"] = BuiltinMacro.Line, ["module_path"] = BuiltinMacro.ModulePath, ["stringify"] = BuiltinMacro.Stringify,
         ["unreachable"] = BuiltinMacro.Unreachable
@@ -481,6 +481,7 @@ internal sealed class MacroExpander(RustEdition edition)
                 if (arguments.Count != 1 || arguments[0].Value is not [SyntaxToken { Value: string message }]) throw new MacroException("compile_error! takes a string literal.");
                 throw new MacroException(message);
             }
+            case BuiltinMacro.Asm: throw new MacroException("asm! can only be used as an expression or a statement.");
         }
         return output.ToImmutable();
     }
@@ -550,6 +551,24 @@ internal sealed class MacroExpander(RustEdition edition)
         };
         return negative ? "-" + text : text;
     }
+    private static string? ArchitectureName(TargetArchitectureKind? architecture) => architecture switch
+    {
+        TargetArchitectureKind.X86_64 => "x86_64",
+        TargetArchitectureKind.I386 => "x86",
+        TargetArchitectureKind.Arm64 => "aarch64",
+        TargetArchitectureKind.Arm32 => "arm",
+        TargetArchitectureKind.RiscV64 => "riscv64",
+        TargetArchitectureKind.RiscV32 => "riscv32",
+        _ => null
+    };
+    internal static bool Configuration(TokenTreeSyntax predicate, SyntaxTree tree, int pointerWidth, TargetArchitectureKind? architecture)
+    {
+        var input = new MacroInput(Tokens(predicate, tree.Text, false).ToImmutableArray());
+        int position = 0;
+        bool value = Configuration(input, ref position, new BuiltinContext(tree, predicate.Span, 0, "", pointerWidth, architecture));
+        if (position != input.Tokens.Length) throw new MacroException("Expected a single configuration predicate.");
+        return value;
+    }
     private static bool Configuration(MacroInput input, ref int position, BuiltinContext context)
     {
         if (position >= input.Tokens.Length || !IsName(input.Tokens[position])) throw new MacroException("Expected a configuration predicate.");
@@ -575,6 +594,7 @@ internal sealed class MacroExpander(RustEdition edition)
             return (name, value) switch
             {
                 ("target_pointer_width", _) => value == context.PointerWidth.ToString(CultureInfo.InvariantCulture),
+                ("target_arch", _) => value == ArchitectureName(context.Architecture),
                 ("target_endian", "little") or ("panic", "abort") => true,
                 _ => false
             };

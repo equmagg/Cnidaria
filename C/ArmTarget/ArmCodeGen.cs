@@ -968,7 +968,7 @@ public sealed class ArmCodeGenerator
             _labels = labels ?? throw new ArgumentNullException(nameof(labels));
             _jumpOnlyBlocks = jumpOnlyBlocks;
             var instructions = function.Blocks.SelectMany(static b => b.Instructions).ToArray();
-            _hasCalls = instructions.Any(i => i.Kind == LirInstructionKind.Call ||
+            _hasCalls = instructions.Any(i => i.Kind == LirInstructionKind.Call && !i.IsTailCall ||
                 i.Kind == LirInstructionKind.InlineAssembly && (i.SourceStatement is not GimpleAsmStatement asmStatement || InlineAsmConstraints.MayCall(asmStatement, owner._target)));
             _lrSaveOffset = _hasCalls ? AlignUp(_allocation.Frame.FrameSize, _owner._target.PointerAlignment) : -1;
             var frameSize = _allocation.Frame.FrameSize;
@@ -3023,7 +3023,11 @@ public sealed class ArmCodeGenerator
             {
                 var callee = instruction.Operands[0];
                 CallArguments arguments = PlaceCallArguments(instruction, 1);
-                if (TryResolveWindowsImportCall(callee, out var importLabel))
+                if (instruction.IsTailCall)
+                {
+                    EmitTailJump(instruction, callee, arguments);
+                }
+                else if (TryResolveWindowsImportCall(callee, out var importLabel))
                 {
                     MarshalCallArguments(instruction, arguments);
                     _owner.AddExternalSymbol(importLabel, ArmObjectSymbolKind.Object);
@@ -3073,6 +3077,37 @@ public sealed class ArmCodeGenerator
             RestoreCallPreservations(preservations);
         }
 
+        // The intra-procedure-call scratch carries no argument, and the teardown builds its large offsets elsewhere
+        private void EmitTailJump(LirInstruction instruction, LirOperand callee, CallArguments arguments)
+        {
+            MachineRegister target = _owner._machineTarget.Is64Bit ? MachineRegister.X16 : MachineRegister.X12;
+            ArmInstrKind branch = _owner._machineTarget.Is64Bit ? ArmInstrKind.Br : ArmInstrKind.Bx;
+            if (TryResolveWindowsImportCall(callee, out var importLabel))
+            {
+                MarshalCallArguments(instruction, arguments);
+                EmitEpilogue();
+                _owner.AddExternalSymbol(importLabel, ArmObjectSymbolKind.Object);
+                MaterializeSymbolAddress(importLabel, target);
+                LoadFromMemory(target, target, 0, _owner._target.PointerSize, false);
+                Emit(ArmInstruction.Unary(branch, Reg(ToArm(target), _owner._target.PointerSize)));
+            }
+            else if (TryResolveDirectCallLabel(callee, out var label))
+            {
+                MarshalCallArguments(instruction, arguments);
+                EmitEpilogue();
+                EmitJump(label);
+            }
+            else
+            {
+                if (!_owner._machineTarget.Is64Bit)
+                    throw Unsupported(instruction, "AArch32 has no register to carry an indirect tail call target past the frame teardown.");
+                MoveRegister(target, LoadOperand(callee, target), _owner._target.PointerSize);
+                MarshalCallArguments(instruction, arguments);
+                EmitEpilogue();
+                Emit(ArmInstruction.Unary(branch, Reg(ToArm(target), _owner._target.PointerSize)));
+            }
+        }
+
         private void SaveCallPreservations(ImmutableArray<CallPreservation> preservations)
         {
             foreach (var preservation in preservations)
@@ -3114,7 +3149,7 @@ public sealed class ArmCodeGenerator
             if (arguments.NeedsStaging)
                 StageCallArguments(instruction, arguments);
             else
-                MoveCallArguments(arguments.Scalars);
+                MoveCallArguments(instruction, arguments.Scalars);
 
             // The buffer register is a scratch the arguments above were still using, so it is filled last
             if (arguments.HiddenReturnBuffer is AbiLocation buffer)
@@ -3123,14 +3158,14 @@ public sealed class ArmCodeGenerator
                 if (buffer.Kind == AbiLocationKind.Register)
                     MoveRegister(buffer.Register, address, _owner._target.PointerSize);
                 else if (buffer.Kind == AbiLocationKind.Stack)
-                    StoreToMemory(address, StackPointer, _allocation.Frame.OutgoingArgumentAreaOffset + buffer.StackByteOffset(_owner._allocationOptions.StackArgumentSlotSize), _owner._target.PointerSize);
+                    StoreOutgoingArgument(instruction, address, buffer, _owner._target.PointerSize);
                 else
                     throw Unsupported(instruction, "Invalid hidden return buffer ABI location.");
             }
         }
 
         // A value may sit in the register another argument goes to, so the arguments move into theirs as one parallel move
-        private void MoveCallArguments(List<CallArgument> scalars)
+        private void MoveCallArguments(LirInstruction instruction, List<CallArgument> scalars)
         {
             var moved = new List<CallArgument>();
             var destinations = new List<MachineRegister>();
@@ -3146,7 +3181,7 @@ public sealed class ArmCodeGenerator
                 }
 
                 MachineRegister source = LoadOperand(argument.Operand, PreferredScratch(argument.Operand.Type, Scratch0, FpScratch0));
-                StoreToMemory(source, StackPointer, OutgoingArgumentOffset(argument.Location), Math.Min(argument.ValueSize, argument.RegisterSize));
+                StoreOutgoingArgument(instruction, source, argument.Location, Math.Min(argument.ValueSize, argument.RegisterSize));
             }
 
             foreach ((int move, MachineRegister from, MachineRegister to) in RegisterMoveSequencer.Order(destinations, sources, register => IsVectorRegister(register) ? FpScratch0 : Scratch0))
@@ -3188,12 +3223,30 @@ public sealed class ArmCodeGenerator
                 if (argument.Location.Kind == AbiLocationKind.Register)
                     MoveRegister(argument.Location.Register, staged, argument.RegisterSize);
                 else
-                    StoreToMemory(staged, StackPointer, OutgoingArgumentOffset(argument.Location), Math.Min(argument.ValueSize, argument.RegisterSize));
+                    StoreOutgoingArgument(instruction, staged, argument.Location, Math.Min(argument.ValueSize, argument.RegisterSize));
             }
         }
 
-        private int OutgoingArgumentOffset(AbiLocation location)
-            => _allocation.Frame.OutgoingArgumentAreaOffset + location.StackByteOffset(_owner._allocationOptions.StackArgumentSlotSize);
+        // A tail call hands its stack arguments over in the area this function's own arguments came in
+        private (MachineRegister Base, int Offset) OutgoingArgument(LirInstruction instruction, AbiLocation location)
+        {
+            int offset = location.StackByteOffset(_owner._allocationOptions.StackArgumentSlotSize);
+            return instruction.IsTailCall
+                ? (FrameBase, IncomingStackOffset(offset))
+                : (StackPointer, _allocation.Frame.OutgoingArgumentAreaOffset + offset);
+        }
+
+        private void StoreOutgoingArgument(LirInstruction instruction, MachineRegister source, AbiLocation location, int size)
+        {
+            (MachineRegister argumentBase, int offset) = OutgoingArgument(instruction, location);
+            StoreToMemory(source, argumentBase, offset, size);
+        }
+
+        private void MaterializeOutgoingArgumentAddress(LirInstruction instruction, MachineRegister destination, AbiLocation location)
+        {
+            (MachineRegister argumentBase, int offset) = OutgoingArgument(instruction, location);
+            AddImmediate(destination, argumentBase, offset);
+        }
 
         private bool TryGetCallOperandRegister(LirOperand operand, out MachineRegister register)
         {
@@ -3307,7 +3360,7 @@ public sealed class ArmCodeGenerator
                 if (location.Kind == AbiLocationKind.Register)
                     MoveRegister(location.Register, source, _owner._target.PointerSize);
                 else if (location.Kind == AbiLocationKind.Stack)
-                    StoreToMemory(source, StackPointer, _allocation.Frame.OutgoingArgumentAreaOffset + location.StackByteOffset(_owner._allocationOptions.StackArgumentSlotSize), _owner._target.PointerSize);
+                    StoreOutgoingArgument(instruction, source, location, _owner._target.PointerSize);
                 else
                     throw Unsupported(instruction, "Invalid indirect call argument ABI location.");
                 return;
@@ -3329,13 +3382,13 @@ public sealed class ArmCodeGenerator
                     {
                         if (IsArm32Double(operand.Type) && segment.Size == 8)
                         {
-                            AddImmediate(Scratch1, StackPointer, _allocation.Frame.OutgoingArgumentAreaOffset + location.StackByteOffset(_owner._allocationOptions.StackArgumentSlotSize));
+                            MaterializeOutgoingArgumentAddress(instruction, Scratch1, location);
                             CopyMemory(Scratch1, source, 8);
                             continue;
                         }
                         var staged = segment.RegisterClass == AbiRegisterClass.Vector ? FpScratch1 : Scratch1;
                         LoadFromMemory(staged, source, segment.Offset, width, false);
-                        StoreToMemory(staged, StackPointer, _allocation.Frame.OutgoingArgumentAreaOffset + location.StackByteOffset(_owner._allocationOptions.StackArgumentSlotSize), width);
+                        StoreOutgoingArgument(instruction, staged, location, width);
                     }
                     else
                     {
@@ -3346,7 +3399,7 @@ public sealed class ArmCodeGenerator
             }
 
             MachineRegister stackSource = MaterializeOperandStorageAddress(operand, Scratch1, instruction);
-            AddImmediate(Scratch0, StackPointer, OutgoingArgumentOffset(placement.Locations[0]));
+            MaterializeOutgoingArgumentAddress(instruction, Scratch0, placement.Locations[0]);
             CopyMemory(Scratch0, stackSource, value.Size);
         }
 
