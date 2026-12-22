@@ -485,7 +485,7 @@ internal sealed class DeclarationCollector
                 hasPrototype: false,
                 isVariadic: false));
     }
-    private static RuntimeIntrinsicKind GetRuntimeIntrinsicKind(string name)
+    internal static RuntimeIntrinsicKind GetRuntimeIntrinsicKind(string name)
     {
         if (name == StandardHeaders.PrintfIntrinsicName)
             return RuntimeIntrinsicKind.CStringWrite;

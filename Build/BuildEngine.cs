@@ -469,14 +469,12 @@ internal sealed class BuildEngine
                 .Select(x => x.Dependency).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var dependency in dependencies) CompileModule(dependency, depth + 1);
             var first = items[0];
-            var language = BuildCompilation.Resolve(first.Path, first.Compiler);
-            if (items.Any(item => BuildCompilation.Resolve(item.Path, item.Compiler) == Language.Python))
-                language = Language.Python;
+            Language language = items.Select(item => BuildCompilation.Resolve(item.Path, item.Compiler)).FirstOrDefault(static item => item != Language.C, Language.C);
             var backend = BuildCompilation.Backend(language);
             foreach (var item in items)
             {
                 Language itemLanguage = BuildCompilation.Resolve(item.Path, item.Compiler);
-                if ((itemLanguage != language && !(language == Language.Python && itemLanguage == Language.C)) || item.Kind != first.Kind)
+                if ((itemLanguage != language && !(language is Language.Python or Language.Cpp && itemLanguage == Language.C)) || item.Kind != first.Kind)
                     throw new BuildException($"Module '{module}' mixes compilers or output types. Split it into modules.");
             }
             if (dependencies.Length > 0 && backend != BuildBackend.Managed)

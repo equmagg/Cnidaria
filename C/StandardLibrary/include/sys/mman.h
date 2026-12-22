@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define PROT_NONE 0
 #define PROT_READ 1
 #define PROT_WRITE 2
@@ -31,6 +35,10 @@ void* mmap(void* address, size_t length, int protection, int flags, int descript
 int munmap(void* address, size_t length);
 int mprotect(void* address, size_t length, int protection);
 int msync(void* address, size_t length, int flags);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

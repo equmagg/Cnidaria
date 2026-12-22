@@ -3205,7 +3205,7 @@ internal sealed class Gimplifier
     }
 
     // A union member read through an indirection would lose the union that lets it alias every type
-    private static bool ReachesThroughUnion(GimpleValue place)
+    internal static bool ReachesThroughUnion(GimpleValue place)
     {
         GimpleValue current = place;
         while (true)

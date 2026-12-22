@@ -3,6 +3,10 @@
 
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 typedef long suseconds_t;
 
 struct timeval
@@ -27,6 +31,10 @@ int gettimeofday(struct timeval* restrict value, void* restrict timezone);
 int getitimer(int which, struct itimerval* value);
 int setitimer(int which, const struct itimerval* restrict value, struct itimerval* restrict old);
 
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

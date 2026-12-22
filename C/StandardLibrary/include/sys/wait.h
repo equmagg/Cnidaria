@@ -3,6 +3,10 @@
 
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define WNOHANG 1
 #define WUNTRACED 2
 #define WSTOPPED 2
@@ -20,6 +24,10 @@
 #if defined(__linux__)
 pid_t wait(int* status);
 pid_t waitpid(pid_t pid, int* status, int options);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

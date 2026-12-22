@@ -1020,28 +1020,79 @@ char* getenv(const char* name)
     return (char*)0;
 }
 
-#define __ATEXIT_SLOTS 32
+#define __EXIT_BLOCK_SLOTS 32
 
 void __stdio_shutdown(void);
 
-static void (*__atexit_handlers[__ATEXIT_SLOTS])(void);
-static int __atexit_count;
+struct __exit_entry
+{
+    void (*handler)(void);
+    void (*destructor)(void*);
+    void* argument;
+};
+
+struct __exit_block
+{
+    struct __exit_block* previous;
+    int count;
+    struct __exit_entry entries[__EXIT_BLOCK_SLOTS];
+};
+
+static struct __exit_block __exit_first_block;
+static struct __exit_block* __exit_last_block = &__exit_first_block;
+
+static int __exit_register(struct __exit_entry entry)
+{
+    struct __exit_block* spare = (struct __exit_block*)0;
+    for (;;)
+    {
+        int is_full;
+        __STDLIB_LOCK();
+        if (__exit_last_block->count == __EXIT_BLOCK_SLOTS && spare != (struct __exit_block*)0)
+        {
+            spare->previous = __exit_last_block;
+            __exit_last_block = spare;
+            spare = (struct __exit_block*)0;
+        }
+        is_full = __exit_last_block->count == __EXIT_BLOCK_SLOTS;
+        if (!is_full)
+        {
+            __exit_last_block->entries[__exit_last_block->count] = entry;
+            __exit_last_block->count = __exit_last_block->count + 1;
+        }
+        __STDLIB_UNLOCK();
+        if (!is_full)
+            break;
+
+        // The allocator takes the same lock
+        spare = (struct __exit_block*)malloc(sizeof(struct __exit_block));
+        if (spare == (struct __exit_block*)0)
+            return -1;
+        spare->count = 0;
+    }
+
+    free(spare);
+    return 0;
+}
 
 int atexit(void (*handler)(void))
 {
-    int result = -1;
+    struct __exit_entry entry = { 0 };
     if (handler == (void (*)(void))0)
         return -1;
 
-    __STDLIB_LOCK();
-    if (__atexit_count < __ATEXIT_SLOTS)
-    {
-        __atexit_handlers[__atexit_count] = handler;
-        __atexit_count = __atexit_count + 1;
-        result = 0;
-    }
-    __STDLIB_UNLOCK();
-    return result;
+    entry.handler = handler;
+    return __exit_register(entry);
+}
+
+// The third argument names a shared library, which never unloads before the program ends
+int __cxa_atexit(void (*destructor)(void*), void* argument, void* library)
+{
+    struct __exit_entry entry = { 0 };
+    (void)library;
+    entry.destructor = destructor;
+    entry.argument = argument;
+    return __exit_register(entry);
 }
 
 #if defined(_WIN32) && defined(__x86_64__)
@@ -1143,22 +1194,35 @@ void _Exit(int status)
 #endif
 
 // Handlers run unlocked, as they may allocate or register more
-void exit(int status)
+void __cxa_finalize(void* library)
 {
+    (void)library;
     for (;;)
     {
-        void (*handler)(void) = (void (*)(void))0;
+        struct __exit_entry entry = { 0 };
+        int is_found = 0;
         __STDLIB_LOCK();
-        if (__atexit_count > 0)
+        if (__exit_last_block->count == 0 && __exit_last_block->previous != (struct __exit_block*)0)
+            __exit_last_block = __exit_last_block->previous;
+        if (__exit_last_block->count > 0)
         {
-            __atexit_count = __atexit_count - 1;
-            handler = __atexit_handlers[__atexit_count];
+            __exit_last_block->count = __exit_last_block->count - 1;
+            entry = __exit_last_block->entries[__exit_last_block->count];
+            is_found = 1;
         }
         __STDLIB_UNLOCK();
-        if (handler == (void (*)(void))0)
+        if (!is_found)
             break;
-        handler();
+        if (entry.destructor != (void (*)(void*))0)
+            entry.destructor(entry.argument);
+        else
+            entry.handler();
     }
+}
+
+void exit(int status)
+{
+    __cxa_finalize((void*)0);
 
 #if defined(__CNIDARIA_FILES)
     __stdio_shutdown();

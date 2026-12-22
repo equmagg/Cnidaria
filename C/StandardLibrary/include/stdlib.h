@@ -3,6 +3,10 @@
 
 #include <stddef.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 #define RAND_MAX 2147483647
@@ -50,5 +54,9 @@ void exit(int status);
 void _Exit(int status);
 void abort(void);
 int atexit(void (*handler)(void));
+
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

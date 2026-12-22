@@ -1306,7 +1306,7 @@ static int __printf_emit_float(__printf_sink* sink, double value, int spec, int 
         return __printf_pad_write(sink, "nan", 3, left, 0, width, 0, "", 0);
     }
 
-    if (value < 0.0)
+    if (value < 0.0 || (value == 0.0 && 1.0 / value < 0.0))
     {
         sign = '-';
         value = 0.0 - value;

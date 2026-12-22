@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdarg.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define EOF (-1)
 #define BUFSIZ 1024
 #define FOPEN_MAX 16
@@ -95,6 +99,10 @@ void perror(const char* text);
 
 #if defined(__linux__)
 void shutdown(void);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

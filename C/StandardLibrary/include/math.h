@@ -1,6 +1,10 @@
 #ifndef __MATH_H
 #define __MATH_H
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 typedef float float_t;
 typedef double double_t;
 
@@ -24,7 +28,11 @@ int __fpclassify(double value);
 int __fpclassifyf(float value);
 int __signbit(double value);
 
+#if defined(__cplusplus)
+#define fpclassify(value) (sizeof(value) == sizeof(float) ? __fpclassifyf(value) : __fpclassify(value))
+#else
 #define fpclassify(value) _Generic((value), float: __fpclassifyf, default: __fpclassify)(value)
+#endif
 #define isfinite(value) (fpclassify(value) >= FP_ZERO)
 #define isinf(value) (fpclassify(value) == FP_INFINITE)
 #define isnan(value) (fpclassify(value) == FP_NAN)
@@ -128,5 +136,9 @@ long double ldexpl(long double value, int exponent);
 long double scalbnl(long double value, int exponent);
 long double modfl(long double value, long double* integral);
 long double nanl(const char* tag);
+
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

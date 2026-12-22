@@ -15,7 +15,11 @@ typedef long ptrdiff_t;
 #define offsetof(type, member) __builtin_offsetof(type, member)
 
 #ifndef NULL
+#if defined(__cplusplus)
+#define NULL __null
+#else
 #define NULL ((void*)0)
+#endif
 #endif
 
 #endif

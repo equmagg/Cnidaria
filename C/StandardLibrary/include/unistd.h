@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
@@ -56,6 +60,10 @@ unsigned int sleep(unsigned int seconds);
 int usleep(useconds_t microseconds);
 pid_t tcgetpgrp(int descriptor);
 int tcsetpgrp(int descriptor, pid_t group);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

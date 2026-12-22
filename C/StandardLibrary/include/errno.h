@@ -1,6 +1,10 @@
 #ifndef __ERRNO_H
 #define __ERRNO_H
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 int* __errno_location(void);
 #define errno (*__errno_location())
 
@@ -45,5 +49,9 @@ int* __errno_location(void);
 #define EILSEQ 84
 #define ENOTSUP 95
 #define ETIMEDOUT 110
+
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

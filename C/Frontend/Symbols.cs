@@ -55,6 +55,9 @@ public abstract class TypedSymbol : Symbol
         DeclaringSyntax = declaringSyntax;
     }
 
+    /// <summary>Gets whether every unit that needs the definition carries its own copy, of which the linker keeps one</summary>
+    internal bool IsMergeable { get; init; }
+
     internal void MarkAddressTaken() => IsAddressTaken = true;
 }
 
@@ -231,6 +234,9 @@ public sealed class TagSymbol : Symbol
     public ImmutableArray<FieldSymbol> Fields
         => _fields.IsDefault ? ImmutableArray<FieldSymbol>.Empty : _fields;
 
+    /// <summary>Gets the layout a frontend prescribes, or null when the C rules lay the fields out</summary>
+    internal TagLayout? PrescribedLayout { get; private set; }
+
     public TagSymbol(string name, TagKind tagKind, SyntaxNode? declaringSyntax)
     {
         Name = string.IsNullOrEmpty(name) ? "<anonymous>" : name;
@@ -240,6 +246,9 @@ public sealed class TagSymbol : Symbol
 
     /// <summary>Completes the tag exactly once</summary>
     public bool TryDefineFields(ImmutableArray<FieldSymbol> fields)
+        => TryDefineFields(fields, null);
+
+    internal bool TryDefineFields(ImmutableArray<FieldSymbol> fields, TagLayout? layout)
     {
         if (IsComplete)
             return false;
@@ -247,6 +256,7 @@ public sealed class TagSymbol : Symbol
         _fields = fields.IsDefault
             ? ImmutableArray<FieldSymbol>.Empty
             : fields;
+        PrescribedLayout = layout;
         IsComplete = true;
         return true;
     }

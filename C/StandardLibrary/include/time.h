@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 typedef long clock_t;
 typedef int clockid_t;
 
@@ -39,6 +43,10 @@ int clock_gettime(clockid_t clock, struct timespec* value);
 int clock_getres(clockid_t clock, struct timespec* resolution);
 int clock_nanosleep(clockid_t clock, int flags, const struct timespec* request, struct timespec* remaining);
 int nanosleep(const struct timespec* request, struct timespec* remaining);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

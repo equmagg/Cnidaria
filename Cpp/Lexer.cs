@@ -323,6 +323,13 @@ public static class SyntaxFacts
         s_alternativeTokenKinds.Select(static pair => KeyValuePair.Create(pair.Key, (ushort)pair.Value)),
         s_standardAttributes);
 
+    private static readonly FrozenDictionary<SyntaxKind, string> s_punctuatorTexts = s_punctuatorKinds
+        .GroupBy(static pair => pair.Value, static pair => pair.Key)
+        .ToFrozenDictionary(static group => group.Key, static group => group.MinBy(static text => (text.Length, text[0] is '<' or '%' or ':'))!);
+
+    /// <summary>Gets the usual spelling of a punctuator, or an empty string for any other token</summary>
+    public static string GetPunctuatorText(SyntaxKind kind) => s_punctuatorTexts.GetValueOrDefault(kind, string.Empty);
+
     /// <summary>Gets the reserved or contextual keyword a name spells, or <see cref="SyntaxKind.IdentifierToken"/></summary>
     public static SyntaxKind GetKeywordKind(string text)
         => s_keywordKinds.GetValueOrDefault(text, SyntaxKind.IdentifierToken);
@@ -336,6 +343,9 @@ public static class SyntaxFacts
 
     public static bool IsContextualKeyword(SyntaxKind kind)
         => kind is SyntaxKind.FinalKeyword or SyntaxKind.ImportKeyword or SyntaxKind.ModuleKeyword or SyntaxKind.OverrideKeyword;
+
+    /// <summary>Tests for the C spelling of '__restrict', which C++ programs are free to use as a name</summary>
+    internal static bool IsPlainRestrict(string text) => text == "restrict";
 }
 
 ///<summary>Turns preprocessed input into C++23 tokens</summary>
@@ -391,7 +401,7 @@ public sealed class Lexer
                     name.KeywordKind = (int)SyntaxFacts.GetKeywordKind(name.Text);
 
                 var kind = (SyntaxKind)name.KeywordKind;
-                if (SyntaxFacts.IsContextualKeyword(kind) && (token.Flags & PreprocessingTokenFlags.ModuleKeyword) == 0)
+                if ((SyntaxFacts.IsContextualKeyword(kind) || (kind == SyntaxKind.RestrictKeyword && SyntaxFacts.IsPlainRestrict(name.Text))) && (token.Flags & PreprocessingTokenFlags.ModuleKeyword) == 0)
                     return MakeToken(token, SyntaxKind.IdentifierToken, name.Text, contextualKind: kind);
                 return MakeToken(token, kind, kind == SyntaxKind.IdentifierToken ? name.Text : null);
 

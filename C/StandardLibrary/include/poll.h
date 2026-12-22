@@ -3,6 +3,10 @@
 
 #include <signal.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define POLLIN 0x001
 #define POLLPRI 0x002
 #define POLLOUT 0x004
@@ -26,6 +30,10 @@ struct pollfd
 #if defined(__linux__)
 int poll(struct pollfd* fds, nfds_t count, int timeout);
 int ppoll(struct pollfd* fds, nfds_t count, const struct timespec* timeout, const sigset_t* mask);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

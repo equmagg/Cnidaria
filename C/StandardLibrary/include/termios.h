@@ -3,6 +3,10 @@
 
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #if defined(__linux__)
 
 typedef unsigned char cc_t;
@@ -143,6 +147,10 @@ int tcflow(int descriptor, int action);
 int tcsendbreak(int descriptor, int duration);
 pid_t tcgetsid(int descriptor);
 
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

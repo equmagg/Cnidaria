@@ -4,6 +4,10 @@
 #include <limits.h>
 #include <time.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 typedef struct
 {
     volatile int __value;
@@ -20,5 +24,9 @@ int sem_trywait(sem_t* semaphore);
 int sem_timedwait(sem_t* restrict semaphore, const struct timespec* restrict deadline);
 int sem_post(sem_t* semaphore);
 int sem_getvalue(sem_t* restrict semaphore, int* restrict value);
+
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

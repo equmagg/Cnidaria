@@ -73,6 +73,9 @@ internal static class BuildCompilation
             if (explicitCompiler.Equals("python", StringComparison.OrdinalIgnoreCase) || explicitCompiler.Equals("py", StringComparison.OrdinalIgnoreCase))
                 return Language.Python;
 
+            if (explicitCompiler.Equals("cpp", StringComparison.OrdinalIgnoreCase) || explicitCompiler.Equals("c++", StringComparison.OrdinalIgnoreCase))
+                return Language.Cpp;
+
             throw new BuildException($"Unknown compiler '{explicitCompiler}'.");
         }
 
@@ -86,12 +89,15 @@ internal static class BuildCompilation
         if (path.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
             return Language.Python;
 
+        if (path.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".cc", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".cxx", StringComparison.OrdinalIgnoreCase))
+            return Language.Cpp;
+
         throw new BuildException($"Cannot infer compiler from '{path}'. Specify Compiler explicitly.");
     }
 
     internal static BuildBackend Backend(Language language) => language switch
     {
-        Language.C or Language.Rust or Language.Python => BuildBackend.Unmanaged,
+        Language.C or Language.Cpp or Language.Rust or Language.Python => BuildBackend.Unmanaged,
         Language.Cs => BuildBackend.Managed,
         _ => throw new ArgumentOutOfRangeException(nameof(language))
     };
@@ -103,6 +109,7 @@ internal static class BuildCompilation
             return language switch
             {
                 Language.C => CompileC(request),
+                Language.Cpp => CompileCpp(request),
                 Language.Rust => CompileRust(request),
                 Language.Cs => CompileCSharp(request),
                 Language.Python => CompilePython(request),
@@ -128,6 +135,31 @@ internal static class BuildCompilation
             return BuildCompilerOutput.Failure("The C compiler does not emit relocatable or static libraries.");
         var sources = request.Sources.Select(s => new C.SourceFile(s.Path, Decode(s.Contents.Span))).ToArray();
         return CompileUnmanaged(request, sources, CreateUnmanagedOptions(request));
+    }
+
+    private static BuildCompilerOutput CompileCpp(BuildCompileRequest request)
+    {
+        if (request.OutputKind == BuildOutputKind.Library)
+            return BuildCompilerOutput.Failure("The C++ compiler does not emit relocatable or static libraries.");
+
+        C.StaticLinkerOptions options = CreateUnmanagedOptions(request);
+        C.CompilationOptions compilationOptions = options.CompilationOptions;
+        ILookup<bool, BuildSource> sources = request.Sources.ToLookup(static source => source.Language == Language.Cpp);
+        Cpp.Compilation compilation = Cpp.Compilation.Create(
+            sources[true].Select(source => Cpp.SyntaxTree.ParseText(
+                Decode(source.Contents.Span),
+                Cpp.Compilation.CreatePreprocessorOptions(source.Path, compilationOptions.Target, options.IncludeFiles, options.IncludeSearchPaths, options.IncludeResolver, options.PredefinedMacros))),
+            compilationOptions);
+        string[] diagnostics = [.. compilation.SyntaxTrees.SelectMany(tree => compilation.GetSemanticModel(tree).GetDiagnostics().Select(diagnostic => $"{tree.FilePath}: {diagnostic.GetMessage(tree.Text)}"))];
+        (ImmutableArray<C.GimpleTranslationUnit> units, ImmutableArray<IDiagnostic> lowering) = compilation.GetTranslationUnits();
+        if (units.IsEmpty)
+            return Emit([.. diagnostics, .. lowering.Skip(diagnostics.Length).Select(static diagnostic => diagnostic.Message)], null);
+
+        BuildCompilerOutput output = CompileUnmanaged(
+            request,
+            [.. units, .. sources[false].Select(static source => new C.SourceFile(source.Path, Decode(source.Contents.Span)))],
+            options.WithLibraries(Cpp.StandardLibrary.CreateUnits(compilationOptions)));
+        return output with { Diagnostics = [.. diagnostics, .. output.Diagnostics] };
     }
 
     private static C.StaticLinkerOptions CreateUnmanagedOptions(BuildCompileRequest request, bool python = false)

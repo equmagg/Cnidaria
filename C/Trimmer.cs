@@ -87,6 +87,9 @@ internal static class Trimmer
         TrimmingOptions options)
         => new LinkedPass(units, unitOptions, userUnitCount, entry, options).RunOverTrees();
 
+    /// <summary>The library function that runs what 'atexit' and '__cxa_atexit' registered</summary>
+    internal const string ExitHandlerRunner = "__cxa_finalize";
+
     private sealed class LinkedPass
     {
         private readonly Pass[] _passes;
@@ -197,6 +200,9 @@ internal static class Trimmer
 
         private void MarkExternal(string name)
         {
+            // Whatever registers an exit handler needs the function that runs them
+            if (name is "atexit" or "__cxa_atexit")
+                MarkExternal(ExitHandlerRunner);
             if (!_definitions.TryGetValue(name, out var providers))
                 return;
             bool found = false;
@@ -338,7 +344,7 @@ internal static class Trimmer
                 {
                     if (function.Symbol is null ||
                         _options.RootSymbols.Contains(function.Symbol.Name) ||
-                        (_options.PreserveExternallyVisibleSymbols && !_fileScopeLinkage.IsInternal(function.Symbol)))
+                        (_options.PreserveExternallyVisibleSymbols && !function.Symbol.IsMergeable && !_fileScopeLinkage.IsInternal(function.Symbol)))
                     {
                         MarkFunction(function);
                     }
@@ -359,7 +365,7 @@ internal static class Trimmer
                         MarkGlobal(declaration);
                     }
                     else if (_options.RootSymbols.Contains(declaration.Symbol.Name) ||
-                        (_options.PreserveExternallyVisibleSymbols && !_fileScopeLinkage.IsInternal(declaration.Symbol)))
+                        (_options.PreserveExternallyVisibleSymbols && declaration.Symbol is not TypedSymbol { IsMergeable: true } && !_fileScopeLinkage.IsInternal(declaration.Symbol)))
                     {
                         MarkGlobalsByName(declaration.Symbol.Name);
                     }

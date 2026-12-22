@@ -3,6 +3,10 @@
 
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -28,5 +32,9 @@
 int open(const char* path, int flags, ...);
 int openat(int directory, const char* path, int flags, ...);
 int creat(const char* path, mode_t mode);
+
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

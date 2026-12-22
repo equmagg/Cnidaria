@@ -917,6 +917,8 @@ public sealed class TargetInfo
     {
         if (!symbol.IsComplete)
             return TagLayout.Empty;
+        if (symbol.PrescribedLayout is not null)
+            return symbol.PrescribedLayout;
 
         var placements = new Dictionary<FieldSymbol, FieldPlacement>(ReferenceEqualityComparer.Instance);
         var alignment = 1;

@@ -444,6 +444,7 @@ public sealed class ParenthesizedDeclaratorSyntax(
 public sealed class ArrayDeclaratorSyntax(
     DeclaratorSyntax? declarator,
     SyntaxToken openBracketToken,
+    ImmutableArray<SyntaxToken> qualifiers,
     ExpressionSyntax? size,
     SyntaxToken closeBracketToken,
     ImmutableArray<AttributeSpecifierSyntax> attributes) : DeclaratorSyntax
@@ -452,6 +453,7 @@ public sealed class ArrayDeclaratorSyntax(
 
     public DeclaratorSyntax? Declarator { get; } = declarator;
     public SyntaxToken OpenBracketToken { get; } = openBracketToken;
+    public ImmutableArray<SyntaxToken> Qualifiers { get; } = qualifiers; // 'restrict', 'static' and others that C allows in a parameter
     public ExpressionSyntax? Size { get; } = size;
     public SyntaxToken CloseBracketToken { get; } = closeBracketToken;
     public ImmutableArray<AttributeSpecifierSyntax> Attributes { get; } = attributes;

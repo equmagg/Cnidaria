@@ -3,6 +3,10 @@
 
 #include <stddef.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 void* memcpy(void* restrict destination, const void* restrict source, size_t count);
 void* memmove(void* destination, const void* source, size_t count);
 void* memset(void* destination, int value, size_t count);
@@ -40,5 +44,9 @@ char* strdup(const char* text);
 char* strndup(const char* text, size_t limit);
 char* strerror(int number);
 char* strsignal(int sig);
+
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

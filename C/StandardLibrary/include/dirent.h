@@ -3,6 +3,10 @@
 
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define DT_UNKNOWN 0
 #define DT_FIFO 1
 #define DT_CHR 2
@@ -30,6 +34,10 @@ struct dirent* readdir(DIR* directory);
 void rewinddir(DIR* directory);
 int dirfd(DIR* directory);
 int closedir(DIR* directory);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

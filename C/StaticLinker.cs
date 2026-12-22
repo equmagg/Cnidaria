@@ -82,7 +82,7 @@ public sealed class StaticLinkerOptions
     public IIncludeResolver? IncludeResolver { get; }
     public ImmutableDictionary<string, string> PredefinedMacros { get; }
     public ImmutableHashSet<string> AllowedUndefinedSymbols { get; }
-    public ImmutableArray<TranslationUnit> LibraryTranslationUnits { get; }
+    public ImmutableArray<TranslationUnit> LibraryTranslationUnits { get; private init; }
     public bool IncludeStandardHeaders { get; }
     public bool LinkStandardLibrary { get; }
     public bool EmitStartup { get; }
@@ -140,6 +140,29 @@ public sealed class StaticLinkerOptions
             ? throw new ArgumentException("The entry function name cannot be empty.", nameof(entryFunctionName))
             : entryFunctionName;
     }
+
+    private StaticLinkerOptions(StaticLinkerOptions options)
+    {
+        CompilationOptions = options.CompilationOptions;
+        IncludeFiles = options.IncludeFiles;
+        IncludeSearchPaths = options.IncludeSearchPaths;
+        IncludeResolver = options.IncludeResolver;
+        PredefinedMacros = options.PredefinedMacros;
+        AllowedUndefinedSymbols = options.AllowedUndefinedSymbols;
+        LibraryTranslationUnits = options.LibraryTranslationUnits;
+        IncludeStandardHeaders = options.IncludeStandardHeaders;
+        LinkStandardLibrary = options.LinkStandardLibrary;
+        EmitStartup = options.EmitStartup;
+        AllowUndefinedSymbols = options.AllowUndefinedSymbols;
+        IndirectExternalData = options.IndirectExternalData;
+        CLibraryStartup = options.CLibraryStartup;
+        PositionIndependentCode = options.PositionIndependentCode;
+        EntryFunctionName = options.EntryFunctionName;
+    }
+
+    /// <summary>Links further library units, whose definitions yield to those of the program</summary>
+    internal StaticLinkerOptions WithLibraries(IEnumerable<TranslationUnit> units)
+        => new(this) { LibraryTranslationUnits = LibraryTranslationUnits.AddRange(units) };
 }
 
 public sealed class StaticLinkResult<TProgram>
@@ -402,9 +425,14 @@ public static class StaticLinker
         {
             TrimPrepared(userPrepared, libraryPrepared, options.EntryFunctionName, trimming, options.CLibraryStartup);
         }
+        if (options.EmitStartup && !options.CLibraryStartup && libraryPrepared.Any(static unit => DefinesFunction(unit.Gimple, Trimmer.ExitHandlerRunner)))
+            RunExitHandlers(userPrepared, options.EntryFunctionName);
 
         var userUnits = CompleteUnits(userPrepared, diagnostics);
         var libraryUnits = CompleteUnits(libraryPrepared, diagnostics);
+        var merged = new HashSet<string>(StringComparer.Ordinal);
+        userUnits = MergeDefinitions(userUnits, merged);
+        libraryUnits = MergeDefinitions(libraryUnits, merged);
         userUnits = LowerUnits(userUnits, diagnostics);
         libraryUnits = LowerUnits(libraryUnits, diagnostics);
         return new CompiledInputs(userUnits, libraryUnits);
@@ -455,6 +483,37 @@ public static class StaticLinker
         var trimmed = Trimmer.TrimLinked(trees.ToImmutable(), unitOptions.ToImmutable(), userCount, entry, linkTrimming);
         for (var i = 0; i < slots.Count; i++)
             slots[i].Gimple = trimmed[i];
+    }
+
+    private static bool DefinesFunction(GimpleTree tree, string name)
+        => tree.Members.Any(member => member is GimpleFunctionDefinition { Symbol: FunctionSymbol symbol } && symbol.Name == name);
+
+    /// <summary>Runs the exit handlers where the entry function returns, as only the startup of a C library does it by itself</summary>
+    private static void RunExitHandlers(ImmutableArray<PreparedUnit> userUnits, string entry)
+    {
+        TypeCatalog types = TypeCatalog.Instance;
+        QualifiedType voidType = types.Builtin(BuiltinTypeKind.Void);
+        var pointer = new QualifiedType(types.PointerTo(voidType));
+        FunctionType type = types.FunctionReturning(voidType, [new ParameterSymbol(string.Empty, pointer, null)], hasPrototype: true, isVariadic: false);
+        foreach (PreparedUnit unit in userUnits)
+        {
+            if (!DefinesFunction(unit.Gimple, entry))
+                continue;
+
+            var symbol = new FunctionSymbol(Trimmer.ExitHandlerRunner, new QualifiedType(type), StorageClass.Extern, FunctionSpecifiers.None, isDefinition: false, null);
+            GimpleTree tree = unit.Gimple;
+            unit.Gimple = new GimpleTree(tree.SemanticModel, [.. tree.Members.Select(AddCalls)], tree.Diagnostics, tree.HasInliningApplied);
+
+            GimpleNode AddCalls(GimpleNode member)
+                => member is GimpleFunctionDefinition { Symbol: FunctionSymbol defined } function && defined.Name == entry
+                    ? new GimpleFunctionDefinition(function.Syntax, defined, function.Temporaries, [.. function.Blocks.Select(AddCall)], function.EntryLabel, function.HasScalarReplacementApplied)
+                    : member;
+
+            GimpleBasicBlock AddCall(GimpleBasicBlock block)
+                => block.Statements is [.. ImmutableArray<GimpleStatement> statements, GimpleReturnStatement @return]
+                    ? new GimpleBasicBlock(block.Label, [.. statements, new GimpleCallStatement(null, new GimpleSymbolValue(symbol, symbol.Type), [new GimpleConstantValue(0, pointer)], type, voidType), @return])
+                    : block;
+        }
     }
 
     private static ImmutableArray<PreparedUnit> GimplifyUnits(
@@ -610,6 +669,40 @@ public static class StaticLinker
             }
         }
         return completed.ToImmutable();
+    }
+
+    /// <summary>Keeps the first copy of every definition that several units carry</summary>
+    private static ImmutableArray<CompiledUnit> MergeDefinitions(ImmutableArray<CompiledUnit> units, HashSet<string> merged)
+    {
+        var result = ImmutableArray.CreateBuilder<CompiledUnit>(units.Length);
+        foreach (CompiledUnit unit in units)
+        {
+            var duplicates = new HashSet<Symbol>();
+            foreach (GimpleNode member in unit.Gimple.InputTree.Members)
+            {
+                if (member is GimpleFunctionDefinition { Symbol: FunctionSymbol { IsMergeable: true } function } && !merged.Add(function.Name))
+                    duplicates.Add(function);
+                else if (member is GimpleGlobalDeclaration { StorageClass: not StorageClass.Extern } global)
+                {
+                    foreach (GimpleVariableDeclaration declaration in global.Declarators)
+                    {
+                        if (declaration.Symbol is VariableSymbol { IsMergeable: true } variable && !merged.Add(variable.Name))
+                            duplicates.Add(variable);
+                    }
+                }
+            }
+
+            if (duplicates.Count == 0)
+            {
+                result.Add(unit);
+                continue;
+            }
+
+            GimplePipelineResult gimple = unit.Gimple.WithoutDefinitions(duplicates);
+            result.Add(new CompiledUnit(unit.Source, unit.SemanticModel, FileScopeLinkageMap.Create(gimple.InputTree), gimple));
+        }
+
+        return result.ToImmutable();
     }
 
     private static ImmutableArray<CompiledUnit> LowerUnits(

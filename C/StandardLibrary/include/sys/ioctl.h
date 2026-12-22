@@ -1,6 +1,10 @@
 #ifndef __SYS_IOCTL_H
 #define __SYS_IOCTL_H
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #if defined(__linux__)
 
 #define TCGETS 0x5401
@@ -33,6 +37,10 @@ struct winsize
 
 int ioctl(int descriptor, unsigned long request, ...);
 
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

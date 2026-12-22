@@ -3,6 +3,10 @@
 
 #include <sys/types.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 #define S_IFMT 0170000
 #define S_IFIFO 0010000
 #define S_IFCHR 0020000
@@ -53,5 +57,9 @@ struct stat
 int stat(const char* path, struct stat* out);
 int fstat(int descriptor, struct stat* out);
 int mkdir(const char* path, mode_t mode);
+
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

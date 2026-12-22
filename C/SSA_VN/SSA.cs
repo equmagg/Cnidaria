@@ -155,6 +155,36 @@ public sealed class GimplePipelineResult
         Problems = problems.ToImmutable();
     }
 
+    /// <summary>Turns the definitions of symbols that another unit provides into declarations</summary>
+    internal GimplePipelineResult WithoutDefinitions(HashSet<Symbol> symbols)
+    {
+        var members = ImmutableArray.CreateBuilder<GimpleNode>(InputTree.Members.Length);
+        foreach (GimpleNode member in InputTree.Members)
+        {
+            if (member is GimpleFunctionDefinition { Symbol: FunctionSymbol function } && symbols.Contains(function))
+                continue;
+
+            if (member is not GimpleGlobalDeclaration global)
+            {
+                members.Add(member);
+                continue;
+            }
+
+            foreach (GimpleVariableDeclaration declaration in global.Declarators)
+            {
+                bool isDropped = declaration.Symbol is Symbol symbol && symbols.Contains(symbol);
+                StorageClass storageClass = isDropped ? StorageClass.Extern : declaration.StorageClass;
+                members.Add(new GimpleGlobalDeclaration(global.Syntax, storageClass, [isDropped
+                    ? new GimpleVariableDeclaration(declaration.Symbol, declaration.Type, storageClass, null, declaration.Syntax)
+                    : declaration]));
+            }
+        }
+
+        var tree = new GimpleTree(SemanticModel, members.ToImmutable(), InputTree.Diagnostics, InputTree.HasInliningApplied);
+        ImmutableArray<GimpleFunctionAnnotations> functions = [.. Functions.Where(function => function.Symbol is null || !symbols.Contains(function.Symbol))];
+        return new GimplePipelineResult(ControlFlowGraph.WithTrimmedMembers(tree, [.. functions.Select(static function => function.ControlFlowFunction)]), functions);
+    }
+
     public static GimplePipelineResult Build(
         ControlFlowGraph controlFlowGraph,
         SsaOptions? options = null,

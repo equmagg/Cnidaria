@@ -5,6 +5,10 @@
 #include <sys/types.h>
 #include <time.h>
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 typedef int sig_atomic_t;
 typedef struct
 {
@@ -209,6 +213,10 @@ int sigaltstack(const stack_t* restrict stack, stack_t* restrict old);
 int siginterrupt(int sig, int flag);
 void psignal(int sig, const char* message);
 
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

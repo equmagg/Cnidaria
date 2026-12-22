@@ -1,6 +1,10 @@
 #ifndef __SYS_UTSNAME_H
 #define __SYS_UTSNAME_H
 
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
 struct utsname
 {
     char sysname[65];
@@ -13,6 +17,10 @@ struct utsname
 
 #if defined(__linux__)
 int uname(struct utsname* name);
+#endif
+
+#if defined(__cplusplus)
+}
 #endif
 
 #endif

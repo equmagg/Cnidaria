@@ -1017,6 +1017,11 @@ public sealed class Parser
                 isQualified |= kind != SyntaxKind.ExtensionKeyword;
                 specifiers.Add(new KeywordSpecifierSyntax(NextToken()));
             }
+            else if (info.HasType && IsPlainRestrict(canBeName: true))
+            {
+                isQualified = true;
+                specifiers.Add(new KeywordSpecifierSyntax(TakePlainRestrict()));
+            }
             else if (IsBuiltinType(kind))
             {
                 info.HasType = true;
@@ -1180,7 +1185,7 @@ public sealed class Parser
         ParsedName name = ParseName(NameContext.Declarator);
         bool isUntyped = name.Syntax switch
         {
-            QualifiedNameSyntax { Right: DestructorNameSyntax or ConversionFunctionNameSyntax } => true,
+            QualifiedNameSyntax qualified when qualified.Right is DestructorNameSyntax or ConversionFunctionNameSyntax => true,
             QualifiedNameSyntax => Kind == SyntaxKind.OpenParenToken && IsConstructorName(name.Syntax),
             TemplateNameSyntax => Kind == SyntaxKind.OpenParenToken && _currentClass is not null && token.Text == _currentClass.ClassName,
             _ => false,
@@ -1314,7 +1319,7 @@ public sealed class Parser
         }
 
         NameScope? primary = name?.Entry?.Members;
-        bool isSpecialization = name?.Syntax is TemplateNameSyntax or QualifiedNameSyntax { Right: TemplateNameSyntax };
+        bool isSpecialization = name?.Syntax is TemplateNameSyntax || (name?.Syntax is QualifiedNameSyntax qualified && qualified.Right is TemplateNameSyntax);
         if (primary is not null && identifier is not null && !isSpecialization)
         {
             primary.Declare(identifier, name?.Entry?.Kinds ?? kinds, primary);
@@ -1439,11 +1444,11 @@ public sealed class Parser
 
         Mark mark = SetMark();
         TypeIdSyntax type = ParseTypeId(DeclaratorForm.Abstract, out SpecifierInfo info);
-        bool isCall = type.Declarator is FunctionDeclaratorSyntax { ParameterList.Parameters.IsEmpty: false } && _parameterMeaning == NameMeaning.Dependent;
+        bool isCall = type.Declarator is FunctionDeclaratorSyntax call && !call.ParameterList.Parameters.IsEmpty && _parameterMeaning == NameMeaning.Dependent;
         scan = new TypeIdScan(
             _diagnostics.Count == mark.DiagnosticCount && !isCall,
             info.IsBareName && type.Declarator is null,
-            type.Declarator is FunctionDeclaratorSyntax { Declarator: null },
+            type.Declarator is FunctionDeclaratorSyntax function && function.Declarator is null,
             type.Declarator is ArrayDeclaratorSyntax,
             info.Meaning,
             Kind,
@@ -1643,7 +1648,7 @@ public sealed class Parser
 
     // Tests for a name that repeats the class in front of it, as in 'A<T>::A'
     private static bool IsConstructorName(NameSyntax name)
-        => name is QualifiedNameSyntax { Left: NameSyntax left, Right: IdentifierNameSyntax or TemplateNameSyntax } qualified &&
+        => name is QualifiedNameSyntax qualified && qualified.Left is NameSyntax left && qualified.Right is IdentifierNameSyntax or TemplateNameSyntax &&
             GetLastIdentifier(left) == GetLastIdentifier(qualified.Right);
 
     private static string? GetLastIdentifier(NameSyntax name)
@@ -1712,6 +1717,8 @@ public sealed class Parser
         {
             if (IsQualifier(Kind))
                 qualifiers = qualifiers.Add(NextToken());
+            else if (operatorToken.Kind == SyntaxKind.StarToken && IsPlainRestrict(canBeName: form is DeclaratorForm.Named or DeclaratorForm.Parameter))
+                qualifiers = qualifiers.Add(TakePlainRestrict());
             else if (IsAttributeStart())
                 attributes = attributes.Add(ParseAttributeSpecifier());
             else
@@ -1758,7 +1765,7 @@ public sealed class Parser
     {
         ParsedName name = ParseName(NameContext.Declarator);
         _declarator.Name = name.Identifier;
-        _declarator.HasSpecialName = name.Syntax is not (IdentifierNameSyntax or TemplateNameSyntax or QualifiedNameSyntax { Right: IdentifierNameSyntax or TemplateNameSyntax });
+        _declarator.HasSpecialName = (name.Syntax is not (IdentifierNameSyntax or TemplateNameSyntax) && (name.Syntax is not QualifiedNameSyntax qualified || qualified.Right is not (IdentifierNameSyntax or TemplateNameSyntax)));
         if (name.QualifierScope is NameScope qualifier)
             _names.Enter(qualifier);
         return new NameDeclaratorSyntax(name.Syntax, ParseAttributeSpecifiers());
@@ -1878,9 +1885,20 @@ public sealed class Parser
         bool savedStop = _stopAtGreaterThan;
         _stopAtGreaterThan = false;
         SyntaxToken openBracket = NextToken();
+        ImmutableArray<SyntaxToken> qualifiers = [];
+        while (true)
+        {
+            if (IsQualifier(Kind) || Kind == SyntaxKind.StaticKeyword)
+                qualifiers = qualifiers.Add(NextToken());
+            else if (IsPlainRestrict(canBeName: false) && (IsQualifier(PeekKind(1)) || PeekKind(1) is SyntaxKind.StaticKeyword or SyntaxKind.IdentifierToken or SyntaxKind.IntegerLiteralToken))
+                qualifiers = qualifiers.Add(TakePlainRestrict());
+            else
+                break;
+        }
+
         ExpressionSyntax? size = Kind == SyntaxKind.CloseBracketToken ? null : ParseExpression();
         _stopAtGreaterThan = savedStop;
-        return new ArrayDeclaratorSyntax(declarator, openBracket, size, MatchToken(SyntaxKind.CloseBracketToken), ParseAttributeSpecifiers());
+        return new ArrayDeclaratorSyntax(declarator, openBracket, qualifiers, size, MatchToken(SyntaxKind.CloseBracketToken), ParseAttributeSpecifiers());
     }
 
     private FunctionDeclaratorSyntax ParseFunctionDeclarator(DeclaratorSyntax? declarator)
@@ -2821,7 +2839,7 @@ public sealed class Parser
 
     // Built-in functions and type traits take types where other functions take values
     private bool IsBuiltinFunction(ExpressionSyntax expression)
-        => expression is IdentifierNameSyntax { IdentifierToken.Text: string name } &&
+        => expression is IdentifierNameSyntax identifier && identifier.IdentifierToken.Text is string name &&
             name.StartsWith("__", StringComparison.Ordinal) && _names.Find(name) is null;
 
     private ImmutableArray<ExpressionSyntax> ParseArguments(SyntaxKind terminator, bool allowTypes = false)
@@ -3303,6 +3321,20 @@ public sealed class Parser
 
     private static bool IsQualifier(SyntaxKind kind)
         => kind is SyntaxKind.ConstKeyword or SyntaxKind.VolatileKeyword or SyntaxKind.RestrictKeyword;
+
+    // Without anything behind it that could be the declared name, the word is the name itself
+    private bool IsPlainRestrict(bool canBeName)
+        => Kind == SyntaxKind.IdentifierToken
+            && Current.ContextualKind == SyntaxKind.RestrictKeyword
+            && (!canBeName
+                || IsQualifier(PeekKind(1))
+                || PeekKind(1) is SyntaxKind.IdentifierToken or SyntaxKind.StarToken or SyntaxKind.AmpersandToken or SyntaxKind.AmpersandAmpersandToken or SyntaxKind.OperatorKeyword);
+
+    private SyntaxToken TakePlainRestrict()
+    {
+        SyntaxToken token = NextToken();
+        return new SyntaxToken(SyntaxKind.RestrictKeyword, token.Span, token.Text, null, token.LeadingTrivia, token.TrailingTrivia, token.Ordinal, isAtStartOfLine: token.IsAtStartOfLine);
+    }
 
     private static bool IsBuiltinType(SyntaxKind kind)
         => kind is SyntaxKind.VoidKeyword or
