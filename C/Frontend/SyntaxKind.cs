@@ -111,8 +111,6 @@ public enum SyntaxKind : ushort
     HashToken,                       // #
     HashHashToken,                   // ##
 
-    BackslashToken,                  // \\
-
     // Digraph punctuators
 
     OpenBracketDigraphToken,         // <:
@@ -142,6 +140,7 @@ public enum SyntaxKind : ushort
     IfKeyword,
     IntKeyword,
     LongKeyword,
+    Int128Keyword,
     RegisterKeyword,
     ReturnKeyword,
     ShortKeyword,
@@ -166,7 +165,6 @@ public enum SyntaxKind : ushort
     UnderscoreBoolKeyword,           // _Bool
     UnderscoreComplexKeyword,        // _Complex
     UnderscoreImaginaryKeyword,      // _Imaginary
-    UnderscorePragmaKeyword,         // _Pragma
 
     // C11 keywords
 
@@ -244,6 +242,7 @@ public enum SyntaxKind : ushort
     BreakStatement,
     ContinueStatement,
     GotoStatement,
+    IndirectGotoStatement,
     LabelStatement,
     CaseStatement,
     DefaultStatement,
@@ -258,6 +257,7 @@ public enum SyntaxKind : ushort
     LiteralExpression,
     NameExpression,
     UnaryExpression,
+    LabelAddressExpression,
     BinaryExpression,
     AssignmentExpression,
     ConditionalExpression,

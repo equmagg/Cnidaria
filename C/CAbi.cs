@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Linq;
 using Cnidaria.Cs;
 
 namespace Cnidaria.C;
@@ -20,6 +21,7 @@ internal static class CAbi
             return builtin.BuiltinKind switch
             {
                 BuiltinTypeKind.Void => LirRegisterClass.Void,
+                BuiltinTypeKind.Int128 or BuiltinTypeKind.UnsignedInt128 => LirRegisterClass.Aggregate,
                 BuiltinTypeKind.Float or BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble =>
                     TargetRegisterInfo.PreferredFloatingPointRegisterClass(target, type, isVariadicUnnamedArgument: false),
                 _ => LirRegisterClass.General,
@@ -123,6 +125,8 @@ internal static class CAbi
 
     private static AbiValue ClassifyRegisterBytecodeValue(TargetInfo target, QualifiedType type, bool isReturn)
     {
+        if (GimpleTypes.IsIntegerLike(type) && target.SizeOf(type) == 16)
+            return isReturn ? IndirectForTarget(target, type, 16, 16) : AbiValue.Stack(type, 16, 16);
         if (IsFloat32(type))
             return ScalarForTarget(target, type, AbiRegisterClass.Floating, size: 4, alignment: Math.Max(1, target.AlignOf(type)));
         if (IsFloat64(type))
@@ -137,7 +141,7 @@ internal static class CAbi
                 return IndirectForTarget(target, type, size, Math.Max(1, target.AlignOf(type)));
             }
 
-            return ClassifySmallRegisterAggregate(target, type, isReturn, passLargeByReference: false);
+            return ClassifySmallRegisterAggregate(target, type, isReturn, passLargeByReference: false, requireAlignedPair: false);
         }
 
         if (IsPointerLike(type))
@@ -168,7 +172,7 @@ internal static class CAbi
 
         if (IsAggregate(type))
         {
-            var integer = ClassifySmallRegisterAggregate(target, type, isReturn, passLargeByReference: true);
+            AbiValue integer = ClassifySmallRegisterAggregate(target, type, isReturn, passLargeByReference: true, requireAlignedPair: isVariadicUnnamedArgument);
             return !isVariadicUnnamedArgument && TryClassifyRiscVFloatingAggregate(target, type, size, alignment, isReturn, integer, out var floating)
                 ? floating
                 : integer;
@@ -432,7 +436,7 @@ internal static class CAbi
             return AbiValue.MultiRegister(type, size, alignment, CreateGeneralSegments(target, size, alignment, requireAlignedPair));
         }
 
-        return isReturn ? IndirectForTarget(target, type, size, alignment) : AbiValue.Stack(type, size, alignment);
+        return ClassifyArm32Aggregate(target, type, isReturn);
     }
 
     private static AbiValue ClassifyArm32Aggregate(TargetInfo target, QualifiedType type, bool isReturn)
@@ -447,6 +451,7 @@ internal static class CAbi
             return IndirectForTarget(target, type, size, alignment);
         }
 
+        alignment = Math.Min(alignment, MaxArgumentAlignment(target));
         return AbiValue.MultiRegister(
             type,
             size,
@@ -458,6 +463,10 @@ internal static class CAbi
     {
         var size = Math.Max(1, target.SizeOf(type));
         var alignment = Math.Max(1, target.AlignOf(type));
+
+        // The i386 va_list only walks the stack
+        if (isVariadicUnnamedArgument && target.Architecture == TargetArchitectureKind.I386)
+            return AbiValue.Stack(type, size, Math.Min(alignment, MaxArgumentAlignment(target)));
 
         var fpClass = HardwareFloatingAbiRegisterClass(target, type, isVariadicUnnamedArgument, isVariadicFunction: false);
         if (fpClass.HasValue)
@@ -496,6 +505,8 @@ internal static class CAbi
 
     private static AbiValue ClassifyX86Scalar(TargetInfo target, QualifiedType type, int size, int alignment, bool isReturn)
     {
+        if (size == 16 && TargetRegisterInfo.IsWindowsX64(target))
+            return isReturn ? ScalarForTarget(target, type, AbiRegisterClass.Vector, size, alignment) : IndirectForTarget(target, type, size, alignment);
         if (target.Architecture == TargetArchitectureKind.I386)
         {
             if (size <= target.RegisterSize)
@@ -504,14 +515,16 @@ internal static class CAbi
             if (size <= 8)
                 return AbiValue.MultiRegister(type, size, alignment, CreateGeneralSegments(target, size, alignment, requireVariadicAlignedPair: false));
 
-            return isReturn ? IndirectForTarget(target, type, size, alignment) : AbiValue.Stack(type, size, alignment);
+            return isReturn ? IndirectForTarget(target, type, size, alignment) : AbiValue.Stack(type, size, Math.Min(alignment, MaxArgumentAlignment(target)));
         }
 
         if (size <= target.RegisterSize)
             return ScalarForTarget(target, type, AbiRegisterClass.General, size, alignment);
 
         if (size <= checked(target.RegisterSize * MaxRegisterAggregateRegisters))
-            return AbiValue.MultiRegister(type, size, alignment, CreateGeneralSegments(target, size, alignment, requireVariadicAlignedPair: false));
+            return new AbiValue(type, AbiPassingKind.MultiRegister, size, alignment,
+                CreateGeneralSegments(target, size, alignment, requireVariadicAlignedPair: false),
+                requiresAllRegisters: !isReturn, keepsRegistersWhenStacked: true);
 
         return isReturn ? IndirectForTarget(target, type, size, alignment) : AbiValue.Stack(type, size, alignment);
     }
@@ -522,7 +535,7 @@ internal static class CAbi
         var alignment = Math.Max(1, target.AlignOf(type));
 
         if (target.Architecture == TargetArchitectureKind.I386)
-            return isReturn ? IndirectForTarget(target, type, size, alignment) : AbiValue.Stack(type, size, alignment);
+            return isReturn ? IndirectForTarget(target, type, size, alignment) : AbiValue.Stack(type, size, Math.Min(alignment, MaxArgumentAlignment(target)));
 
         if (TargetRegisterInfo.IsWindowsX64(target))
         {
@@ -593,12 +606,15 @@ internal static class CAbi
     private static int FieldOffset(TargetInfo target, FieldSymbol field)
         => target.GetFieldPlacement(field).ByteOffset;
 
-    private static AbiValue ClassifySmallRegisterAggregate(TargetInfo target, QualifiedType type, bool isReturn, bool passLargeByReference)
+    private static AbiValue ClassifySmallRegisterAggregate(TargetInfo target, QualifiedType type, bool isReturn, bool passLargeByReference, bool requireAlignedPair)
     {
         var size = Math.Max(1, target.SizeOf(type));
         var alignment = Math.Max(1, target.AlignOf(type));
         if (size <= MaxRegisterAggregateSize(target))
-            return AbiValue.MultiRegister(type, size, alignment, CreateGeneralSegments(target, size, alignment, requireVariadicAlignedPair: false));
+        {
+            requireAlignedPair &= alignment >= checked(target.RegisterSize * 2);
+            return AbiValue.MultiRegister(type, size, alignment, CreateGeneralSegments(target, size, alignment, requireAlignedPair));
+        }
 
         if (passLargeByReference)
             return IndirectForTarget(target, type, size, alignment);
@@ -632,6 +648,32 @@ internal static class CAbi
 
     private static AbiValue IndirectForTarget(TargetInfo target, QualifiedType type, int size, int alignment)
         => new AbiValue(type, AbiPassingKind.Indirect, size, alignment, ImmutableArray.Create(CreateSegment(target, 0, target.PointerSize, AbiRegisterClass.General)), indirectSize: target.PointerSize);
+
+    /// <summary>The strictest alignment an argument other than a vector keeps in the argument area</summary>
+    internal static int MaxArgumentAlignment(TargetInfo target)
+        => target.Architecture switch
+        {
+            TargetArchitectureKind.I386 => 4,
+            TargetArchitectureKind.Arm32 => 8,
+            _ => 16,
+        };
+
+    /// <summary>Whether a variadic argument of this size travels as the address of a caller copy</summary>
+    internal static bool PassesVariadicByReference(TargetInfo target, int size)
+        => (target.IsRiscV || target.Architecture == TargetArchitectureKind.Arm64) && size > target.RegisterSize * MaxRegisterAggregateRegisters;
+
+    /// <summary>Whether va_arg has to gather an aggregate of this type from the register save area</summary>
+    internal static bool GathersVariadicAggregate(TargetInfo target, QualifiedType type, out AbiValue value)
+    {
+        value = default;
+        if (target.Architecture is not (TargetArchitectureKind.Arm64 or TargetArchitectureKind.X86_64) ||
+            target.OperatingSystem == OperatingSystemKind.Windows || !IsAggregate(type))
+        {
+            return false;
+        }
+        value = ClassifyValue(target, type, isReturn: false, isVariadicUnnamedArgument: true, isVariadicFunction: true);
+        return value.PassingKind == AbiPassingKind.MultiRegister && value.Segments.Any(static segment => segment.RegisterClass == AbiRegisterClass.Vector);
+    }
 
     private static ImmutableArray<AbiSegment> CreateGeneralSegments(TargetInfo target, int size, int alignment, bool requireVariadicAlignedPair)
     {
@@ -1119,9 +1161,13 @@ internal static class CAbi
         if (includeVariadicHomeArea && target.IsRegisterBytecode && signature is not null && signature.IsVariadic)
         {
             var fixedCount = signature.Parameters.Length;
-            var variadicCount = Math.Max(0, instruction.Operands.Length - 1 - fixedCount);
             var homeSlotSize = VariadicHomeSlotSize(target, stackSlotSize);
-            maxByte = checked(AlignUp(Math.Max(maxByte, cursor.Stack * stackSlotSize), homeSlotSize) + variadicCount * homeSlotSize);
+            maxByte = AlignUp(Math.Max(maxByte, cursor.Stack * stackSlotSize), homeSlotSize);
+            for (int i = 1 + fixedCount; i < instruction.Operands.Length; i++)
+            {
+                QualifiedType type = instruction.Operands[i].Type;
+                maxByte = checked(AlignUp(maxByte, target.AlignOf(type)) + AlignUp(target.SizeOf(type), homeSlotSize));
+            }
         }
 
         return maxByte;

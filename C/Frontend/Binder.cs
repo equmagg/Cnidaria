@@ -18,6 +18,7 @@ public sealed class Binder
 
     private FunctionSymbol? _currentFunction;
     private Dictionary<string, LabelSymbol>? _currentLabels;
+    private HashSet<LabelSymbol>? _addressTakenLabels;
     private int _loopDepth;
     private int _switchDepth;
     private readonly Stack<SwitchContext> _switchContexts = new();
@@ -76,10 +77,12 @@ public sealed class Binder
         var symbol = _semanticModel.GetDeclaredSymbol(syntax) as FunctionSymbol;
         var previousFunction = _currentFunction;
         var previousLabels = _currentLabels;
+        HashSet<LabelSymbol>? previousAddressTakenLabels = _addressTakenLabels;
 
         _currentFunction = symbol;
         // Labels are function scoped and may be referenced before declaration
         _currentLabels = BuildLabelMap(syntax.Body);
+        _addressTakenLabels = new HashSet<LabelSymbol>();
         if (symbol?.FunctionType is { } functionType)
         {
             foreach (var parameter in functionType.Parameters)
@@ -87,10 +90,11 @@ public sealed class Binder
         }
 
         var body = BindCompoundStatement(syntax.Body);
-        AnalyzeFunctionControlFlow(symbol, body);
+        AnalyzeFunctionControlFlow(symbol, body, _addressTakenLabels);
 
         _currentFunction = previousFunction;
         _currentLabels = previousLabels;
+        _addressTakenLabels = previousAddressTakenLabels;
 
         return new BoundFunctionDefinition(syntax, symbol, body);
     }
@@ -568,6 +572,9 @@ public sealed class Binder
             case GotoStatementSyntax gotoStatement:
                 return BindGotoStatement(gotoStatement);
 
+            case IndirectGotoStatementSyntax indirectGoto:
+                return BindIndirectGotoStatement(indirectGoto);
+
             case LabelStatementSyntax labelStatement:
                 return BindLabelStatement(labelStatement);
 
@@ -737,6 +744,34 @@ public sealed class Binder
         return new BoundGotoStatement(syntax, label);
     }
 
+    private BoundIndirectGotoStatement BindIndirectGotoStatement(IndirectGotoStatementSyntax syntax)
+    {
+        BoundExpression target = ApplyDefaultConversions(BindExpression(syntax.Expression));
+        if (!target.Type.IsError && !TryGetPointeeType(target.Type, out _))
+            Report("The operand of 'goto *' must be a pointer.", SpanOf(syntax.Expression));
+
+        return new BoundIndirectGotoStatement(syntax, target);
+    }
+
+    private BoundExpression BindLabelAddress(ExpressionSyntax syntax, SyntaxToken identifier)
+    {
+        var type = new QualifiedType(_types.PointerTo(_types.Builtin(BuiltinTypeKind.Void)));
+        if (_currentLabels is null || _addressTakenLabels is null)
+        {
+            Report("A label address can only be taken inside a function.", identifier.Span);
+            return new BoundErrorExpression(syntax);
+        }
+
+        if (!_currentLabels.TryGetValue(identifier.Text, out LabelSymbol? label))
+        {
+            Report($"Unknown label '{identifier.Text}'.", identifier.Span);
+            return new BoundErrorExpression(syntax);
+        }
+
+        _addressTakenLabels.Add(label);
+        return new BoundLabelAddressExpression(syntax, label, type);
+    }
+
     private BoundLabelStatement BindLabelStatement(LabelStatementSyntax syntax)
     {
         LabelSymbol? label = null;
@@ -768,15 +803,15 @@ public sealed class Binder
         {
             if (switchContext is not null)
                 expression = ConvertImplicitValue(expression, switchContext.Type);
-            if (!IntegerConstantEvaluator.TryEvaluate(expression, _compilation.Options.Target, out var value))
+            if (!IntegerConstantEvaluator.TryEvaluateConstant(expression, _compilation.Options.Target, out object? value))
             {
                 Report("Case label expression must be an integer constant expression.", SpanOf(syntax.Expression));
             }
             else if (switchContext is not null &&
-                     !switchContext.TryDeclareCase(value, syntax, out var existingCase))
+                     !switchContext.TryDeclareCase(IntegerConstantEvaluator.Bits128(value), syntax, out CaseStatementSyntax? existingCase))
             {
                 Report(
-                    $"Duplicate case label value '{value.ToString(CultureInfo.InvariantCulture)}'.",
+                    $"Duplicate case label value '{Convert.ToString(value, CultureInfo.InvariantCulture)}'.",
                     SpanOf(syntax.Expression));
             }
         }
@@ -1021,6 +1056,9 @@ public sealed class Binder
             case UnaryExpressionSyntax unary:
                 return BindUnaryExpression(unary);
 
+            case LabelAddressExpressionSyntax labelAddress:
+                return BindLabelAddress(labelAddress, labelAddress.IdentifierToken);
+
             case BinaryExpressionSyntax binary:
                 return BindBinaryExpression(binary);
 
@@ -1088,7 +1126,7 @@ public sealed class Binder
 
             case SyntaxKind.FloatingLiteralToken:
                 type = InferFloatingLiteralType(token.Text);
-                constantValue = TryParseFloatingLiteral(token.Text);
+                constantValue = SyntaxFacts.TryParseFloatingLiteral(token.Text);
                 break;
 
             case SyntaxKind.CharacterLiteralToken:
@@ -1183,6 +1221,12 @@ public sealed class Binder
 
     private BoundExpression BindUnaryExpression(UnaryExpressionSyntax syntax)
     {
+        // '&label' names a label only where no ordinary identifier has that name
+        if (syntax.OperatorToken.Kind == SyntaxKind.AmpersandToken && syntax.Operand is NameExpressionSyntax labelName &&
+            _currentLabels?.ContainsKey(labelName.IdentifierToken.Text) == true &&
+            (_semanticModel.GetSymbolInfo(labelName) ?? ScopeOf(labelName)?.LookupOrdinary(labelName.IdentifierToken.Text)) is null)
+            return BindLabelAddress(syntax, labelName.IdentifierToken);
+
         var operand = BindExpression(syntax.Operand);
 
         switch (syntax.OperatorToken.Kind)
@@ -2145,7 +2189,7 @@ public sealed class Binder
     }
 
     private static bool IsUnsignedIntegerType(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.UnsignedInt or BuiltinTypeKind.UnsignedLong or BuiltinTypeKind.UnsignedLongLong };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.UnsignedInt or BuiltinTypeKind.UnsignedLong or BuiltinTypeKind.UnsignedLongLong or BuiltinTypeKind.UnsignedInt128;
 
     private QualifiedType ToUnsigned(QualifiedType type)
         => type.Type is BuiltinType builtin
@@ -2153,6 +2197,7 @@ public sealed class Binder
             {
                 BuiltinTypeKind.Long => BuiltinTypeKind.UnsignedLong,
                 BuiltinTypeKind.LongLong => BuiltinTypeKind.UnsignedLongLong,
+                BuiltinTypeKind.Int128 => BuiltinTypeKind.UnsignedInt128,
                 _ => BuiltinTypeKind.UnsignedInt,
             })
             : type;
@@ -2204,12 +2249,15 @@ public sealed class Binder
             case BuiltinTypeKind.LongLong:
             case BuiltinTypeKind.UnsignedLongLong:
                 return 6;
-            case BuiltinTypeKind.Float:
+            case BuiltinTypeKind.Int128:
+            case BuiltinTypeKind.UnsignedInt128:
                 return 7;
-            case BuiltinTypeKind.Double:
+            case BuiltinTypeKind.Float:
                 return 8;
-            case BuiltinTypeKind.LongDouble:
+            case BuiltinTypeKind.Double:
                 return 9;
+            case BuiltinTypeKind.LongDouble:
+                return 10;
             default:
                 return 0;
         }
@@ -2328,7 +2376,9 @@ public sealed class Binder
                 or BuiltinTypeKind.Long
                 or BuiltinTypeKind.UnsignedLong
                 or BuiltinTypeKind.LongLong
-                or BuiltinTypeKind.UnsignedLongLong;
+                or BuiltinTypeKind.UnsignedLongLong
+                or BuiltinTypeKind.Int128
+                or BuiltinTypeKind.UnsignedInt128;
         }
 
         return type.Type is EnumType;
@@ -2353,7 +2403,7 @@ public sealed class Binder
     // C11 6.4.4.1: a suffix names where the search starts, not the type on its own
     private QualifiedType InferIntegerLiteralType(string text, out object? value)
     {
-        var parsed = TryParseIntegerLiteral(text, out var bits);
+        var parsed = SyntaxFacts.TryParseIntegerLiteral(text, out var bits);
         value = parsed ? bits : null;
 
         var candidates = IntegerLiteralTypeCandidates(text);
@@ -2460,98 +2510,17 @@ public sealed class Binder
         return _types.Builtin(BuiltinTypeKind.Double);
     }
 
-    private static bool TryParseIntegerLiteral(string text, out long value)
-    {
-        value = 0;
-        if (string.IsNullOrWhiteSpace(text))
-            return false;
-
-        var trimmed = StripIntegerSuffix(text.Replace("'", string.Empty));
-        var numberStyles = NumberStyles.Integer;
-        var numberBase = 10;
-
-        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-        {
-            numberBase = 16;
-            trimmed = trimmed.Substring(2);
-            numberStyles = NumberStyles.HexNumber;
-        }
-        else if (trimmed.Length > 1 && trimmed[0] == '0')
-        {
-            numberBase = 8;
-            trimmed = trimmed.Substring(1);
-        }
-
-        if (trimmed.Length == 0)
-        {
-            value = 0;
-            return true;
-        }
-
-        if (numberBase == 8)
-        {
-            try
-            {
-                ulong result = 0;
-                foreach (var ch in trimmed)
-                {
-                    if (ch < '0' || ch > '7')
-                        return false;
-
-                    result = checked(result * 8 + (ulong)(ch - '0'));
-                }
-
-                value = unchecked((long)result);
-                return true;
-            }
-            catch (OverflowException)
-            {
-                return false;
-            }
-        }
-
-        if (long.TryParse(trimmed, numberStyles, CultureInfo.InvariantCulture, out value))
-            return true;
-
-        // A literal above long.MaxValue is still valid while it fits unsigned long long
-        if (ulong.TryParse(trimmed, numberStyles, CultureInfo.InvariantCulture, out var unsignedValue))
-        {
-            value = unchecked((long)unsignedValue);
-            return true;
-        }
-
-        return false;
-    }
-
-    private static string StripIntegerSuffix(string text)
-    {
-        var end = text.Length;
-        while (end > 0)
-        {
-            var ch = text[end - 1];
-            if (ch is 'u' or 'U' or 'l' or 'L')
-            {
-                end--;
-                continue;
-            }
-
-            break;
-        }
-
-        return text.Substring(0, end);
-    }
-
     // Function control flow
 
-    private void AnalyzeFunctionControlFlow(FunctionSymbol? function, BoundCompoundStatement body)
+    private void AnalyzeFunctionControlFlow(FunctionSymbol? function, BoundCompoundStatement body, IReadOnlySet<LabelSymbol> addressTakenLabels)
     {
-        ControlFlowAnalyzer.Analyze(function, body, _compilation.Options.Target, Report, ReportWarning);
+        ControlFlowAnalyzer.Analyze(function, body, addressTakenLabels, _compilation.Options.Target, Report, ReportWarning);
     }
 
     /// <summary>Tracks case values and the default label for one switch</summary>
     private sealed class SwitchContext
     {
-        private readonly Dictionary<long, CaseStatementSyntax> _caseLabels = new();
+        private readonly Dictionary<UInt128, CaseStatementSyntax> _caseLabels = new();
         private DefaultStatementSyntax? _defaultLabel;
 
         public SwitchContext(QualifiedType type)
@@ -2561,7 +2530,7 @@ public sealed class Binder
 
         public QualifiedType Type { get; }
 
-        public bool TryDeclareCase(long value, CaseStatementSyntax syntax, out CaseStatementSyntax? existing)
+        public bool TryDeclareCase(UInt128 value, CaseStatementSyntax syntax, out CaseStatementSyntax? existing)
         {
             if (_caseLabels.TryGetValue(value, out existing))
                 return false;
@@ -2613,6 +2582,7 @@ public sealed class Binder
         private readonly Action<string, TextSpan> _reportError;
         private readonly Action<string, TextSpan> _reportWarning;
         private readonly TargetInfo _target;
+        private readonly IReadOnlySet<LabelSymbol> _addressTakenLabels;
         private readonly HashSet<LabelSymbol> _reachableGotoTargets = new();
         private readonly Stack<bool> _switchEntryReachable = new();
         private bool _collectGotoTargets;
@@ -2620,10 +2590,12 @@ public sealed class Binder
         private bool _gotoTargetSetChanged;
 
         private ControlFlowAnalyzer(
+            IReadOnlySet<LabelSymbol> addressTakenLabels,
             TargetInfo target,
             Action<string, TextSpan> reportError,
             Action<string, TextSpan> reportWarning)
         {
+            _addressTakenLabels = addressTakenLabels;
             _target = target;
             _reportError = reportError ?? throw new ArgumentNullException(nameof(reportError));
             _reportWarning = reportWarning ?? throw new ArgumentNullException(nameof(reportWarning));
@@ -2632,11 +2604,12 @@ public sealed class Binder
         public static void Analyze(
             FunctionSymbol? function,
             BoundCompoundStatement body,
+            IReadOnlySet<LabelSymbol> addressTakenLabels,
             TargetInfo target,
             Action<string, TextSpan> reportError,
             Action<string, TextSpan> reportWarning)
         {
-            new ControlFlowAnalyzer(target, reportError, reportWarning).AnalyzeFunction(function, body);
+            new ControlFlowAnalyzer(addressTakenLabels, target, reportError, reportWarning).AnalyzeFunction(function, body);
         }
 
         private void AnalyzeFunction(FunctionSymbol? function, BoundCompoundStatement body)
@@ -2753,6 +2726,14 @@ public sealed class Binder
                     {
                         if (_reachableGotoTargets.Add(gotoStatement.Label))
                             _gotoTargetSetChanged = true;
+                    }
+                    return FlowResult.NoFallThrough;
+
+                case BoundIndirectGotoStatement:
+                    if (effectiveReachable && _collectGotoTargets)
+                    {
+                        foreach (LabelSymbol label in _addressTakenLabels)
+                            _gotoTargetSetChanged |= _reachableGotoTargets.Add(label);
                     }
                     return FlowResult.NoFallThrough;
 
@@ -2996,21 +2977,6 @@ public sealed class Binder
         }
     }
 
-    private static double? TryParseFloatingLiteral(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-            return null;
-
-        var trimmed = text.TrimEnd('f', 'F', 'd', 'D', 'l', 'L').Replace("'", string.Empty);
-        return double.TryParse(
-            trimmed,
-            NumberStyles.Float,
-            CultureInfo.InvariantCulture,
-            out var value)
-            ? value
-            : null;
-    }
-
     // Diagnostics
 
     private void Report(string message, TextSpan span)
@@ -3078,6 +3044,9 @@ public sealed class Binder
             case GotoStatementSyntax gotoStatement:
                 return gotoStatement.GotoKeyword.Span;
 
+            case IndirectGotoStatementSyntax indirectGoto:
+                return indirectGoto.GotoKeyword.Span;
+
             case LabelStatementSyntax labelStatement:
                 return labelStatement.IdentifierToken.Span;
 
@@ -3106,6 +3075,9 @@ public sealed class Binder
 
             case UnaryExpressionSyntax unary:
                 return unary.OperatorToken.Span;
+
+            case LabelAddressExpressionSyntax labelAddress:
+                return labelAddress.OperatorToken.Span;
 
             case BinaryExpressionSyntax binary:
                 return SpanOf(binary.Left);

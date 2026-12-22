@@ -164,7 +164,6 @@ public static class StandardLibrarySources
             CreateFile("src/startup/libc.c"),
             CreateFile("src/process/process.c"),
             CreateFile("src/signal/signal.c"),
-            CreateFile("src/softfloat/softfloat.c"),
             CreateFile("src/stdio/stdio.c"),
             CreateFile("src/stdio/vfscanf-internal.c"),
             CreateFile("src/stdio/scanf.c"),
@@ -178,6 +177,9 @@ public static class StandardLibrarySources
             CreateFile("src/termios/termios.c"),
             CreateFile("src/thread/pthread.c"),
             CreateFile("src/time/time.c"));
+
+    /// <summary>Routines the code generators call on their own, private to every image that uses them</summary>
+    internal static SourceFile CompilerSupport { get; } = CreateFile("src/softfloat/softfloat.c");
 
     private static SourceFile CreateFile(string path)
         => new SourceFile("C/StandardLibrary/" + path, StandardHeaders.ReadEmbeddedText(path));

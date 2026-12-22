@@ -740,6 +740,9 @@ internal static class GimpleNameMaterializer
                         : new GimpleSwitchStatement(expression, switchStatement.Cases, switchStatement.DefaultLabel, statement.Syntax);
                 }
 
+            case GimpleIndirectGotoStatement indirectGoto when expressions.Length != 0:
+                return indirectGoto.WithTarget(MaterializeValue(expressions[0]));
+
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null && expressions.Length != 0:
                 {
                     var expression = MaterializeValue(expressions[0]);
@@ -1467,6 +1470,10 @@ internal sealed class GimpleAnnotationBuilder
                 ScanValue(switchStatement.Expression);
                 break;
 
+            case GimpleIndirectGotoStatement indirectGoto:
+                ScanValue(indirectGoto.Target);
+                break;
+
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
                 ScanValue(returnStatement.Expression);
                 break;
@@ -1909,6 +1916,10 @@ internal sealed class GimpleAnnotationBuilder
                 CollectValueLiveUses(switchStatement.Expression, uses, defs);
                 break;
 
+            case GimpleIndirectGotoStatement indirectGoto:
+                CollectValueLiveUses(indirectGoto.Target, uses, defs);
+                break;
+
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
                 CollectValueLiveUses(returnStatement.Expression, uses, defs);
                 break;
@@ -2229,6 +2240,10 @@ internal sealed class GimpleAnnotationBuilder
 
             case GimpleSwitchStatement switchStatement:
                 expressions.Add(RewriteValue(switchStatement.Expression, uses));
+                break;
+
+            case GimpleIndirectGotoStatement indirectGoto:
+                expressions.Add(RewriteValue(indirectGoto.Target, uses));
                 break;
 
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:

@@ -211,6 +211,8 @@ public sealed class Parser
         => Make<T>(kind, At(SyntaxKind.EndOfFileToken) ? Missing(SyntaxKind.IdentifierToken) : Take());
     private bool Greater => Current.Kind is SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken or SyntaxKind.GreaterThanGreaterThanToken or SyntaxKind.GreaterThanGreaterThanEqualsToken;
     private bool Less => Current.Kind is SyntaxKind.LessThanToken or SyntaxKind.LessThanLessThanToken;
+    // The lexer glues '<-' and '<<', which split when a negative const argument or a qualified path opens the list
+    private static bool OpensGenericArguments(SyntaxKind kind) => kind is SyntaxKind.LessThanToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.LessThanMinusToken;
     private bool Ampersand => Current.Kind is SyntaxKind.AmpersandToken or SyntaxKind.AmpersandAmpersandToken;
     private bool PathStart => IsName || Current.Kind is SyntaxKind.ColonColonToken or SyntaxKind.SelfValueKeyword or SyntaxKind.SelfTypeKeyword or SyntaxKind.SuperKeyword or SyntaxKind.CrateKeyword || Less;
 
@@ -592,12 +594,12 @@ public sealed class Parser
             segment.Add(Current.Kind is SyntaxKind.SelfValueKeyword or SyntaxKind.SelfTypeKeyword or SyntaxKind.SuperKeyword or SyntaxKind.CrateKeyword ? Take() : Name());
             if (!simple)
             {
-                if (At(SyntaxKind.ColonColonToken) && Peek().Kind == SyntaxKind.LessThanToken)
+                if (At(SyntaxKind.ColonColonToken) && OpensGenericArguments(Peek().Kind))
                 {
                     segment.Add(Take());
                     segment.Add(ParseGenericArguments());
                 }
-                else if (!expression && Less) segment.Add(ParseGenericArguments());
+                else if (!expression && OpensGenericArguments(Current.Kind)) segment.Add(ParseGenericArguments());
                 if (!expression && At(SyntaxKind.OpenParenToken))
                 {
                     segment.Add(ParseParameterTypes());

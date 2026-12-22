@@ -60,6 +60,8 @@ public sealed class RiscVCodeGenerator
     private readonly RiscVCodeGeneratorOptions _options;
     private readonly Dictionary<FunctionSymbol, string> _functionLabels = new Dictionary<FunctionSymbol, string>();
     private readonly Dictionary<string, string> _functionLabelsByName = new Dictionary<string, string>(StringComparer.Ordinal);
+    private readonly Dictionary<GimpleLabel, string> _labelAddressLabels = new Dictionary<GimpleLabel, string>();
+    private readonly Dictionary<LirBlock, List<string>> _labelAddressBlocks = new Dictionary<LirBlock, List<string>>();
     private readonly Dictionary<Symbol, string> _dataLabels = new Dictionary<Symbol, string>();
     private readonly Dictionary<string, string> _dataLabelsByName = new Dictionary<string, string>(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _stringLabels = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -936,6 +938,8 @@ public sealed class RiscVCodeGenerator
             var label = CreateUniqueGlobalLabel(symbol.Name);
             _functionLabels.Add(symbol, label);
             _functionLabelsByName.Add(symbol.Name, label);
+            foreach (LirLabelSymbol labelAddress in function.LabelAddresses)
+                _labelAddressLabels.Add(labelAddress.Label, CreateLocalLabel($"{label}_{labelAddress.Label.Name}"));
         }
     }
 
@@ -1174,6 +1178,12 @@ public sealed class RiscVCodeGenerator
 
     private int EmitConstantInitializer(DataSectionBuilder section, QualifiedType type, object? value, int availableSize)
     {
+        if (value is GimpleLabelAddress labelAddress)
+        {
+            EmitPointerRelocation(section, GetLabelAddressLabel(labelAddress.Label));
+            return Math.Min(availableSize, _target.PointerSize);
+        }
+
         if (value is string text)
         {
             if (type.Type is ArrayType)
@@ -1206,6 +1216,15 @@ public sealed class RiscVCodeGenerator
             return Math.Min(availableSize, 8);
         }
 
+        if (GimpleTypes.IsIntegerLike(type) && _target.SizeOf(type) == 16)
+        {
+            UInt128 bits = IntegerConstantEvaluator.Bits128(value);
+            int count = Math.Min(16, availableSize);
+            for (int i = 0; i < count; ++i)
+                section.EmitByte((byte)(bits >> ((_target.Endianness == TargetEndianness.Big ? 15 - i : i) * 8)));
+            return count;
+        }
+
         var size = Math.Min(Math.Max(1, _target.SizeOf(type)), availableSize);
         var integer = ConvertIntegerConstant(value);
         section.EmitInteger(integer, size, _target.Endianness);
@@ -1235,8 +1254,16 @@ public sealed class RiscVCodeGenerator
         _text.Reference(symbol);
     }
 
+    private string GetLabelAddressLabel(GimpleLabel label)
+        => _labelAddressLabels.TryGetValue(label, out string? text)
+            ? text
+            : throw new InvalidOperationException($"The address of label '{label.Name}' names a function that was not emitted.");
+
     private string GetSymbolLabel(Symbol symbol)
     {
+        if (symbol is LirLabelSymbol labelSymbol)
+            return GetLabelAddressLabel(labelSymbol.Label);
+
         if (symbol is FunctionSymbol function)
         {
             if (_functionLabels.TryGetValue(function, out var functionLabel))
@@ -1283,6 +1310,14 @@ public sealed class RiscVCodeGenerator
         var jumpOnlyBlocks = allocation.FindJumpOnlyBlocks();
         foreach (var pair in jumpOnlyBlocks)
             blockLabels[pair.Key] = blockLabels[pair.Value];
+        _labelAddressBlocks.Clear();
+        foreach (LirLabelSymbol labelSymbol in function.LabelAddresses)
+        {
+            LirBlock block = jumpOnlyBlocks.TryGetValue(labelSymbol.Block, out LirBlock? target) ? target : labelSymbol.Block;
+            if (!_labelAddressBlocks.TryGetValue(block, out List<string>? labels))
+                _labelAddressBlocks.Add(block, labels = new List<string>());
+            labels.Add(_labelAddressLabels[labelSymbol.Label]);
+        }
 
         var context = new FunctionEmissionContext(this, function, allocation, allocationOptions, label, blockLabels, jumpOnlyBlocks, scratchGroups);
         var startOffset = _text.ByteLength;
@@ -2003,6 +2038,11 @@ public sealed class RiscVCodeGenerator
                 ClearIntegerRepresentationFacts();
                 _currentBlock = block;
                 _owner._text.DefineLabel(LabelOf(block));
+                if (_owner._labelAddressBlocks.TryGetValue(block, out List<string>? addressLabels))
+                {
+                    foreach (string addressLabel in addressLabels)
+                        _owner._text.DefineLabel(addressLabel);
+                }
                 foreach (var instruction in block.Instructions)
                 {
                     _currentInstruction = instruction;
@@ -2460,6 +2500,9 @@ public sealed class RiscVCodeGenerator
                     break;
                 case LirInstructionKind.Switch:
                     EmitSwitch(instruction);
+                    break;
+                case LirInstructionKind.IndirectJump:
+                    Emit(RVInstruction.I(RVInstrKind.Jalr, RVRegister.X0, ToRegister(LoadOperand(instruction.Operands[0], GpScratch0)), 0));
                     break;
                 case LirInstructionKind.Return:
                     EmitReturn(instruction);
@@ -4391,6 +4434,7 @@ public sealed class RiscVCodeGenerator
                 case "+": Emit(RVInstruction.R(wordOp ? RVInstrKind.Addw : RVInstrKind.Add, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
                 case "-": Emit(RVInstruction.R(wordOp ? RVInstrKind.Subw : RVInstrKind.Sub, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
                 case "*": RequireM(instruction); Emit(RVInstruction.R(wordOp ? RVInstrKind.Mulw : RVInstrKind.Mul, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
+                case "h*": RequireM(instruction); Emit(RVInstruction.R(signed ? RVInstrKind.Mulh : RVInstrKind.Mulhu, ToRegister(dst), ToRegister(left), ToRegister(right))); return;
                 case "/":
                     RequireM(instruction); Emit(RVInstruction.R(signed
                     ? (wordOp ? RVInstrKind.Divw : RVInstrKind.Div)
@@ -6478,11 +6522,14 @@ public sealed class RiscVCodeGenerator
             var align = Math.Max(1, ImmediateToInt32(instruction.Operands[3]));
             var ap = LoadOperand(instruction.Operands[0], GpScratch0);
             LoadFromMemory(GpScratch1, ap, 0, _owner._target.PointerSize, signed: false);
-            AlignPointerRegister(GpScratch1, align);
-            var destination = GetWritableRegister(instruction.Result, GpScratch0);
+            bool indirect = CAbi.PassesVariadicByReference(_owner._target, size);
+            AlignPointerRegister(GpScratch1, indirect ? 1 : Math.Min(align, CAbi.MaxArgumentAlignment(_owner._target)));
+            MachineRegister destination = GetWritableRegister(instruction.Result, GpScratch2);
             MoveRegister(destination, GpScratch1);
-            AddImmediate(GpScratch1, GpScratch1, AlignUp(size, _owner._target.PointerSize), GpScratch2);
+            AddImmediate(GpScratch1, GpScratch1, indirect ? _owner._target.PointerSize : AlignUp(size, _owner._target.PointerSize), GpScratch3);
             StoreRegister(GpScratch1, ap, 0, _owner._target.PointerSize);
+            if (indirect)
+                LoadFromMemory(destination, destination, 0, _owner._target.PointerSize, signed: false);
             StoreWritableRegisterIfSpilled(instruction.Result, destination);
         }
 
@@ -7846,9 +7893,9 @@ public sealed class RiscVCodeGenerator
             if (size <= 0)
                 return;
 
-            const int inlineThreshold = 16;
+            const int inlineAccesses = 8;
             var accessSize = BlockAccessSize(alignment);
-            if (size <= inlineThreshold && (accessSize > 1 || size <= 4))
+            if (size / accessSize <= inlineAccesses && (accessSize > 1 || size <= 4))
             {
                 EmitInlineZeroMemory(destination, size, accessSize);
                 return;
@@ -7930,6 +7977,8 @@ public sealed class RiscVCodeGenerator
         private int BlockAccessSize(int alignment)
         {
             var accessSize = _owner._target.RegisterSize;
+            if (_owner._target.SupportsMisalignedAccess)
+                return accessSize;
             alignment = Math.Max(1, alignment);
             while (accessSize > 1 && alignment % accessSize != 0)
                 accessSize >>= 1;

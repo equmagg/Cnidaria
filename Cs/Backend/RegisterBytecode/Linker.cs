@@ -184,7 +184,7 @@ internal static class RegisterBytecodeLinker
                 if (instruction.Op == Op.CallInternal && external.TryGetValue(checked((int)instruction.Imm), out int target))
                     instruction = InstrDesc.Call(Op.Call, target, (CallFlags)instruction.Aux & ~CallFlags.InternalCall);
                 else if (CodeImage.IsPcTargetInstruction(instruction.Op) || instruction.Op == Op.Call || relocations.Contains(pc))
-                    instruction = instruction.WithTargetPc(checked((int)instruction.Imm + codeBase));
+                    instruction = instruction.WithTargetPc(checked((int)instruction.Target + codeBase));
                 else if (instruction.Op is Op.SwitchI32 or Op.SwitchI64)
                     instruction = instruction.WithTargetPc(checked((int)instruction.Imm + switchBase));
                 else if (instruction.Op is Op.StaticData or Op.GlobalData)

@@ -48,7 +48,7 @@ internal sealed class FlowRvalue
     internal ImmutableArray<TypeSymbol> TypeArguments { get; init; } = [];
 }
 
-internal enum StatementKind : byte { Assign, StorageDead, FakeRead }
+internal enum StatementKind : byte { Assign, StorageDead, FakeRead, Drop }
 internal sealed class FlowStatement(StatementKind kind, SyntaxNode syntax, FlowPlace place, FlowRvalue? value = null)
 {
     internal StatementKind Kind { get; } = kind;
@@ -99,11 +99,11 @@ internal sealed class FlowGraph(FunctionSymbol function)
 
 internal sealed class FlowGraphBuilder
 {
-    private sealed class Scope { internal readonly List<int> Locals = new(); }
+    private sealed class Scope { internal readonly List<int> Locals = new(); internal bool Storage = true; }
     private sealed record Breakable(LabelSymbol Label, int Break, int Continue, FlowPlace? Destination, int Depth);
 
     private readonly TypeSystem _types;
-    private readonly Func<TypeSymbol, bool> _isCopy;
+    private readonly Func<TypeSymbol, bool> _isCopy, _needsDrop;
     private readonly FlowGraph _graph;
     private readonly Dictionary<Symbol, int> _variables = new();
     private readonly HashSet<VariableSymbol> _borrowedCaptures = new();
@@ -112,18 +112,19 @@ internal sealed class FlowGraphBuilder
     private Scope _block = null!;
     private int _current = -1;
 
-    private FlowGraphBuilder(TypeSystem types, FunctionSymbol function, Func<TypeSymbol, bool> isCopy) { _types = types; _graph = new FlowGraph(function); _isCopy = isCopy; }
+    private FlowGraphBuilder(TypeSystem types, FunctionSymbol function, Func<TypeSymbol, bool> isCopy, Func<TypeSymbol, bool> needsDrop)
+    { _types = types; _graph = new FlowGraph(function); _isCopy = isCopy; _needsDrop = needsDrop; }
 
-    internal static FlowGraph Build(TypeSystem types, BoundFunction function, Func<TypeSymbol, bool> isCopy)
+    internal static FlowGraph Build(TypeSystem types, BoundFunction function, Func<TypeSymbol, bool> isCopy, Func<TypeSymbol, bool> needsDrop)
     {
-        var builder = new FlowGraphBuilder(types, function.Symbol, isCopy);
+        var builder = new FlowGraphBuilder(types, function.Symbol, isCopy, needsDrop);
         builder.Function(function);
         return builder._graph;
     }
 
-    internal static FlowGraph Build(TypeSystem types, FunctionSymbol owner, BoundClosureExpression closure, Func<TypeSymbol, bool> isCopy)
+    internal static FlowGraph Build(TypeSystem types, FunctionSymbol owner, BoundClosureExpression closure, Func<TypeSymbol, bool> isCopy, Func<TypeSymbol, bool> needsDrop)
     {
-        var builder = new FlowGraphBuilder(types, owner, isCopy);
+        var builder = new FlowGraphBuilder(types, owner, isCopy, needsDrop);
         builder.Closure(closure);
         return builder._graph;
     }
@@ -138,8 +139,13 @@ internal sealed class FlowGraphBuilder
             _variables.Add(variable, NewLocal(LocalKind.Parameter, symbol.CaptureType(i), closure.Syntax, variable));
             if (symbol.CaptureModes[i] is CaptureMode.Reference or CaptureMode.MutableReference) _borrowedCaptures.Add(variable);
         }
+        Scope parameters = Push();
+        parameters.Storage = false;
         foreach (VariableSymbol parameter in closure.ParameterVariables)
+        {
             _variables.Add(parameter, NewLocal(LocalKind.Parameter, parameter.Type, parameter.Declaration ?? closure.Syntax, parameter));
+            if (_needsDrop(parameter.Type)) parameters.Locals.Add(_variables[parameter]);
+        }
         _current = NewBlock();
         _block = Push();
         for (int i = 0; i < closure.Parameters.Length; i++)
@@ -150,6 +156,8 @@ internal sealed class FlowGraphBuilder
         Into(new FlowPlace(0), closure.Body);
         Exit(_block);
         Pop();
+        Exit(parameters);
+        Pop();
         Terminate(new FlowTerminator(TerminatorKind.Return, closure.Syntax));
         foreach (FlowBlock block in _graph.Blocks) block.Terminator ??= new FlowTerminator(TerminatorKind.Unreachable, closure.Syntax);
     }
@@ -158,9 +166,12 @@ internal sealed class FlowGraphBuilder
     {
         FunctionSymbol symbol = function.Symbol;
         _graph.Locals.Add(new FlowLocal(LocalKind.Return, symbol.ReturnType, function.Syntax, null));
+        Scope parameters = Push();
+        parameters.Storage = false;
         foreach (ParameterSymbol parameter in symbol.Parameters)
         {
             _variables.Add(parameter, _graph.Locals.Count);
+            if (_needsDrop(parameter.Type)) parameters.Locals.Add(_graph.Locals.Count);
             _graph.Locals.Add(new FlowLocal(LocalKind.Parameter, parameter.Type, parameter.Declaration, parameter));
         }
         _current = NewBlock();
@@ -173,6 +184,8 @@ internal sealed class FlowGraphBuilder
         }
         Into(new FlowPlace(0), function.Body!);
         Exit(_block);
+        Pop();
+        Exit(parameters);
         Pop();
         Terminate(new FlowTerminator(TerminatorKind.Return, function.Syntax));
         foreach (FlowBlock block in _graph.Blocks) block.Terminator ??= new FlowTerminator(TerminatorKind.Unreachable, function.Syntax);
@@ -209,7 +222,8 @@ internal sealed class FlowGraphBuilder
         for (int i = scope.Locals.Count - 1; i >= 0; i--)
         {
             int local = scope.Locals[i];
-            Emit(new FlowStatement(StatementKind.StorageDead, _graph.Locals[local].Syntax, new FlowPlace(local)));
+            if (_needsDrop(_graph.Locals[local].Type)) Emit(new FlowStatement(StatementKind.Drop, _graph.Locals[local].Syntax, new FlowPlace(local)));
+            if (scope.Storage) Emit(new FlowStatement(StatementKind.StorageDead, _graph.Locals[local].Syntax, new FlowPlace(local)));
         }
     }
     private void Unwind(int depth) { for (int i = _scopes.Count - 1; i >= depth; i--) Exit(_scopes[i]); }
@@ -239,7 +253,8 @@ internal sealed class FlowGraphBuilder
     private static FlowOperand Constant(TypeSymbol type) => new(OperandKind.Constant, default, type);
     private FlowOperand Consume(FlowPlace place, TypeSymbol type) => new(_isCopy(type) ? OperandKind.Copy : OperandKind.Move, place, type);
     private static FlowRvalue Use(FlowOperand operand) => new() { Kind = RvalueKind.Use, Type = operand.Type, Operands = [operand] };
-    private static FlowRvalue Ref(FlowPlace place, TypeSymbol type, bool mutable, bool twoPhase = false) => new() { Kind = RvalueKind.Ref, Type = type, Place = place, IsMutable = mutable, IsTwoPhase = twoPhase };
+    private static FlowRvalue Ref(FlowPlace place, TypeSymbol type, bool mutable, bool twoPhase = false, ConversionKind conversion = ConversionKind.None)
+        => new() { Kind = RvalueKind.Ref, Type = type, Place = place, IsMutable = mutable, IsTwoPhase = twoPhase, Conversion = conversion };
 
     private static bool IsPlace(BoundExpression expression) => expression switch
     {
@@ -249,7 +264,7 @@ internal sealed class FlowGraphBuilder
         _ => false
     };
     private static bool IsConstant(BoundExpression expression)
-        => expression is BoundLiteralExpression or BoundFunctionReference or BoundConstantReference or BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } };
+        => expression is BoundLiteralExpression or BoundFunctionReference or BoundConstantReference or BoundGenericConstantExpression || expression is BoundVariableExpression variable && variable.Variable.Kind == SymbolKind.Constant;
     private static bool IsUniqueReference(TypeSymbol type) => type.Resolve() is IndirectTypeSymbol { Kind: TypeKind.Reference, IsMutable: true };
 
     private FlowOperand AsOperand(BoundExpression expression, Scope? extend = null)
@@ -265,7 +280,7 @@ internal sealed class FlowGraphBuilder
         switch (expression)
         {
             case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Static } global }: return new FlowPlace(Static(global));
-            case BoundVariableExpression { Variable: not GlobalSymbol } variable:
+            case BoundVariableExpression variable when variable.Variable is not GlobalSymbol:
                 var place = new FlowPlace(_variables[variable.Variable]);
                 return _borrowedCaptures.Contains(variable.Variable) ? place.Deref() : place;
             case BoundUnaryExpression { Operator: SyntaxKind.StarToken } dereference: return AsPlace(dereference.Operand, extend).Deref();
@@ -384,6 +399,8 @@ internal sealed class FlowGraphBuilder
                 return Use(Constant(conversion.Type));
             case ConversionKind.MutableToSharedReference:
                 return Ref(AsPlace(conversion.Operand, extend).Deref(), conversion.Type, false);
+            case ConversionKind.Unsize when conversion.Type.Resolve() is IndirectTypeSymbol unsized && unsized.Kind == TypeKind.Reference:
+                return Ref(AsPlace(conversion.Operand, extend).Deref(), conversion.Type, unsized.IsMutable, conversion: ConversionKind.Unsize);
             case ConversionKind.ReferenceToPointer when IsPlace(conversion.Operand) && IsUniqueReference(conversion.Operand.Type):
                 return new FlowRvalue { Kind = RvalueKind.AddressOf, Type = conversion.Type, Place = AsPlace(conversion.Operand, extend).Deref(), IsMutable = ((IndirectTypeSymbol)conversion.Type.Resolve()).IsMutable };
             default:
@@ -435,7 +452,9 @@ internal sealed class FlowGraphBuilder
             case BoundAssignmentExpression assignment: Assignment(assignment); return;
             case BoundControlFlowExpression control: Control(control); return;
         }
-        Into(new FlowPlace(Temp(expression.Type, expression.Syntax)), expression);
+        int temp = Temp(expression.Type, expression.Syntax);
+        if (_needsDrop(expression.Type)) _scopes[^1].Locals.Add(temp);
+        Into(new FlowPlace(temp), expression);
     }
 
     private void Assignment(BoundAssignmentExpression assignment)
@@ -450,7 +469,9 @@ internal sealed class FlowGraphBuilder
                 Assign(new FlowPlace(result), value, assignment.Value.Syntax);
                 value = Use(new FlowOperand(OperandKind.Move, new FlowPlace(result), assignment.Value.Type));
             }
-            Assign(AsPlace(assignment.Target), value, assignment.Syntax);
+            FlowPlace place = AsPlace(assignment.Target);
+            if (_needsDrop(assignment.Target.Type)) Emit(new FlowStatement(StatementKind.Drop, assignment.Syntax, place));
+            Assign(place, value, assignment.Syntax);
             return;
         }
         FlowOperand operand = AsOperand(assignment.Value);
@@ -658,8 +679,8 @@ internal sealed class FlowGraphBuilder
 
     private void Match(FlowPlace destination, BoundMatchExpression match, Scope? extend)
     {
-        Scope scope = Push();
-        FlowPlace place = AsPlace(match.Scrutinee, scope);
+        // The scrutinee is no temporary scope: its temporaries live as long as the enclosing statement's
+        FlowPlace place = AsPlace(match.Scrutinee, _scopes[^1]);
         Emit(new FlowStatement(StatementKind.FakeRead, match.Scrutinee.Syntax, place));
         int end = NewBlock();
         foreach (BoundMatchArm arm in match.Arms)
@@ -689,7 +710,6 @@ internal sealed class FlowGraphBuilder
         }
         Terminate(new FlowTerminator(TerminatorKind.Unreachable, match.Syntax));
         Start(end);
-        Exit(scope); Pop();
     }
 
     private void Control(BoundControlFlowExpression control)

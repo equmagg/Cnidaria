@@ -298,6 +298,7 @@ public sealed class PreprocessorEnvironment
         macros["__SIZEOF_INT__"] = target.IntLayout.Size.ToString();
         macros["__SIZEOF_LONG__"] = target.LongLayout.Size.ToString();
         macros["__SIZEOF_LONG_LONG__"] = target.LongLongLayout.Size.ToString();
+        macros["__SIZEOF_INT128__"] = "16";
         macros["__SIZEOF_FLOAT__"] = target.FloatLayout.Size.ToString();
         macros["__SIZEOF_DOUBLE__"] = target.DoubleLayout.Size.ToString();
         macros["__SIZEOF_LONG_DOUBLE__"] = target.LongDoubleLayout.Size.ToString();
@@ -541,13 +542,17 @@ public sealed class IncludeDirective
     public bool IsAngled { get; }
     public string? CurrentFilePath { get; }
     public IReadOnlyList<string> IncludeSearchPaths { get; }
+    /// <summary>Gets whether the search goes on after the directory the including file was found in</summary>
+    public bool IsNext { get; }
 
     public IncludeDirective(
         string name,
         bool isAngled,
         string? currentFilePath,
-        IReadOnlyList<string> includeSearchPaths)
+        IReadOnlyList<string> includeSearchPaths,
+        bool isNext = false)
     {
+        IsNext = isNext;
         Name = name ?? throw new ArgumentNullException(nameof(name));
         IsAngled = isAngled;
         CurrentFilePath = currentFilePath;
@@ -653,18 +658,24 @@ public sealed class FileSystemIncludeResolver : IIncludeResolver
 
     private static IEnumerable<string> EnumerateRoots(IncludeDirective directive)
     {
-        if (!directive.IsAngled && directive.CurrentFilePath is not null)
+        IEnumerable<string> roots = directive.IncludeSearchPaths
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
+            .Select(static path => EnsureTrailingSeparator(System.IO.Path.GetFullPath(path)))
+            .Distinct();
+        if (directive.CurrentFilePath is null)
+            return roots;
+
+        string currentPath = System.IO.Path.GetFullPath(directive.CurrentFilePath);
+        if (directive.IsNext)
         {
-            var currentDirectory = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(directive.CurrentFilePath));
-            if (!string.IsNullOrWhiteSpace(currentDirectory))
-                yield return currentDirectory;
+            // One root can lie inside another, the innermost is the one that found the file
+            List<string> searched = roots.ToList();
+            string? current = searched.Where(root => IsUnderRoot(currentPath, root)).MaxBy(static root => root.Length);
+            return current is null ? searched : searched.Skip(searched.IndexOf(current) + 1);
         }
 
-        foreach (var includeDirectory in directive.IncludeSearchPaths)
-        {
-            if (!string.IsNullOrWhiteSpace(includeDirectory))
-                yield return System.IO.Path.GetFullPath(includeDirectory);
-        }
+        string? currentDirectory = System.IO.Path.GetDirectoryName(currentPath);
+        return directive.IsAngled || string.IsNullOrWhiteSpace(currentDirectory) ? roots : roots.Prepend(currentDirectory);
     }
 
     // Canonical paths prevent include names from escaping their search root
@@ -789,6 +800,9 @@ public sealed class InMemoryIncludeResolver : IIncludeResolver
         if (directive is null)
             throw new ArgumentNullException(nameof(directive));
 
+        if (directive.IsNext)
+            return TryResolveNext(directive, out file);
+
         if (TryGet(directive.Name, out file))
             return true;
 
@@ -813,6 +827,20 @@ public sealed class InMemoryIncludeResolver : IIncludeResolver
 
         file = default;
         return false;
+    }
+
+    private bool TryResolveNext(IncludeDirective directive, out IncludeFile file)
+    {
+        string? currentPath = directive.CurrentFilePath is null ? null : NormalizeVirtualPath(directive.CurrentFilePath);
+        var candidates = new List<IncludeFile>();
+        foreach (string directory in directive.IncludeSearchPaths.Prepend(string.Empty))
+        {
+            if (TryGet(CombineVirtualPath(directory, directive.Name), out IncludeFile candidate))
+                candidates.Add(candidate);
+        }
+
+        file = candidates.ElementAtOrDefault(candidates.FindLastIndex(candidate => candidate.Path == currentPath) + 1);
+        return file.Exists;
     }
 
     private bool TryGet(string path, out IncludeFile file)
@@ -1049,8 +1077,6 @@ public static class SyntaxFacts
         ["#"] = SyntaxKind.HashToken,
         ["##"] = SyntaxKind.HashHashToken,
 
-        ["\\"] = SyntaxKind.BackslashToken,
-
         ["<:"] = SyntaxKind.OpenBracketDigraphToken,
         [":>"] = SyntaxKind.CloseBracketDigraphToken,
         ["<%"] = SyntaxKind.OpenBraceDigraphToken,
@@ -1079,6 +1105,7 @@ public static class SyntaxFacts
         ["if"] = SyntaxKind.IfKeyword,
         ["int"] = SyntaxKind.IntKeyword,
         ["long"] = SyntaxKind.LongKeyword,
+        ["__int128"] = SyntaxKind.Int128Keyword,
         ["register"] = SyntaxKind.RegisterKeyword,
         ["return"] = SyntaxKind.ReturnKeyword,
         ["short"] = SyntaxKind.ShortKeyword,
@@ -1100,7 +1127,6 @@ public static class SyntaxFacts
         ["_Bool"] = SyntaxKind.UnderscoreBoolKeyword,
         ["_Complex"] = SyntaxKind.UnderscoreComplexKeyword,
         ["_Imaginary"] = SyntaxKind.UnderscoreImaginaryKeyword,
-        ["_Pragma"] = SyntaxKind.UnderscorePragmaKeyword,
 
         ["_Alignas"] = SyntaxKind.UnderscoreAlignasKeyword,
         ["_Alignof"] = SyntaxKind.UnderscoreAlignofKeyword,
@@ -1172,121 +1198,76 @@ public static class SyntaxFacts
     public static bool TryGetPunctuatorKind(string text, out SyntaxKind kind)
         => s_punctuatorKinds.TryGetValue(text, out kind);
 
-    private static readonly Dictionary<string, SyntaxKind>.AlternateLookup<ReadOnlySpan<char>> s_punctuatorLookup =
-        s_punctuatorKinds.GetAlternateLookup<ReadOnlySpan<char>>();
-    private static readonly Dictionary<string, SyntaxKind>.AlternateLookup<ReadOnlySpan<char>> s_keywordLookup =
-        s_keywordKinds.GetAlternateLookup<ReadOnlySpan<char>>();
+    /// <summary>Reads an integer constant whose bit pattern fits 64 bits</summary>
+    internal static bool TryParseIntegerLiteral(string text, out long bits)
+    {
+        bool isParsed = Preprocessor.TryParseInteger(text, out ulong value, out _, out bool overflows) && !overflows;
+        bits = isParsed ? unchecked((long)value) : 0;
+        return isParsed;
+    }
 
-    internal static bool TryGetPunctuator(ReadOnlySpan<char> text, out string punctuator, out SyntaxKind kind)
-        => s_punctuatorLookup.TryGetValue(text, out punctuator!, out kind);
+    internal static double? TryParseFloatingLiteral(string text)
+    {
+        string digits = text.Replace("'", string.Empty);
+        if (digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return TryParseHexadecimalFloat(digits.AsSpan(2).TrimEnd("fFlL"));
 
-    internal static bool TryGetKeyword(ReadOnlySpan<char> text, out string keyword, out SyntaxKind kind)
-        => s_keywordLookup.TryGetValue(text, out keyword!, out kind);
+        return double.TryParse(digits.AsSpan().TrimEnd("fFdDlL"), NumberStyles.Float, CultureInfo.InvariantCulture, out double value) ? value : null;
+    }
+
+    private static double? TryParseHexadecimalFloat(ReadOnlySpan<char> text)
+    {
+        int exponentStart = text.IndexOfAny('p', 'P');
+        if (exponentStart < 0 || !int.TryParse(text[(exponentStart + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int exponent))
+            return null;
+
+        ulong significand = 0;
+        long scale = exponent;
+        bool isFraction = false;
+        foreach (char ch in text[..exponentStart])
+        {
+            if (ch == '.')
+            {
+                isFraction = true;
+                continue;
+            }
+
+            if (!char.IsAsciiHexDigit(ch))
+                return null;
+
+            uint digit = (uint)Convert.ToInt32(ch.ToString(), 16);
+            if (significand >> 60 == 0)
+            {
+                significand = (significand << 4) | digit;
+                scale -= isFraction ? 4 : 0;
+            }
+            else
+            {
+                // Digits past the kept bits only decide which way the value rounds
+                significand |= digit != 0 ? 1u : 0u;
+                scale += isFraction ? 0 : 4;
+            }
+        }
+
+        return Math.ScaleB(significand, (int)Math.Clamp(scale, -10000, 10000));
+    }
 
     public static int MaxPunctuatorTextLength { get; } =
         s_punctuatorKinds.Keys.Max(static text => text.Length);
+
+    internal static readonly PreprocessorDialect Dialect = new(
+        isCpp: false,
+        s_punctuatorKinds.Select(static pair => KeyValuePair.Create(pair.Key, (ushort)pair.Value)),
+        alternativeTokens: [],
+        standardAttributes: ImmutableDictionary<string, int>.Empty);
 }
 
-///<summary>Produces preprocessed tokens while preserving source trivia</summary>
+///<summary>Turns preprocessed input into C tokens</summary>
 public sealed class Lexer
 {
-    private sealed class MacroInfo
-    {
-        public readonly string Name;
-        public readonly bool IsFunctionLike;
-        public readonly ImmutableArray<string> Parameters;
-        public readonly bool IsVariadic;
-        public readonly string? VariadicParameterName;
-        public readonly string ReplacementText;
-
-        public MacroInfo(
-            string name,
-            bool isFunctionLike,
-            ImmutableArray<string> parameters,
-            bool isVariadic,
-            string? variadicParameterName,
-            string replacementText)
-        {
-            Name = name;
-            IsFunctionLike = isFunctionLike;
-            Parameters = parameters;
-            IsVariadic = isVariadic;
-            VariadicParameterName = variadicParameterName;
-            ReplacementText = replacementText;
-        }
-    }
-
-    private struct ConditionalFrame
-    {
-        public bool ParentActive;
-        public bool IsActive;
-        public bool AnyBranchTaken;
-        public bool ElseSeen;
-    }
-
-    private readonly struct InputFrame
-    {
-        public readonly string Text;
-        public readonly string? FilePath;
-        public readonly int Position;
-        public readonly bool AtStartOfLine;
-        public readonly bool SeenBom;
-        public readonly int ConditionalBaseDepth;
-
-        public InputFrame(
-            string text,
-            string? filePath,
-            int position,
-            bool atStartOfLine,
-            bool seenBom,
-            int conditionalBaseDepth)
-        {
-            Text = text;
-            FilePath = filePath;
-            Position = position;
-            AtStartOfLine = atStartOfLine;
-            SeenBom = seenBom;
-            ConditionalBaseDepth = conditionalBaseDepth;
-        }
-    }
-
-    private enum LexerMode
-    {
-        Normal,
-        Directive,
-        IncludeDirective,
-        DisabledText,
-    }
-
-    private string _text;
-    private string? _filePath;
+    private readonly Preprocessor _preprocessor;
     private readonly TypeNameTable _typeNames;
-    private readonly Dictionary<string, MacroInfo> _macros;
-    private readonly Stack<ConditionalFrame> _conditionalStack = new();
-    private readonly Stack<InputFrame> _inputStack = new();
-    private readonly Queue<SyntaxToken> _pendingTokens = new();
-    private readonly HashSet<string> _disabledMacroNames;
-    private readonly HashSet<int> _paintedTokens;
-    private readonly HashSet<string> _onceFiles = new(StringComparer.Ordinal);
-    private readonly TokenOrdinals _ordinals;
-    private readonly List<SyntaxDiagnostic> _diagnostics;
-    private readonly PreprocessorOptions _options;
-    private readonly ImmutableArray<SyntaxTrivia>.Builder _trivia = ImmutableArray.CreateBuilder<SyntaxTrivia>();
-    private readonly bool _isExpansion;
-    private readonly bool _keepTrivia;
-    private int _macroExpansionDepth;
-    private int _macroExpansionTokenCount;
-    private int _invocationLine;
-
-    // The two stand for the line and the file of where they are used, so their text is made on each use
-    private static readonly MacroInfo LineMacro = new("__LINE__", false, ImmutableArray<string>.Empty, false, null, string.Empty);
-    private static readonly MacroInfo FileMacro = new("__FILE__", false, ImmutableArray<string>.Empty, false, null, string.Empty);
-
-    private int _position;
-    private bool _atStartOfLine = true;
-    private bool _seenBom;
-    private int _conditionalBaseDepth;
-    private LexerMode _mode = LexerMode.Normal;
+    private int _lastOrdinal;
 
     public Lexer(string text, TypeNameTable typeNames)
         : this(text, typeNames, PreprocessorOptions.CreateDefault())
@@ -1295,1064 +1276,190 @@ public sealed class Lexer
 
     public Lexer(string text, TypeNameTable typeNames, PreprocessorOptions? options)
     {
-        _text = text ?? throw new ArgumentNullException(nameof(text));
         _typeNames = typeNames ?? throw new ArgumentNullException(nameof(typeNames));
-        _options = options ?? PreprocessorOptions.CreateDefault();
-
-        if (_text.Length > _options.MaxInputLength)
-            throw new ArgumentException($"Input length {_text.Length} exceeds the configured lexer limit {_options.MaxInputLength}.", nameof(text));
-        _filePath = _options.FilePath;
-        _keepTrivia = _options.PreserveTrivia;
-        _macros = new Dictionary<string, MacroInfo>(StringComparer.Ordinal);
-        _disabledMacroNames = new HashSet<string>(StringComparer.Ordinal);
-        _paintedTokens = new HashSet<int>();
-        _ordinals = new TokenOrdinals();
-        _diagnostics = new List<SyntaxDiagnostic>();
-
-        _macros[LineMacro.Name] = LineMacro;
-        _macros[FileMacro.Name] = FileMacro;
-        foreach (var pair in _options.PredefinedMacros)
-            DefineObjectMacro(pair.Key, pair.Value);
+        _preprocessor = new Preprocessor(text, options ?? PreprocessorOptions.CreateDefault(), SyntaxFacts.Dialect);
     }
 
-    // Rescans replacement text with the macros of the lexer that expands it; what an expansion produces is never a directive
-    private Lexer(Lexer parent, string text, bool keepTrivia)
-    {
-        _text = text;
-        _typeNames = parent._typeNames;
-        _options = parent._options;
-        _filePath = parent._filePath;
-        _macros = parent._macros;
-        _disabledMacroNames = parent._disabledMacroNames;
-        _paintedTokens = parent._paintedTokens;
-        _ordinals = parent._ordinals;
-        _diagnostics = parent._diagnostics;
-        _macroExpansionDepth = parent._macroExpansionDepth + 1;
-        _macroExpansionTokenCount = parent._macroExpansionTokenCount;
-        _invocationLine = parent.LineAt(parent._position);
-        _isExpansion = true;
-        _keepTrivia = keepTrivia;
-    }
+    public IReadOnlyList<SyntaxDiagnostic> Diagnostics => _preprocessor.Diagnostics;
 
-    public IReadOnlyList<SyntaxDiagnostic> Diagnostics => _diagnostics;
+    public PreprocessorOptions Options => _preprocessor.Options;
 
-    public PreprocessorOptions Options => _options;
+    public string? CurrentFilePath => _preprocessor.CurrentFilePath;
 
-    public string? CurrentFilePath => _filePath;
+    /// <summary>Gets whether a pragma asked for the RISC-V vector intrinsics to be declared on first use</summary>
+    public bool DeclaresRiscVVectorIntrinsics => _preprocessor.DeclaresRiscVVectorIntrinsics;
 
     ///<summary>Defines or replaces an object-like macro</summary>
     public void DefineObjectMacro(string name, string replacementText = "1")
-    {
-        if (string.IsNullOrWhiteSpace(name))
-            throw new ArgumentException("Macro name cannot be empty.", nameof(name));
-
-        if (!IsIdentifierStart(name[0]) || name.Any(static ch => !IsIdentifierPart(ch)))
-            throw new ArgumentException("Macro name must be a valid C identifier.", nameof(name));
-
-        replacementText ??= string.Empty;
-        if (replacementText.Length > _options.MaxInputLength)
-            throw new ArgumentException($"Macro replacement text exceeds the configured lexer limit {_options.MaxInputLength}.", nameof(replacementText));
-
-        _macros[name] = new MacroInfo(
-            name,
-            isFunctionLike: false,
-            parameters: ImmutableArray<string>.Empty,
-            isVariadic: false,
-            variadicParameterName: null,
-            replacementText: replacementText);
-    }
+        => _preprocessor.DefineObjectMacro(name, replacementText);
 
     ///<summary>Removes a macro definition</summary>
     public bool UndefineMacro(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-            return false;
-
-        return _macros.Remove(name);
-    }
+        => _preprocessor.UndefineMacro(name);
 
     ///<summary>Tests whether a macro is currently defined</summary>
     public bool IsMacroDefined(string name)
-        => name is not null && _macros.ContainsKey(name);
-
-    // Input stack and include expansion
-
-    private bool PushInput(string text, string? filePath)
-    {
-        if (_inputStack.Count >= _options.MaxIncludeDepth)
-        {
-            Error(_position, 0, $"Maximum include depth {_options.MaxIncludeDepth} exceeded while including '{filePath ?? "<memory>"}'.");
-            return false;
-        }
-
-        text ??= string.Empty;
-        if (text.Length > _options.MaxInputLength)
-        {
-            Error(_position, 0, $"Included input length {text.Length} exceeds the configured lexer limit {_options.MaxInputLength}.");
-            return false;
-        }
-
-        _inputStack.Push(new InputFrame(
-            _text,
-            _filePath,
-            _position,
-            _atStartOfLine,
-            _seenBom,
-            _conditionalBaseDepth));
-
-        _text = text;
-        _filePath = filePath;
-        _position = 0;
-        _atStartOfLine = true;
-        _seenBom = false;
-        _conditionalBaseDepth = _conditionalStack.Count;
-        _mode = LexerMode.Normal;
-        return true;
-    }
-
-    private bool TryPopInput()
-    {
-        if (_conditionalStack.Count > _conditionalBaseDepth)
-        {
-            Error(_position, 0, $"Unterminated preprocessor conditional block in '{_filePath ?? "<input>"}'.");
-
-            while (_conditionalStack.Count > _conditionalBaseDepth)
-                _conditionalStack.Pop();
-        }
-
-        if (_inputStack.Count == 0)
-            return false;
-
-        var frame = _inputStack.Pop();
-        _text = frame.Text;
-        _filePath = frame.FilePath;
-        _position = frame.Position;
-        _atStartOfLine = frame.AtStartOfLine;
-        _seenBom = frame.SeenBom;
-        _conditionalBaseDepth = frame.ConditionalBaseDepth;
-        _mode = LexerMode.Normal;
-        return true;
-    }
+        => _preprocessor.IsMacroDefined(name);
 
     ///<summary>Returns the next active token after preprocessing</summary>
     public SyntaxToken NextToken()
     {
-        while (true)
+        PreprocessingToken token = _preprocessor.Next();
+        SyntaxKind kind;
+        object? value = null;
+
+        switch (token.Kind)
         {
-            if (_pendingTokens.Count != 0)
-                return _pendingTokens.Dequeue();
+            case PreprocessingTokenKind.EndOfFile:
+                kind = SyntaxKind.EndOfFileToken;
+                break;
 
-            var leadingTrivia = ReadTrivia(leading: true);
+            case PreprocessingTokenKind.Identifier:
+                kind = GetNameKind(token.Name!);
+                if (kind is SyntaxKind.IdentifierToken or SyntaxKind.TypedefNameToken)
+                    value = token.Text;
+                break;
 
-            if (Current == '\0')
-            {
-                if (TryPopInput())
-                    continue;
+            case PreprocessingTokenKind.Number:
+                kind = LooksLikeFloatingLiteral(token.Text) ? SyntaxKind.FloatingLiteralToken : SyntaxKind.IntegerLiteralToken;
+                if (kind == SyntaxKind.FloatingLiteralToken)
+                    ValidateFloatingLiteral(token.Text, token.Span);
+                else
+                    ValidateIntegerLiteral(token.Text, token.Span);
+                value = token.Text;
+                break;
 
-                if (_conditionalStack.Count != 0)
-                    Error(_position, 0, "Unterminated preprocessor conditional block.");
-
-                return new SyntaxToken(
-                    SyntaxKind.EndOfFileToken,
-                    _position,
-                    string.Empty,
-                    null,
-                    leadingTrivia,
-                    ImmutableArray<SyntaxTrivia>.Empty);
-            }
-
-            if (!IsCurrentlyActive)
-                continue;
-
-            var token = LexToken(leadingTrivia);
-            token.TrailingTrivia = ReadTrivia(leading: false);
-
-            if (TryExpandMacro(token))
-                continue;
-
-            return token;
-        }
-    }
-
-    private bool IsCurrentlyActive
-        => _conditionalStack.Count == 0 || _conditionalStack.Peek().IsActive;
-
-    // Macro expansion
-
-    private bool TryExpandMacro(SyntaxToken token)
-    {
-        if (!IsMacroExpansionCandidate(token))
-            return false;
-
-        if (!_macros.TryGetValue(token.Text, out var macro))
-            return false;
-
-        // A name met while its own macro is being replaced stays unexpanded wherever the token goes (C11 6.10.3.4p2)
-        if (_disabledMacroNames.Contains(macro.Name))
-        {
-            _paintedTokens.Add(token.Ordinal);
-            return false;
-        }
-
-        if (_macroExpansionDepth >= _options.MaxMacroExpansionDepth)
-        {
-            Error(token.Position, token.Text.Length, "Macro expansion depth limit exceeded.");
-            return false;
-        }
-
-        if (macro.IsFunctionLike)
-            return TryExpandFunctionLikeMacro(token, macro);
-
-        ExpandObjectLikeMacro(token, macro);
-        return true;
-    }
-
-    private bool IsMacroExpansionCandidate(SyntaxToken token)
-    {
-        if (token.Text.Length == 0)
-            return false;
-
-        if (!IsIdentifierStart(token.Text[0]))
-            return false;
-
-        for (var i = 1; i < token.Text.Length; i++)
-        {
-            if (!IsIdentifierPart(token.Text[i]))
-                return false;
-        }
-
-        return true;
-    }
-
-    private void ExpandObjectLikeMacro(SyntaxToken sourceToken, MacroInfo macro)
-    {
-        var replacementText = ReferenceEquals(macro, LineMacro)
-            ? LineAt(sourceToken.Position).ToString(CultureInfo.InvariantCulture)
-            : ReferenceEquals(macro, FileMacro)
-                ? "\"" + (_filePath ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""
-                : macro.ReplacementText;
-        EnqueueMacroExpansionText(sourceToken, macro, replacementText);
-    }
-
-    private int LineAt(int position)
-        => _isExpansion ? _invocationLine : 1 + _text.AsSpan(0, Math.Clamp(position, 0, _text.Length)).Count('\n');
-
-    private bool TryExpandFunctionLikeMacro(SyntaxToken sourceToken, MacroInfo macro)
-    {
-        if (Current != '(')
-            return false;
-
-        var arguments = ReadMacroInvocationArguments(sourceToken, macro, out var argumentsAreWellFormed);
-        if (!argumentsAreWellFormed)
-            return true;
-
-        if (!TryBuildMacroArgumentMap(sourceToken, macro, arguments, out var rawArguments, out var expandedArguments))
-            return true;
-
-        var replacementText = BuildFunctionLikeMacroReplacement(macro, rawArguments, expandedArguments);
-        EnqueueMacroExpansionText(sourceToken, macro, replacementText);
-        return true;
-    }
-
-    private ImmutableArray<string> ReadMacroInvocationArguments(
-        SyntaxToken sourceToken,
-        MacroInfo macro,
-        out bool isWellFormed)
-    {
-        isWellFormed = false;
-
-        if (Current != '(')
-            return ImmutableArray<string>.Empty;
-
-        Advance();
-
-        var arguments = ImmutableArray.CreateBuilder<string>();
-        var currentArgument = new System.Text.StringBuilder();
-        var depth = 0;
-        var couldBeEmptyArgumentList = MacroHasEmptyArgumentList(macro);
-
-        while (Current != '\0')
-        {
-            if (depth == 0 && Current == ')' && couldBeEmptyArgumentList && IsNullOrWhiteSpace(currentArgument))
-            {
-                Advance();
-                isWellFormed = true;
-                return arguments.ToImmutable();
-            }
-
-            if (couldBeEmptyArgumentList && char.IsWhiteSpace(Current))
-            {
-                currentArgument.Append(Current);
-                Advance();
-                continue;
-            }
-
-            couldBeEmptyArgumentList = false;
-
-            if (Current == ',' && depth == 0)
-            {
-                arguments.Add(currentArgument.ToString());
-                currentArgument.Clear();
-                Advance();
-                continue;
-            }
-
-            if (Current == '(')
-            {
-                depth++;
-                currentArgument.Append(Current);
-                Advance();
-                continue;
-            }
-
-            if (Current == ')')
-            {
-                if (depth == 0)
+            case PreprocessingTokenKind.StringLiteral:
+                var stringLiteral = new QuotedLiteral(token.Text);
+                kind = stringLiteral.Encoding switch
                 {
-                    arguments.Add(currentArgument.ToString());
-                    Advance();
-                    isWellFormed = true;
-                    return arguments.ToImmutable();
-                }
+                    LiteralEncoding.Wide => SyntaxKind.WideStringLiteralToken,
+                    LiteralEncoding.Utf8 => SyntaxKind.Utf8StringLiteralToken,
+                    LiteralEncoding.Utf16 => SyntaxKind.Utf16StringLiteralToken,
+                    LiteralEncoding.Utf32 => SyntaxKind.Utf32StringLiteralToken,
+                    _ => SyntaxKind.StringLiteralToken,
+                };
+                value = _preprocessor.DecodeQuotedLiteral(token.Text, stringLiteral, token.Span);
+                break;
 
-                depth--;
-                currentArgument.Append(Current);
-                Advance();
-                continue;
-            }
-
-            if (IsLineContinuationStart())
-            {
-                var start = _position;
-                ReadLineContinuation();
-                currentArgument.Append(_text, start, _position - start);
-                continue;
-            }
-
-            if (Current == '/' && Peek(1) == '/')
-            {
-                ReadRawSingleLineCommentAsSpace(currentArgument);
-                continue;
-            }
-
-            if (Current == '/' && Peek(1) == '*')
-            {
-                ReadRawBlockCommentAsSpace(currentArgument, sourceToken.Position);
-                continue;
-            }
-
-            if (IsAtQuotedLiteralStart(out _, out _))
-            {
-                ReadRawQuotedLiteral(currentArgument);
-                continue;
-            }
-
-            currentArgument.Append(Current);
-            Advance();
-        }
-
-        Error(sourceToken.Position, sourceToken.Text.Length, $"Unterminated invocation of macro '{macro.Name}'.");
-        return arguments.ToImmutable();
-    }
-
-    private static bool MacroHasEmptyArgumentList(MacroInfo macro)
-    {
-        if (!macro.IsFunctionLike)
-            return false;
-
-        if (!macro.IsVariadic)
-            return macro.Parameters.Length == 0;
-
-        return GetFixedParameterCount(macro) == 0;
-    }
-
-    private static int GetFixedParameterCount(MacroInfo macro)
-    {
-        if (!macro.IsVariadic)
-            return macro.Parameters.Length;
-
-        if (macro.VariadicParameterName is not null && macro.Parameters.Contains(macro.VariadicParameterName))
-            return macro.Parameters.Length - 1;
-
-        return macro.Parameters.Length;
-    }
-
-    private bool TryBuildMacroArgumentMap(
-        SyntaxToken sourceToken,
-        MacroInfo macro,
-        ImmutableArray<string> arguments,
-        out Dictionary<string, string> rawArguments,
-        out Dictionary<string, string> expandedArguments)
-    {
-        rawArguments = new Dictionary<string, string>(StringComparer.Ordinal);
-        expandedArguments = new Dictionary<string, string>(StringComparer.Ordinal);
-
-        var fixedParameterCount = GetFixedParameterCount(macro);
-
-        if (!macro.IsVariadic && arguments.Length != fixedParameterCount)
-        {
-            Error(sourceToken.Position, sourceToken.Text.Length, $"Macro '{macro.Name}' expects {fixedParameterCount} argument(s), got {arguments.Length}.");
-            return false;
-        }
-
-        if (macro.IsVariadic && arguments.Length < fixedParameterCount)
-        {
-            Error(sourceToken.Position, sourceToken.Text.Length, $"Macro '{macro.Name}' expects at least {fixedParameterCount} argument(s), got {arguments.Length}.");
-            return false;
-        }
-
-        for (var i = 0; i < fixedParameterCount; i++)
-        {
-            var parameter = macro.Parameters[i];
-            // The argument is a token sequence: space around it is not part of it, and ## must not paste it in
-            var raw = (i < arguments.Length ? arguments[i] : string.Empty).Trim();
-            rawArguments[parameter] = raw;
-            expandedArguments[parameter] = MacroExpandTextToString(raw, sourceToken.Position).Trim();
-        }
-
-        if (macro.IsVariadic)
-        {
-            var variadicRaw = JoinMacroArguments(arguments, fixedParameterCount).Trim();
-            var variadicExpanded = MacroExpandTextToString(variadicRaw, sourceToken.Position).Trim();
-
-            rawArguments["__VA_ARGS__"] = variadicRaw;
-            expandedArguments["__VA_ARGS__"] = variadicExpanded;
-
-            if (macro.VariadicParameterName is not null)
-            {
-                rawArguments[macro.VariadicParameterName] = variadicRaw;
-                expandedArguments[macro.VariadicParameterName] = variadicExpanded;
-            }
-        }
-
-        return true;
-    }
-
-    private string BuildFunctionLikeMacroReplacement(
-        MacroInfo macro,
-        Dictionary<string, string> rawArguments,
-        Dictionary<string, string> expandedArguments)
-    {
-        const char pasteMarker = '\uE000';
-
-        var builder = new System.Text.StringBuilder(macro.ReplacementText.Length);
-        var text = macro.ReplacementText;
-        var index = 0;
-        var skipHorizontalWhitespace = false;
-
-        while (index < text.Length)
-        {
-            if (skipHorizontalWhitespace && (text[index] is ' ' or '\t' or '\v' or '\f'))
-            {
-                index++;
-                continue;
-            }
-
-            skipHorizontalWhitespace = false;
-
-            if (StartsWith(text, index, "##") || StartsWith(text, index, "%:%:"))
-            {
-                TrimTrailingHorizontalWhitespace(builder);
-                builder.Append(pasteMarker);
-                index += text[index] == '#' ? 2 : 4;
-                skipHorizontalWhitespace = true;
-                continue;
-            }
-
-            if ((text[index] == '#' || StartsWith(text, index, "%:")) && !StartsWith(text, index, "##") && !StartsWith(text, index, "%:%:"))
-            {
-                var hashLength = text[index] == '#' ? 1 : 2;
-                var afterHash = SkipHorizontalWhitespace(text, index + hashLength);
-
-                if (TryReadIdentifier(text, afterHash, out var parameterName, out var afterIdentifier) &&
-                    rawArguments.TryGetValue(parameterName, out var rawArgument))
+            case PreprocessingTokenKind.CharacterLiteral:
+                var characterLiteral = new QuotedLiteral(token.Text);
+                kind = characterLiteral.Encoding switch
                 {
-                    builder.Append(StringifyMacroArgument(rawArgument));
-                    index = afterIdentifier;
-                    continue;
-                }
-            }
-
-            if (IsAtQuotedLiteralStart(text, index, out _, out _))
-            {
-                AppendRawQuotedLiteral(text, ref index, builder);
-                continue;
-            }
-
-            if (IsIdentifierStart(text[index]))
-            {
-                var identifierStart = index;
-                index++;
-
-                while (index < text.Length && IsIdentifierPart(text[index]))
-                    index++;
-
-                var identifier = text[identifierStart..index];
-                if (expandedArguments.TryGetValue(identifier, out var replacement))
-                {
-                    builder.Append(replacement);
-                    continue;
-                }
-
-                builder.Append(identifier);
-                continue;
-            }
-
-            builder.Append(text[index]);
-            index++;
-        }
-
-        return builder.ToString().Replace(pasteMarker.ToString(), string.Empty, StringComparison.Ordinal);
-    }
-
-    private void EnqueueMacroExpansionText(SyntaxToken sourceToken, MacroInfo macro, string replacementText)
-    {
-        if (replacementText.Length == 0)
-            return;
-
-        if (replacementText.Length > _options.MaxInputLength)
-        {
-            Error(sourceToken.Position, sourceToken.Text.Length, "Macro replacement text exceeds the configured input limit.");
-            return;
-        }
-
-        var nested = new Lexer(this, replacementText, _keepTrivia);
-        nested._invocationLine = LineAt(sourceToken.Position);
-        var disabled = _disabledMacroNames.Add(macro.Name);
-        _macroExpansionDepth++;
-        SyntaxToken? last = null;
-
-        try
-        {
-            while (true)
-            {
-                if (++_macroExpansionTokenCount > _options.MaxMacroExpansionTokens)
-                {
-                    Error(sourceToken.Position, sourceToken.Text.Length, "Macro expansion token limit exceeded.");
-                    break;
-                }
-
-                var token = nested.NextToken();
-                if (token.Kind == SyntaxKind.EndOfFileToken)
-                    break;
-
-                if (last is { } previous)
-                    _pendingTokens.Enqueue(previous);
-                last = token;
-            }
-        }
-        finally
-        {
-            _macroExpansionDepth--;
-            if (disabled)
-                _disabledMacroNames.Remove(macro.Name);
-        }
-
-        if (last is { } tail && !TryExpandTrailingInvocation(tail))
-            _pendingTokens.Enqueue(tail);
-    }
-
-    // Rescanning goes on into the text after the invocation, so a function-like macro named last takes its arguments from there
-    private bool TryExpandTrailingInvocation(SyntaxToken tail)
-    {
-        if (_paintedTokens.Contains(tail.Ordinal) || !IsMacroExpansionCandidate(tail) ||
-            !_macros.TryGetValue(tail.Text, out var macro) || !macro.IsFunctionLike || !IsOpenParenAhead())
-            return false;
-
-        tail.TrailingTrivia = ReadTrivia(leading: false);
-        return TryExpandMacro(tail);
-    }
-
-    private bool IsOpenParenAhead()
-    {
-        var index = _position;
-        while (index < _text.Length)
-        {
-            var ch = _text[index];
-            if (ch is ' ' or '\t' or '\v' or '\f' or '\r' or '\n')
-                index++;
-            else if (ch == '\\' && index + 1 < _text.Length && IsLineBreak(_text[index + 1]))
-                index += 2;
-            else if (ch == '/' && index + 1 < _text.Length && _text[index + 1] == '/')
-            {
-                while (index < _text.Length && !IsLineBreak(_text[index]))
-                    index++;
-            }
-            else if (ch == '/' && index + 1 < _text.Length && _text[index + 1] == '*')
-            {
-                var end = _text.IndexOf("*/", index + 2, StringComparison.Ordinal);
-                if (end < 0)
-                    return false;
-                index = end + 2;
-            }
-            else
-                return ch == '(';
-        }
-
-        return false;
-    }
-
-    // An argument is expanded on its own before substitution, while the macro it belongs to can still expand in it
-    private string MacroExpandTextToString(string text, int diagnosticPosition)
-    {
-        if (string.IsNullOrEmpty(text))
-            return string.Empty;
-
-        // The text is rebuilt from the tokens, so the space between them has to be kept
-        var nested = new Lexer(this, text, keepTrivia: true);
-        var builder = new System.Text.StringBuilder(text.Length);
-
-        while (true)
-        {
-            if (++_macroExpansionTokenCount > _options.MaxMacroExpansionTokens)
-            {
-                Error(diagnosticPosition, 0, "Macro expansion token limit exceeded.");
-                break;
-            }
-
-            var token = nested.NextToken();
-            if (token.Kind == SyntaxKind.EndOfFileToken)
+                    LiteralEncoding.Wide => SyntaxKind.WideCharacterLiteralToken,
+                    LiteralEncoding.Utf8 => SyntaxKind.Utf8CharacterLiteralToken,
+                    LiteralEncoding.Utf16 => SyntaxKind.Utf16CharacterLiteralToken,
+                    LiteralEncoding.Utf32 => SyntaxKind.Utf32CharacterLiteralToken,
+                    _ => SyntaxKind.CharacterLiteralToken,
+                };
+                int character = _preprocessor.DecodeCharacterLiteral(token.Text, characterLiteral, token.Span, out bool isMulticharacter);
+                value = isMulticharacter || character is < 0 or > char.MaxValue ? (object)character : (char)character;
                 break;
 
-            AppendTriviaText(builder, token.LeadingTrivia);
-            builder.Append(token.Text);
-            AppendTriviaText(builder, token.TrailingTrivia);
-        }
-
-        return builder.ToString();
-    }
-
-    private static void AppendTriviaText(System.Text.StringBuilder builder, ImmutableArray<SyntaxTrivia> trivia)
-    {
-        foreach (var item in trivia)
-            builder.Append(item.Text);
-    }
-
-    private static string JoinMacroArguments(ImmutableArray<string> arguments, int start)
-    {
-        if (start >= arguments.Length)
-            return string.Empty;
-
-        var builder = new System.Text.StringBuilder();
-        for (var i = start; i < arguments.Length; i++)
-        {
-            if (i > start)
-                builder.Append(", ");
-
-            builder.Append(arguments[i]);
-        }
-
-        return builder.ToString();
-    }
-
-    private static bool IsNullOrWhiteSpace(System.Text.StringBuilder builder)
-    {
-        for (var i = 0; i < builder.Length; i++)
-        {
-            if (!char.IsWhiteSpace(builder[i]))
-                return false;
-        }
-
-        return true;
-    }
-
-    private static void TrimTrailingHorizontalWhitespace(System.Text.StringBuilder builder)
-    {
-        while (builder.Length > 0 && (builder[^1] is ' ' or '\t' or '\v' or '\f'))
-            builder.Length--;
-    }
-
-    // Stringification collapses preprocessing whitespace before escaping
-    private static string StringifyMacroArgument(string text)
-    {
-        var normalized = CollapseMacroArgumentWhitespace(text.Trim());
-        var builder = new System.Text.StringBuilder(normalized.Length + 2);
-
-        builder.Append('"');
-        foreach (var ch in normalized)
-        {
-            if (ch is '\\' or '"')
-                builder.Append('\\');
-
-            builder.Append(ch);
-        }
-
-        builder.Append('"');
-        return builder.ToString();
-    }
-
-    private static string CollapseMacroArgumentWhitespace(string text)
-    {
-        var builder = new System.Text.StringBuilder(text.Length);
-        var inWhitespace = false;
-
-        foreach (var ch in text)
-        {
-            if (char.IsWhiteSpace(ch))
-            {
-                inWhitespace = true;
-                continue;
-            }
-
-            if (inWhitespace && builder.Length > 0)
-                builder.Append(' ');
-
-            builder.Append(ch);
-            inWhitespace = false;
-        }
-
-        return builder.ToString();
-    }
-
-    private void ReadRawSingleLineCommentAsSpace(System.Text.StringBuilder builder)
-    {
-        builder.Append(' ');
-        Advance();
-        Advance();
-
-        while (Current != '\0')
-        {
-            if (IsLineContinuationStart())
-            {
-                ReadLineContinuation();
-                continue;
-            }
-
-            if (IsLineBreak(Current))
+            case PreprocessingTokenKind.Punctuator:
+                kind = (SyntaxKind)token.PunctuatorKind;
                 break;
 
-            Advance();
-        }
-    }
-
-    private void ReadRawBlockCommentAsSpace(System.Text.StringBuilder builder, int diagnosticPosition)
-    {
-        builder.Append(' ');
-        Advance();
-        Advance();
-
-        var terminated = false;
-
-        while (Current != '\0')
-        {
-            if (Current == '*' && Peek(1) == '/')
-            {
-                Advance();
-                Advance();
-                terminated = true;
-                break;
-            }
-
-            Advance();
-        }
-
-        if (!terminated)
-            Error(diagnosticPosition, 0, "Unterminated block comment in macro invocation.");
-    }
-
-    private bool IsAtQuotedLiteralStart(out int prefixLength, out char quote)
-        => IsAtQuotedLiteralStart(_text, _position, out prefixLength, out quote);
-
-    private static bool IsAtQuotedLiteralStart(string text, int index, out int prefixLength, out char quote)
-    {
-        prefixLength = 0;
-        quote = '\0';
-
-        if (index >= text.Length)
-            return false;
-
-        if (text[index] is '"' or '\'')
-        {
-            quote = text[index];
-            return true;
-        }
-
-        if (index + 1 < text.Length && (text[index] is 'L' or 'u' or 'U') && (text[index + 1] is '"' or '\''))
-        {
-            prefixLength = 1;
-            quote = text[index + 1];
-            return true;
-        }
-
-        if (index + 2 < text.Length && text[index] == 'u' && text[index + 1] == '8' && (text[index + 2] is '"' or '\''))
-        {
-            prefixLength = 2;
-            quote = text[index + 2];
-            return true;
-        }
-
-        return false;
-    }
-
-    private void ReadRawQuotedLiteral(System.Text.StringBuilder builder)
-    {
-        var index = _position;
-        AppendRawQuotedLiteral(_text, ref index, builder);
-        _position = index;
-    }
-
-    private static void AppendRawQuotedLiteral(string text, ref int index, System.Text.StringBuilder builder)
-    {
-        if (!IsAtQuotedLiteralStart(text, index, out var prefixLength, out var quote))
-            return;
-
-        for (var i = 0; i < prefixLength; i++)
-            builder.Append(text[index++]);
-
-        builder.Append(text[index++]);
-
-        while (index < text.Length)
-        {
-            var ch = text[index++];
-            builder.Append(ch);
-
-            if (ch == '\\' && index < text.Length)
-            {
-                builder.Append(text[index++]);
-                continue;
-            }
-
-            if (ch == quote)
+            default:
+                kind = SyntaxKind.BadToken;
+                Error(token.Span, Preprocessor.DescribeInvalidToken(token.Text));
                 break;
         }
+
+        return new SyntaxToken(
+            kind,
+            token.Span.Start,
+            token.Text,
+            value,
+            ConvertTrivia(token.LeadingTrivia),
+            ConvertTrivia(token.TrailingTrivia),
+            kind == SyntaxKind.EndOfFileToken ? 0 : ++_lastOrdinal);
     }
 
-    private static bool TryReadIdentifier(string text, int index, out string identifier, out int end)
+    private SyntaxKind GetNameKind(PreprocessingName name)
     {
-        identifier = string.Empty;
-        end = index;
+        if (name.KeywordKind < 0)
+            name.KeywordKind = (int)SyntaxFacts.GetKeywordKind(name.Text);
 
-        if (index >= text.Length || !IsIdentifierStart(text[index]))
-            return false;
-
-        var start = index;
-        index++;
-
-        while (index < text.Length && IsIdentifierPart(text[index]))
-            index++;
-
-        identifier = text[start..index];
-        end = index;
-        return true;
+        var kind = (SyntaxKind)name.KeywordKind;
+        return kind == SyntaxKind.IdentifierToken && _typeNames.IsTypeName(name.Text) ? SyntaxKind.TypedefNameToken : kind;
     }
 
-    // Token scanning
-
-    private SyntaxToken LexToken(ImmutableArray<SyntaxTrivia> leadingTrivia)
-    {
-        var prefixedLiteral = TryLexPrefixedLiteral(leadingTrivia);
-        if (prefixedLiteral.HasValue)
-            return prefixedLiteral.Value;
-
-        if (IsIdentifierStart(Current) || IsUniversalCharacterNameStart())
-            return LexIdentifierOrKeyword(leadingTrivia);
-
-        if (char.IsDigit(Current) || (Current == '.' && char.IsDigit(Peek(1))))
-            return LexNumber(leadingTrivia);
-
-        if (Current == '"')
-            return LexStringLiteral(leadingTrivia, SyntaxKind.StringLiteralToken, prefixLength: 0);
-
-        if (Current == '\'')
-            return LexCharacterLiteral(leadingTrivia, SyntaxKind.CharacterLiteralToken, prefixLength: 0);
-
-        return LexPunctuatorOrBadToken(leadingTrivia);
-    }
-
-    private SyntaxToken? TryLexPrefixedLiteral(ImmutableArray<SyntaxTrivia> leadingTrivia)
-    {
-        if (Current == 'L')
-        {
-            if (Peek(1) == '"')
-                return LexStringLiteral(leadingTrivia, SyntaxKind.WideStringLiteralToken, prefixLength: 1);
-
-            if (Peek(1) == '\'')
-                return LexCharacterLiteral(leadingTrivia, SyntaxKind.WideCharacterLiteralToken, prefixLength: 1);
-        }
-
-        if (Current == 'u' && Peek(1) == '8')
-        {
-            if (Peek(2) == '"')
-                return LexStringLiteral(leadingTrivia, SyntaxKind.Utf8StringLiteralToken, prefixLength: 2);
-
-            if (Peek(2) == '\'')
-                return LexCharacterLiteral(leadingTrivia, SyntaxKind.Utf8CharacterLiteralToken, prefixLength: 2);
-        }
-
-        if (Current == 'u')
-        {
-            if (Peek(1) == '"')
-                return LexStringLiteral(leadingTrivia, SyntaxKind.Utf16StringLiteralToken, prefixLength: 1);
-
-            if (Peek(1) == '\'')
-                return LexCharacterLiteral(leadingTrivia, SyntaxKind.Utf16CharacterLiteralToken, prefixLength: 1);
-        }
-
-        if (Current == 'U')
-        {
-            if (Peek(1) == '"')
-                return LexStringLiteral(leadingTrivia, SyntaxKind.Utf32StringLiteralToken, prefixLength: 1);
-
-            if (Peek(1) == '\'')
-                return LexCharacterLiteral(leadingTrivia, SyntaxKind.Utf32CharacterLiteralToken, prefixLength: 1);
-        }
-
-        return null;
-    }
-
-    private SyntaxToken LexIdentifierOrKeyword(ImmutableArray<SyntaxTrivia> leadingTrivia)
-    {
-        var start = _position;
-
-        while (IsIdentifierPart(Current) || IsUniversalCharacterNameStart())
-        {
-            if (IsUniversalCharacterNameStart())
-                ReadUniversalCharacterName();
-            else
-                Advance();
-        }
-
-        if (SyntaxFacts.TryGetKeyword(_text.AsSpan(start, _position - start), out var keyword, out var keywordKind))
-            return MakeToken(keywordKind, start, keyword, null, leadingTrivia);
-
-        var text = _text[start.._position];
-        var kind = _typeNames.IsTypeName(text)
-            ? SyntaxKind.TypedefNameToken
-            : SyntaxKind.IdentifierToken;
-
-        return MakeToken(kind, start, text, text, leadingTrivia);
-    }
-
-    private SyntaxToken LexNumber(ImmutableArray<SyntaxTrivia> leadingTrivia)
-    {
-        var start = _position;
-
-        ScanPreprocessingNumber();
-
-        var text = _text[start.._position];
-        var kind = LooksLikeFloatingLiteral(text)
-            ? SyntaxKind.FloatingLiteralToken
-            : SyntaxKind.IntegerLiteralToken;
-
-        ValidateNumericLiteral(text, start, kind);
-
-        return MakeToken(kind, start, text, text, leadingTrivia);
-    }
-
-    private void ScanPreprocessingNumber()
-    {
-        if (Current == '.')
-            Advance();
-
-        while (Current != '\0')
-        {
-            if (IsIdentifierPart(Current) || Current == '.')
+    private static ImmutableArray<SyntaxTrivia> ConvertTrivia(ImmutableArray<PreprocessingTrivia> trivia)
+        => trivia.IsDefaultOrEmpty ? [] : ImmutableArray.CreateRange(trivia, static item => new SyntaxTrivia(
+            item.Kind switch
             {
-                Advance();
-                continue;
-            }
+                PreprocessingTriviaKind.Whitespace => SyntaxKind.WhitespaceTrivia,
+                PreprocessingTriviaKind.EndOfLine => SyntaxKind.EndOfLineTrivia,
+                PreprocessingTriviaKind.SingleLineComment => SyntaxKind.SingleLineCommentTrivia,
+                PreprocessingTriviaKind.MultiLineComment => SyntaxKind.MultiLineCommentTrivia,
+                PreprocessingTriviaKind.LineContinuation => SyntaxKind.LineContinuationTrivia,
+                PreprocessingTriviaKind.Directive => SyntaxKind.DirectiveTrivia,
+                PreprocessingTriviaKind.DisabledText => SyntaxKind.DisabledTextTrivia,
+                _ => SyntaxKind.BomTrivia,
+            },
+            item.Position,
+            item.Text));
 
-            if ((Current is '+' or '-') && (Peek(-1) is 'e' or 'E' or 'p' or 'P'))
-            {
-                Advance();
-                continue;
-            }
-
-            if (Current == '\'' && IsIdentifierPart(Peek(1)))
-            {
-                Advance();
-                continue;
-            }
-
-            if (IsUniversalCharacterNameStart())
-            {
-                ReadUniversalCharacterName();
-                continue;
-            }
-
-            break;
-        }
-    }
-
-    private void ValidateNumericLiteral(string text, int start, SyntaxKind kind)
+    private void ValidateIntegerLiteral(string text, TextSpan span)
     {
-        if (text.Length > _options.MaxTokenLength)
-            Error(start, text.Length, $"Numeric literal length exceeds the configured limit {_options.MaxTokenLength}.");
-
-        if (text.Length == 0)
-            return;
-
-        if (kind == SyntaxKind.FloatingLiteralToken)
-        {
-            ValidateFloatingLiteral(text, start);
-            return;
-        }
-
-        ValidateIntegerLiteral(text, start);
-    }
-
-    private void ValidateIntegerLiteral(string text, int start)
-    {
-        var body = StripIntegerSuffix(text, out _);
+        string body = StripIntegerSuffix(text, out _);
 
         if (body.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
-            var digits = body[2..].Replace("'", string.Empty);
-            if (digits.Length == 0 || digits.Any(static ch => !IsHexDigit(ch)))
-                Error(start, text.Length, "Invalid hexadecimal integer literal.");
+            string digits = body[2..].Replace("'", string.Empty);
+            if (digits.Length == 0 || digits.Any(static ch => !char.IsAsciiHexDigit(ch)))
+                Error(span, "Invalid hexadecimal integer literal.");
 
             return;
         }
 
         if (body.StartsWith("0b", StringComparison.OrdinalIgnoreCase))
         {
-            var digits = body[2..].Replace("'", string.Empty);
+            string digits = body[2..].Replace("'", string.Empty);
             if (digits.Length == 0 || digits.Any(static ch => ch is not ('0' or '1')))
-                Error(start, text.Length, "Invalid binary integer literal.");
+                Error(span, "Invalid binary integer literal.");
 
             return;
         }
 
-        if (body.Length > 1 && body[0] == '0')
+        bool isOctal = body.Length > 1 && body[0] == '0';
+        foreach (char ch in body)
         {
-            var digits = body.Replace("'", string.Empty);
-            foreach (var ch in digits)
+            if (ch != '\'' && (ch < '0' || ch > (isOctal ? '7' : '9')))
             {
-                if (ch < '0' || ch > '7')
-                {
-                    Error(start, text.Length, "Invalid octal integer literal.");
-                    return;
-                }
+                Error(span, isOctal ? "Invalid octal integer literal." : "Invalid decimal integer literal.");
+                return;
             }
         }
     }
 
-    private void ValidateFloatingLiteral(string text, int start)
+    private void ValidateFloatingLiteral(string text, TextSpan span)
     {
-        var lower = text.ToLowerInvariant();
+        string lower = text.ToLowerInvariant();
 
         if (lower.StartsWith("0x", StringComparison.Ordinal))
         {
-            var p = lower.IndexOf('p');
+            int p = lower.IndexOf('p');
             if (p < 0)
             {
-                Error(start, text.Length, "Hexadecimal floating literal requires a binary exponent.");
+                Error(span, "Hexadecimal floating literal requires a binary exponent.");
                 return;
             }
 
-            var exponent = StripFloatingSuffix(lower[(p + 1)..].TrimStart('+', '-'));
+            string exponent = StripFloatingSuffix(lower[(p + 1)..].TrimStart('+', '-'));
             if (exponent.Length == 0 || exponent.Any(static ch => !char.IsDigit(ch)))
-                Error(start, text.Length, "Expected exponent digits in hexadecimal floating literal.");
+                Error(span, "Expected exponent digits in hexadecimal floating literal.");
 
             return;
         }
 
-        var e = lower.IndexOf('e');
+        int e = lower.IndexOf('e');
         if (e >= 0)
         {
-            var exponent = StripFloatingSuffix(lower[(e + 1)..].TrimStart('+', '-'));
+            string exponent = StripFloatingSuffix(lower[(e + 1)..].TrimStart('+', '-'));
             if (exponent.Length == 0 || exponent.Any(static ch => !char.IsDigit(ch)))
-                Error(start, text.Length, "Expected exponent digits in floating literal.");
+                Error(span, "Expected exponent digits in floating literal.");
         }
     }
 
@@ -2370,7 +1477,7 @@ public sealed class Lexer
 
     private static string StripIntegerSuffix(string text, out string suffix)
     {
-        var index = text.Length;
+        int index = text.Length;
 
         while (index > 0)
         {
@@ -2396,1906 +1503,6 @@ public sealed class Lexer
             : text;
     }
 
-    private void ReadDigits(Func<char, bool> isDigit)
-    {
-        while (true)
-        {
-            if (isDigit(Current))
-            {
-                Advance();
-                continue;
-            }
-
-            if (Current == '\'' && isDigit(Peek(1)))
-            {
-                Advance();
-                Advance();
-                continue;
-            }
-
-            break;
-        }
-    }
-    private SyntaxToken LexStringLiteral(
-        ImmutableArray<SyntaxTrivia> leadingTrivia,
-        SyntaxKind kind,
-        int prefixLength)
-    {
-        return LexQuotedLiteral(leadingTrivia, kind, prefixLength, quote: '"');
-    }
-
-    private SyntaxToken LexCharacterLiteral(
-        ImmutableArray<SyntaxTrivia> leadingTrivia,
-        SyntaxKind kind,
-        int prefixLength)
-    {
-        return LexQuotedLiteral(leadingTrivia, kind, prefixLength, quote: '\'');
-    }
-
-    private SyntaxToken LexQuotedLiteral(
-        ImmutableArray<SyntaxTrivia> leadingTrivia,
-        SyntaxKind kind,
-        int prefixLength,
-        char quote)
-    {
-        var start = _position;
-
-        for (var i = 0; i < prefixLength; i++)
-            Advance();
-
-        Advance();
-
-        var terminated = false;
-
-        while (Current != '\0')
-        {
-            if (IsLineContinuationStart())
-            {
-                ReadLineContinuation();
-                continue;
-            }
-
-            if (Current == '\\')
-            {
-                ReadEscapeSequence();
-                continue;
-            }
-
-            if (Current == quote)
-            {
-                Advance();
-                terminated = true;
-                break;
-            }
-
-            if (IsLineBreak(Current))
-                break;
-
-            Advance();
-        }
-
-        var text = _text[start.._position];
-
-        if (!terminated)
-            Error(start, _position - start, $"Unterminated {(quote == '\'' ? "character" : "string")} literal.");
-
-        var narrowString = kind is SyntaxKind.StringLiteralToken or SyntaxKind.Utf8StringLiteralToken;
-        var value = terminated
-            ? DecodeQuotedLiteralValue(text, prefixLength, quote, start, narrowString)
-            : text;
-
-        return MakeToken(
-            terminated ? kind : SyntaxKind.BadToken,
-            start,
-            text,
-            value,
-            leadingTrivia);
-    }
-
-    private object DecodeQuotedLiteralValue(string text, int prefixLength, char quote, int diagnosticStart, bool narrowString)
-    {
-        var start = prefixLength + 1;
-        var end = Math.Max(start, text.Length - 1);
-        var builder = new System.Text.StringBuilder(Math.Max(0, end - start));
-
-        for (var index = start; index < end;)
-        {
-            var ch = text[index++];
-            if (ch != '\\')
-            {
-                builder.Append(ch);
-                continue;
-            }
-
-            if (index >= end)
-            {
-                builder.Append('\\');
-                break;
-            }
-
-            if (IsEscapedNewLine(text, index, out var newlineLength))
-            {
-                index += newlineLength;
-                continue;
-            }
-
-            var escapePosition = diagnosticStart + index - 1;
-            var escape = text[index++];
-            switch (escape)
-            {
-                case '\\': builder.Append('\\'); break;
-                case '\'': builder.Append('\''); break;
-                case '"': builder.Append('"'); break;
-                case '?': builder.Append('?'); break;
-                case 'a': builder.Append('\a'); break;
-                case 'b': builder.Append('\b'); break;
-                case 'f': builder.Append('\f'); break;
-                case 'n': builder.Append('\n'); break;
-                case 'r': builder.Append('\r'); break;
-                case 't': builder.Append('\t'); break;
-                case 'v': builder.Append('\v'); break;
-
-                case >= '0' and <= '7':
-                    {
-                        var value = escape - '0';
-                        var digits = 1;
-                        while (digits < 3 && index < end && text[index] is >= '0' and <= '7')
-                        {
-                            value = (value << 3) + (text[index] - '0');
-                            index++;
-                            digits++;
-                        }
-                        builder.Append(narrowString ? NarrowStringEncoding.EncodeByte(value) : unchecked((char)value));
-                        break;
-                    }
-
-                case 'x':
-                    {
-                        if (index >= end || !IsHexDigit(text[index]))
-                        {
-                            Error(escapePosition, Math.Min(2, text.Length - (index - 1)), "Expected hexadecimal digits after \\x escape.");
-                            builder.Append('x');
-                            break;
-                        }
-
-                        var value = 0;
-                        while (index < end && IsHexDigit(text[index]))
-                        {
-                            value = unchecked((value << 4) + (int)HexValue(text[index]));
-                            index++;
-                        }
-                        builder.Append(narrowString ? NarrowStringEncoding.EncodeByte(value) : unchecked((char)value));
-                        break;
-                    }
-
-                case 'u':
-                case 'U':
-                    {
-                        var digitCount = escape == 'u' ? 4 : 8;
-                        if (TryReadFixedHexScalar(text, ref index, end, digitCount, out var scalar))
-                            AppendUnicodeScalar(builder, scalar, escapePosition, digitCount + 2);
-                        else
-                        {
-                            Error(escapePosition, Math.Min(digitCount + 2, text.Length - (index - 1)), $"Invalid universal character name \\{escape} escape.");
-                            builder.Append(escape);
-                        }
-                        break;
-                    }
-
-                default:
-                    Warning(escapePosition, Math.Min(2, text.Length - (index - 1)), "Unknown escape sequence.");
-                    builder.Append(escape);
-                    break;
-            }
-        }
-
-        if (quote == '\'')
-        {
-            if (builder.Length == 0)
-            {
-                Error(diagnosticStart, text.Length, "Empty character literal.");
-                return '\0';
-            }
-
-            if (builder.Length == 1)
-                return builder[0];
-
-            var value = 0;
-            foreach (var ch in builder.ToString())
-                value = unchecked((value << 8) | (byte)ch);
-            return value;
-        }
-
-        return builder.ToString();
-    }
-
-    private static bool IsEscapedNewLine(string text, int index, out int length)
-    {
-        length = 0;
-        if (index >= text.Length)
-            return false;
-
-        if (text[index] == '\r')
-        {
-            length = index + 1 < text.Length && text[index + 1] == '\n' ? 2 : 1;
-            return true;
-        }
-
-        if (text[index] == '\n')
-        {
-            length = 1;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool TryReadFixedHexScalar(string text, ref int index, int end, int digitCount, out int scalar)
-    {
-        scalar = 0;
-        if (index + digitCount > end)
-            return false;
-
-        for (var i = 0; i < digitCount; i++)
-        {
-            var ch = text[index + i];
-            if (!IsHexDigit(ch))
-                return false;
-            scalar = unchecked((scalar << 4) + (int)HexValue(ch));
-        }
-
-        index += digitCount;
-        return true;
-    }
-
-    private void AppendUnicodeScalar(System.Text.StringBuilder builder, int scalar, int diagnosticStart, int diagnosticLength)
-    {
-        if (scalar < 0 || scalar > 0x10FFFF || scalar is >= 0xD800 and <= 0xDFFF)
-        {
-            Error(diagnosticStart, diagnosticLength, "Universal character name is not a valid Unicode scalar value.");
-            builder.Append('?');
-            return;
-        }
-
-        if (scalar <= 0xFFFF)
-            builder.Append((char)scalar);
-        else
-            builder.Append(char.ConvertFromUtf32(scalar));
-    }
-
-    private void ReadEscapeSequence()
-    {
-        var start = _position;
-
-        if (Current != '\\')
-            return;
-
-        Advance();
-
-        if (Current == '\0')
-        {
-            Error(start, _position - start, "Incomplete escape sequence.");
-            return;
-        }
-
-        switch (Current)
-        {
-            case '\\':
-            case '\'':
-            case '"':
-            case '?':
-            case 'a':
-            case 'b':
-            case 'f':
-            case 'n':
-            case 'r':
-            case 't':
-            case 'v':
-                Advance();
-                return;
-
-            case >= '0' and <= '7':
-                for (var i = 0; i < 3 && Current is >= '0' and <= '7'; i++)
-                    Advance();
-                return;
-
-            case 'x':
-                Advance();
-                if (!IsHexDigit(Current))
-                {
-                    Error(start, _position - start, "Expected hexadecimal digits after \\x escape.");
-                    return;
-                }
-
-                while (IsHexDigit(Current))
-                    Advance();
-                return;
-
-            case 'u':
-            case 'U':
-                _position = start;
-                ReadUniversalCharacterName();
-                return;
-
-            default:
-                Warning(start, Math.Min(2, _text.Length - start), "Unknown escape sequence.");
-                Advance();
-                return;
-        }
-    }
-
-    private SyntaxToken LexPunctuatorOrBadToken(ImmutableArray<SyntaxTrivia> leadingTrivia)
-    {
-        var remaining = _text.Length - _position;
-        var maxLength = Math.Min(SyntaxFacts.MaxPunctuatorTextLength, remaining);
-
-        for (var length = maxLength; length >= 1; length--)
-        {
-            if (SyntaxFacts.TryGetPunctuator(_text.AsSpan(_position, length), out var text, out var kind))
-                return MakeFixedToken(kind, leadingTrivia, text);
-        }
-
-        return MakeBadToken(leadingTrivia);
-    }
-
-    // Trivia and preprocessor directives
-
-    private ImmutableArray<SyntaxTrivia> ReadTrivia(bool leading)
-    {
-        var trivia = _trivia;
-        trivia.Clear();
-
-        while (true)
-        {
-            var start = _position;
-
-            if (Current == '\0')
-                break;
-
-            if (leading && !_seenBom && _position == 0 && Current == '\uFEFF')
-            {
-                AdvancePreservingLineStart();
-                _seenBom = true;
-
-                if (_keepTrivia)
-                    trivia.Add(new SyntaxTrivia(
-                        SyntaxKind.BomTrivia,
-                        start,
-                        _text[start.._position]));
-
-                continue;
-            }
-
-            if (leading && _atStartOfLine && !_isExpansion && IsDirectiveIntroducer())
-            {
-                ReadDirectiveTrivia(trivia);
-                continue;
-            }
-
-            if (Current is ' ' or '\t' or '\v' or '\f')
-            {
-                while (Current is ' ' or '\t' or '\v' or '\f')
-                    AdvancePreservingLineStart();
-
-                if (_keepTrivia)
-                    trivia.Add(new SyntaxTrivia(
-                        SyntaxKind.WhitespaceTrivia,
-                        start,
-                        WhitespaceText(start)));
-
-                continue;
-            }
-
-            if (leading && !IsCurrentlyActive)
-            {
-                if (ReadDisabledTextTrivia(trivia))
-                    continue;
-            }
-
-            if (IsLineContinuationStart())
-            {
-                ReadLineContinuation();
-
-                if (_keepTrivia)
-                    trivia.Add(new SyntaxTrivia(
-                        SyntaxKind.LineContinuationTrivia,
-                        start,
-                        _text[start.._position]));
-
-                continue;
-            }
-
-            if (IsLineBreak(Current))
-            {
-                ReadLineBreak();
-
-                if (_keepTrivia)
-                    trivia.Add(new SyntaxTrivia(
-                        SyntaxKind.EndOfLineTrivia,
-                        start,
-                        _position - start == 1 ? (_text[start] == '\n' ? "\n" : "\r") : "\r\n"));
-
-                _atStartOfLine = true;
-                continue;
-            }
-
-            if (Current == '/' && Peek(1) == '/')
-            {
-                Advance();
-                Advance();
-
-                while (Current != '\0')
-                {
-                    if (IsLineContinuationStart())
-                    {
-                        ReadLineContinuation();
-                        continue;
-                    }
-
-                    if (IsLineBreak(Current))
-                        break;
-
-                    Advance();
-                }
-
-                if (_keepTrivia)
-                    trivia.Add(new SyntaxTrivia(
-                        SyntaxKind.SingleLineCommentTrivia,
-                        start,
-                        _text[start.._position]));
-
-                continue;
-            }
-
-            if (Current == '/' && Peek(1) == '*')
-            {
-                Advance();
-                Advance();
-
-                var terminated = false;
-
-                while (Current != '\0')
-                {
-                    if (Current == '*' && Peek(1) == '/')
-                    {
-                        Advance();
-                        Advance();
-                        terminated = true;
-                        break;
-                    }
-
-                    if (IsLineContinuationStart())
-                    {
-                        ReadLineContinuation();
-                        continue;
-                    }
-
-                    if (IsLineBreak(Current))
-                    {
-                        ReadLineBreak();
-                        _atStartOfLine = true;
-                        continue;
-                    }
-
-                    Advance();
-                }
-
-                if (!terminated)
-                    Error(start, _position - start, "Unterminated block comment.");
-
-                if (_keepTrivia)
-                    trivia.Add(new SyntaxTrivia(
-                        SyntaxKind.MultiLineCommentTrivia,
-                        start,
-                        _text[start.._position]));
-
-                continue;
-            }
-
-            break;
-        }
-
-        return trivia.Count == 0 ? ImmutableArray<SyntaxTrivia>.Empty : trivia.ToImmutable();
-    }
-
-    // Indentation repeats on almost every line, so runs of spaces share their strings
-    private static readonly string[] s_spaces = Enumerable.Range(0, 33).Select(static count => new string(' ', count)).ToArray();
-
-    private string WhitespaceText(int start)
-    {
-        var length = _position - start;
-        if (length < s_spaces.Length && _text.AsSpan(start, length).IndexOfAnyExcept(' ') < 0)
-            return s_spaces[length];
-        return length == 1 && _text[start] == '\t' ? "\t" : _text[start.._position];
-    }
-
-    private bool ReadDisabledTextTrivia(ImmutableArray<SyntaxTrivia>.Builder trivia)
-    {
-        var previousMode = _mode;
-        _mode = LexerMode.DisabledText;
-        var start = _position;
-
-        while (Current != '\0')
-        {
-            if (_atStartOfLine && IsDirectiveIntroducer())
-                break;
-
-            if (IsLineContinuationStart())
-            {
-                ReadLineContinuation();
-                continue;
-            }
-
-            if (IsLineBreak(Current))
-            {
-                ReadLineBreak();
-                _atStartOfLine = true;
-                continue;
-            }
-
-            if (Current is ' ' or '\t' or '\v' or '\f')
-            {
-                AdvancePreservingLineStart();
-                continue;
-            }
-
-            Advance();
-            _atStartOfLine = false;
-        }
-
-        if (_position == start)
-        {
-            _mode = previousMode;
-            return false;
-        }
-
-        if (_keepTrivia)
-            trivia.Add(new SyntaxTrivia(
-                SyntaxKind.DisabledTextTrivia,
-                start,
-                _text[start.._position]));
-
-        _mode = previousMode;
-        return true;
-    }
-
-    private void ReadDirectiveTrivia(ImmutableArray<SyntaxTrivia>.Builder trivia)
-    {
-        var previousMode = _mode;
-        _mode = LexerMode.Directive;
-        var start = _position;
-
-        if (Current == '#' && Peek(1) == '#')
-        {
-            _mode = previousMode;
-            return;
-        }
-
-        if (Current == '%' && Peek(1) == ':' && Peek(2) == '%' && Peek(3) == ':')
-        {
-            _mode = previousMode;
-            return;
-        }
-
-        while (Current != '\0')
-        {
-            if (IsLineContinuationStart())
-            {
-                ReadLineContinuation();
-                continue;
-            }
-
-            if (IsLineBreak(Current))
-                break;
-
-            Advance();
-        }
-
-        var text = _text[start.._position];
-        var pushedInput = ProcessDirectiveText(text, start);
-
-        if (_keepTrivia)
-            trivia.Add(new SyntaxTrivia(
-                SyntaxKind.DirectiveTrivia,
-                start,
-                text));
-
-        if (!pushedInput)
-        {
-            _atStartOfLine = false;
-            _mode = previousMode;
-        }
-        else
-        {
-            _mode = LexerMode.Normal;
-        }
-    }
-
-    private bool ProcessDirectiveText(string rawText, int position)
-    {
-        var text = RemoveCommentsPreservingLiterals(RemoveLineContinuations(rawText));
-        var index = 0;
-
-        if (index < text.Length && text[index] == '#')
-            index++;
-        else if (index + 1 < text.Length && text[index] == '%' && text[index + 1] == ':')
-            index += 2;
-        else
-            return false;
-
-        index = SkipHorizontalWhitespace(text, index);
-
-        var directiveStart = index;
-        if (index >= text.Length || !IsIdentifierStart(text[index]))
-            return false;
-
-        index++;
-        while (index < text.Length && IsIdentifierPart(text[index]))
-            index++;
-
-        var directiveText = text[directiveStart..index];
-        var rest = text[index..];
-
-        switch (directiveText)
-        {
-            case "define":
-                ProcessDefineDirective(rest, position);
-                return false;
-
-            case "undef":
-                ProcessUndefDirective(rest);
-                return false;
-
-            case "include":
-            case "include_next":
-            case "import":
-                return ProcessIncludeDirective(rest, position, directiveText);
-
-            case "if":
-                PushConditionalFrame(EvaluateIfExpression(rest) != 0);
-                return false;
-
-            case "ifdef":
-                PushConditionalFrame(IsMacroDefined(ReadDirectiveIdentifier(rest)));
-                return false;
-
-            case "ifndef":
-                PushConditionalFrame(!IsMacroDefined(ReadDirectiveIdentifier(rest)));
-                return false;
-
-            case "elif":
-                UpdateElifFrame(EvaluateIfExpression(rest) != 0, position);
-                return false;
-
-            case "elifdef":
-                UpdateElifFrame(IsMacroDefined(ReadDirectiveIdentifier(rest)), position);
-                return false;
-
-            case "elifndef":
-                UpdateElifFrame(!IsMacroDefined(ReadDirectiveIdentifier(rest)), position);
-                return false;
-
-            case "else":
-                UpdateElseFrame(position);
-                return false;
-
-            case "endif":
-                PopConditionalFrame(position);
-                return false;
-
-            case "error":
-                if (IsCurrentlyActive)
-                    Error(position, rest.Length, $"#error: {rest.Trim()}");
-                return false;
-
-            case "warning":
-                if (IsCurrentlyActive)
-                    Warning(position, rest.Length, $"#warning: {rest.Trim()}");
-                return false;
-
-            case "line":
-                return false;
-
-            case "pragma":
-                if (IsCurrentlyActive)
-                    ProcessPragmaDirective(rest);
-                return false;
-
-            case "embed":
-                if (IsCurrentlyActive)
-                    Error(position, rest.Length, "#embed is not implemented.");
-                return false;
-
-            default:
-                return false;
-        }
-    }
-
-    /// <summary>Gets whether a pragma asked for the RISC-V vector intrinsics to be declared on first use</summary>
-    public bool DeclaresRiscVVectorIntrinsics { get; private set; }
-
-    private void ProcessPragmaDirective(string rest)
-    {
-        var words = rest.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (words is ["once"])
-        {
-            if (_filePath is not null)
-                _onceFiles.Add(_filePath);
-        }
-        else if (words is ["cnidaria", "riscv", "intrinsic", "vector"])
-        {
-            DeclaresRiscVVectorIntrinsics = true;
-        }
-    }
-
-    private bool ProcessIncludeDirective(string rest, int position, string directiveName)
-    {
-        if (!IsCurrentlyActive)
-            return false;
-
-        var previousMode = _mode;
-        _mode = LexerMode.IncludeDirective;
-
-        try
-        {
-            if (!TryParseIncludeName(rest, out var includeName, out var isAngled))
-            {
-                var expandedRest = MacroExpandTextToString(rest, position);
-                if (!TryParseIncludeName(expandedRest, out includeName, out isAngled))
-                {
-                    Error(position, rest.Length, $"Unsupported or malformed #{directiveName} directive.");
-                    return false;
-                }
-            }
-
-            var directive = new IncludeDirective(
-                includeName,
-                isAngled,
-                _filePath,
-                _options.IncludeSearchPaths);
-
-            if (!_options.IncludeResolver.TryResolveInclude(directive, out var includeFile))
-            {
-                Error(position, rest.Length, $"Cannot resolve include '{includeName}'.");
-                return false;
-            }
-
-            if (_onceFiles.Contains(includeFile.Path))
-                return false;
-
-            if (includeFile.Text.Length > _options.MaxIncludeBytes)
-            {
-                Error(position, rest.Length, $"Include '{includeName}' exceeds the configured include size limit {_options.MaxIncludeBytes}.");
-                return false;
-            }
-
-            return PushInput(includeFile.Text, includeFile.Path);
-        }
-        finally
-        {
-            if (_mode == LexerMode.IncludeDirective)
-                _mode = previousMode;
-        }
-    }
-
-    private bool HasInclude(string includeName, bool isAngled)
-    {
-        var directive = new IncludeDirective(
-            includeName,
-            isAngled,
-            _filePath,
-            _options.IncludeSearchPaths);
-
-        return _options.IncludeResolver.TryResolveInclude(directive, out _);
-    }
-
-    private static bool TryParseIncludeName(string text, out string includeName, out bool isAngled)
-    {
-        includeName = string.Empty;
-        isAngled = false;
-
-        var index = SkipHorizontalWhitespace(text, 0);
-        if (index >= text.Length)
-            return false;
-
-        if (text[index] == '"')
-        {
-            var start = ++index;
-            while (index < text.Length && text[index] != '"')
-                index++;
-
-            if (index >= text.Length)
-                return false;
-
-            includeName = text[start..index];
-            isAngled = false;
-            return includeName.Length != 0;
-        }
-
-        if (text[index] == '<')
-        {
-            var start = ++index;
-            while (index < text.Length && text[index] != '>')
-                index++;
-
-            if (index >= text.Length)
-                return false;
-
-            includeName = text[start..index];
-            isAngled = true;
-            return includeName.Length != 0;
-        }
-
-        return false;
-    }
-
-    private void ProcessDefineDirective(string rest, int position)
-    {
-        if (!IsCurrentlyActive)
-            return;
-
-        var index = SkipHorizontalWhitespace(rest, 0);
-        if (index >= rest.Length || !IsIdentifierStart(rest[index]))
-        {
-            Error(position, rest.Length, "Malformed #define directive.");
-            return;
-        }
-
-        var nameStart = index;
-        index++;
-        while (index < rest.Length && IsIdentifierPart(rest[index]))
-            index++;
-
-        var name = rest[nameStart..index];
-        var isFunctionLike = false;
-        var parameters = ImmutableArray<string>.Empty;
-        var isVariadic = false;
-        string? variadicParameterName = null;
-
-        if (index < rest.Length && rest[index] == '(')
-        {
-            isFunctionLike = true;
-            index++;
-
-            var parsedParameters = ImmutableArray.CreateBuilder<string>();
-
-            while (true)
-            {
-                index = SkipHorizontalWhitespace(rest, index);
-
-                if (index >= rest.Length)
-                {
-                    Error(position, rest.Length, $"Unterminated macro parameter list for {name}.");
-                    return;
-                }
-
-                if (rest[index] == ')')
-                {
-                    index++;
-                    break;
-                }
-
-                if (StartsWith(rest, index, "..."))
-                {
-                    isVariadic = true;
-                    variadicParameterName = "__VA_ARGS__";
-                    index += 3;
-                    index = SkipHorizontalWhitespace(rest, index);
-
-                    if (index < rest.Length && rest[index] == ')')
-                    {
-                        index++;
-                        break;
-                    }
-
-                    Error(position, rest.Length, $"Variadic marker must be the last parameter of macro {name}.");
-                    return;
-                }
-
-                if (!IsIdentifierStart(rest[index]))
-                {
-                    Error(position, rest.Length, $"Invalid macro parameter in {name}.");
-                    return;
-                }
-
-                var parameterStart = index;
-                index++;
-                while (index < rest.Length && IsIdentifierPart(rest[index]))
-                    index++;
-
-                var parameter = rest[parameterStart..index];
-                if (parsedParameters.Contains(parameter))
-                {
-                    Error(position, rest.Length, $"Duplicate macro parameter '{parameter}' in {name}.");
-                    return;
-                }
-
-                parsedParameters.Add(parameter);
-
-                index = SkipHorizontalWhitespace(rest, index);
-
-                if (StartsWith(rest, index, "..."))
-                {
-                    isVariadic = true;
-                    variadicParameterName = parameter;
-                    index += 3;
-                    index = SkipHorizontalWhitespace(rest, index);
-
-                    if (index < rest.Length && rest[index] == ')')
-                    {
-                        index++;
-                        break;
-                    }
-
-                    Error(position, rest.Length, $"Variadic marker must be the last parameter of macro {name}.");
-                    return;
-                }
-
-                if (index < rest.Length && rest[index] == ',')
-                {
-                    index++;
-                    continue;
-                }
-
-                if (index < rest.Length && rest[index] == ')')
-                {
-                    index++;
-                    break;
-                }
-
-                Error(position, rest.Length, $"Expected ',' or ')' in macro parameter list for {name}.");
-                return;
-            }
-
-            parameters = parsedParameters.ToImmutable();
-        }
-
-        var replacementText = rest[index..].TrimStart(' ', '\t', '\v', '\f');
-
-        _macros[name] = new MacroInfo(
-            name,
-            isFunctionLike,
-            parameters,
-            isVariadic,
-            variadicParameterName,
-            replacementText);
-    }
-
-    private void ProcessUndefDirective(string rest)
-    {
-        if (!IsCurrentlyActive)
-            return;
-
-        var name = ReadDirectiveIdentifier(rest);
-        if (name.Length != 0)
-            _macros.Remove(name);
-    }
-
-    // Conditional compilation state
-
-    private long EvaluateIfExpression(string text)
-    {
-        var parser = new IfExpressionParser(text, _macros, HasInclude);
-        return parser.Parse();
-    }
-
-    private void PushConditionalFrame(bool condition)
-    {
-        var parentActive = IsCurrentlyActive;
-        var isActive = parentActive && condition;
-
-        _conditionalStack.Push(new ConditionalFrame
-        {
-            ParentActive = parentActive,
-            IsActive = isActive,
-            AnyBranchTaken = isActive,
-            ElseSeen = false,
-        });
-    }
-
-    private void UpdateElifFrame(bool condition, int position)
-    {
-        if (_conditionalStack.Count == 0)
-        {
-            Error(position, 0, "#elif without matching #if.");
-            return;
-        }
-
-        var frame = _conditionalStack.Pop();
-
-        if (frame.ElseSeen)
-        {
-            Error(position, 0, "#elif after #else.");
-            frame.IsActive = false;
-            _conditionalStack.Push(frame);
-            return;
-        }
-
-        var isActive = frame.ParentActive && !frame.AnyBranchTaken && condition;
-        frame.IsActive = isActive;
-        frame.AnyBranchTaken |= isActive;
-
-        _conditionalStack.Push(frame);
-    }
-
-    private void UpdateElseFrame(int position)
-    {
-        if (_conditionalStack.Count == 0)
-        {
-            Error(position, 0, "#else without matching #if.");
-            return;
-        }
-
-        var frame = _conditionalStack.Pop();
-
-        if (frame.ElseSeen)
-        {
-            Error(position, 0, "Duplicate #else.");
-            frame.IsActive = false;
-            _conditionalStack.Push(frame);
-            return;
-        }
-
-        frame.ElseSeen = true;
-        frame.IsActive = frame.ParentActive && !frame.AnyBranchTaken;
-        frame.AnyBranchTaken |= frame.IsActive;
-
-        _conditionalStack.Push(frame);
-    }
-
-    private void PopConditionalFrame(int position)
-    {
-        if (_conditionalStack.Count == 0)
-        {
-            Error(position, 0, "#endif without matching #if.");
-            return;
-        }
-
-        _conditionalStack.Pop();
-    }
-
-    // Diagnostics and token construction
-
-    private void Report(DiagnosticSeverity severity, int start, int length, string message)
-    {
-        if (start < 0)
-            start = 0;
-
-        if (length < 0)
-            length = 0;
-
-        _diagnostics.Add(new SyntaxDiagnostic(
-            severity,
-            message,
-            new TextSpan(start, length)));
-    }
-
-    private void Error(int start, int length, string message)
-        => Report(DiagnosticSeverity.Error, start, length, message);
-
-    private void Warning(int start, int length, string message)
-        => Report(DiagnosticSeverity.Warning, start, length, message);
-
-    private SyntaxToken MakeFixedToken(
-        SyntaxKind kind,
-        ImmutableArray<SyntaxTrivia> leadingTrivia,
-        string text)
-    {
-        var start = _position;
-        _position += text.Length;
-
-        return MakeToken(kind, start, text, null, leadingTrivia);
-    }
-
-    private SyntaxToken MakeBadToken(ImmutableArray<SyntaxTrivia> leadingTrivia)
-    {
-        var start = _position;
-        var text = _text.Substring(start, 1);
-
-        Advance();
-        Error(start, text.Length, $"Unexpected character '{text}'.");
-
-        return MakeToken(SyntaxKind.BadToken, start, text, null, leadingTrivia);
-    }
-
-    private SyntaxToken MakeToken(
-        SyntaxKind kind,
-        int position,
-        string text,
-        object? value,
-        ImmutableArray<SyntaxTrivia> leadingTrivia)
-    {
-        if (text.Length > _options.MaxTokenLength)
-            Error(position, text.Length, $"Token length exceeds the configured limit {_options.MaxTokenLength}.");
-
-        _atStartOfLine = false;
-
-        return new SyntaxToken(
-            kind,
-            position,
-            text,
-            value,
-            leadingTrivia,
-            ImmutableArray<SyntaxTrivia>.Empty,
-            ++_ordinals.Last);
-    }
-
-    private sealed class TokenOrdinals
-    {
-        public int Last;
-    }
-
-    private char Current => Peek(0);
-
-    // Character input helpers
-
-    private char Peek(int offset)
-    {
-        var index = _position + offset;
-
-        if (index < 0 || index >= _text.Length)
-            return '\0';
-
-        return _text[index];
-    }
-
-    private void Advance()
-    {
-        if (_position < _text.Length)
-            _position++;
-    }
-
-    private void AdvancePreservingLineStart()
-    {
-        Advance();
-    }
-
-    private void ReadLineContinuation()
-    {
-        Advance();
-        ReadLineBreak();
-    }
-
-    private void ReadLineBreak()
-    {
-        if (Current == '\r' && Peek(1) == '\n')
-        {
-            Advance();
-            Advance();
-            return;
-        }
-
-        Advance();
-    }
-
-    private bool IsDirectiveIntroducer()
-    {
-        if (Current == '#')
-            return Peek(1) != '#';
-
-        if (Current == '%' && Peek(1) == ':')
-            return !(Peek(2) == '%' && Peek(3) == ':');
-
-        return false;
-    }
-
-    private bool IsLineContinuationStart()
-        => Current == '\\' && IsLineBreak(Peek(1));
-
-    private bool IsUniversalCharacterNameStart()
-        => Current == '\\' && (Peek(1) is 'u' or 'U');
-
-    private void ReadUniversalCharacterName()
-    {
-        TryReadUniversalCharacterName(out _);
-    }
-
-    private bool TryReadUniversalCharacterName(out uint value)
-    {
-        value = 0;
-
-        if (Current != '\\' || Peek(1) is not ('u' or 'U'))
-            return false;
-
-        var start = _position;
-        var shortForm = Peek(1) == 'u';
-        var digitCount = shortForm ? 4 : 8;
-
-        Advance();
-        Advance();
-
-        for (var i = 0; i < digitCount; i++)
-        {
-            if (!IsHexDigit(Current))
-            {
-                Error(start, _position - start, "Invalid universal character name.");
-                return true;
-            }
-
-            value = (value << 4) | HexValue(Current);
-            Advance();
-        }
-
-        if (!IsAllowedUniversalCharacterName(value))
-            Error(start, _position - start, "Universal character name is not allowed here.");
-
-        return true;
-    }
-
-    private static uint HexValue(char ch)
-    {
-        if (ch is >= '0' and <= '9')
-            return (uint)(ch - '0');
-
-        if (ch is >= 'a' and <= 'f')
-            return (uint)(ch - 'a' + 10);
-
-        return (uint)(ch - 'A' + 10);
-    }
-
-    private static bool IsAllowedUniversalCharacterName(uint value)
-    {
-        if (value > 0x10FFFF)
-            return false;
-
-        if (value is >= 0xD800 and <= 0xDFFF)
-            return false;
-
-        return true;
-    }
-
-    private static bool IsLineBreak(char ch)
-        => ch is '\r' or '\n';
-
-    private static bool IsIdentifierStart(char ch)
-        => ch == '_' || char.IsLetter(ch);
-
-    private static bool IsIdentifierPart(char ch)
-        => ch == '_' || char.IsLetterOrDigit(ch);
-
-    private static bool IsHexDigit(char ch)
-        => ch is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
-
-    private static bool StartsWith(string text, int index, string value)
-    {
-        if (index < 0 || index + value.Length > text.Length)
-            return false;
-
-        for (var i = 0; i < value.Length; i++)
-        {
-            if (text[index + i] != value[i])
-                return false;
-        }
-
-        return true;
-    }
-
-    private static int SkipHorizontalWhitespace(string text, int index)
-    {
-        while (index < text.Length && text[index] is ' ' or '\t' or '\v' or '\f')
-            index++;
-
-        return index;
-    }
-
-    private static string ReadDirectiveIdentifier(string text)
-    {
-        var index = SkipHorizontalWhitespace(text, 0);
-
-        if (index >= text.Length || !IsIdentifierStart(text[index]))
-            return string.Empty;
-
-        var start = index;
-        index++;
-
-        while (index < text.Length && IsIdentifierPart(text[index]))
-            index++;
-
-        return text[start..index];
-    }
-
-    private static string RemoveLineContinuations(string text)
-    {
-        var builder = new System.Text.StringBuilder(text.Length);
-
-        for (var i = 0; i < text.Length; i++)
-        {
-            if (text[i] == '\\' && i + 1 < text.Length && IsLineBreak(text[i + 1]))
-            {
-                i++;
-
-                if (text[i] == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
-                    i++;
-
-                continue;
-            }
-
-            builder.Append(text[i]);
-        }
-
-        return builder.ToString();
-    }
-
-    private static string RemoveCommentsPreservingLiterals(string text)
-    {
-        var builder = new System.Text.StringBuilder(text.Length);
-
-        for (var i = 0; i < text.Length; i++)
-        {
-            if (text[i] is '"' or '\'')
-            {
-                var quote = text[i];
-                builder.Append(text[i]);
-                i++;
-
-                while (i < text.Length)
-                {
-                    builder.Append(text[i]);
-
-                    if (text[i] == '\\' && i + 1 < text.Length)
-                    {
-                        i++;
-                        builder.Append(text[i]);
-                        i++;
-                        continue;
-                    }
-
-                    if (text[i] == quote)
-                        break;
-
-                    i++;
-                }
-
-                continue;
-            }
-
-            if (i + 1 < text.Length && text[i] == '/' && text[i + 1] == '/')
-            {
-                builder.Append(' ');
-                break;
-            }
-
-            if (i + 1 < text.Length && text[i] == '/' && text[i + 1] == '*')
-            {
-                builder.Append(' ');
-                i += 2;
-
-                while (i + 1 < text.Length && !(text[i] == '*' && text[i + 1] == '/'))
-                {
-                    builder.Append(IsLineBreak(text[i]) ? text[i] : ' ');
-                    i++;
-                }
-
-                if (i + 1 < text.Length)
-                    i++;
-
-                continue;
-            }
-
-            builder.Append(text[i]);
-        }
-
-        return builder.ToString();
-    }
-
-    // Parses integer constant expressions used by conditional directives
-    private sealed class IfExpressionParser
-    {
-        private readonly string _text;
-        private readonly Dictionary<string, MacroInfo> _macros;
-        private readonly Func<string, bool, bool> _hasInclude;
-        private readonly HashSet<string> _expansionStack;
-        private int _position;
-
-        public IfExpressionParser(
-            string text,
-            Dictionary<string, MacroInfo> macros,
-            Func<string, bool, bool> hasInclude,
-            HashSet<string>? expansionStack = null)
-        {
-            _text = text;
-            _macros = macros;
-            _hasInclude = hasInclude;
-            _expansionStack = expansionStack ?? new HashSet<string>(StringComparer.Ordinal);
-        }
-
-        public long Parse()
-        {
-            var value = ParseConditional();
-            return value;
-        }
-
-        private long ParseConditional()
-        {
-            var condition = ParseLogicalOr();
-
-            SkipWhitespace();
-            if (!TryMatch("?"))
-                return condition;
-
-            var whenTrue = ParseConditional();
-            TryMatch(":");
-            var whenFalse = ParseConditional();
-
-            return condition != 0 ? whenTrue : whenFalse;
-        }
-
-        private long ParseLogicalOr()
-        {
-            var left = ParseLogicalAnd();
-
-            while (TryMatch("||"))
-            {
-                var right = ParseLogicalAnd();
-                left = left != 0 || right != 0 ? 1 : 0;
-            }
-
-            return left;
-        }
-
-        private long ParseLogicalAnd()
-        {
-            var left = ParseBitwiseOr();
-
-            while (TryMatch("&&"))
-            {
-                var right = ParseBitwiseOr();
-                left = left != 0 && right != 0 ? 1 : 0;
-            }
-
-            return left;
-        }
-
-        private long ParseBitwiseOr()
-        {
-            var left = ParseBitwiseXor();
-
-            while (!PeekMatch("||") && TryMatch("|"))
-                left |= ParseBitwiseXor();
-
-            return left;
-        }
-
-        private long ParseBitwiseXor()
-        {
-            var left = ParseBitwiseAnd();
-
-            while (TryMatch("^"))
-                left ^= ParseBitwiseAnd();
-
-            return left;
-        }
-
-        private long ParseBitwiseAnd()
-        {
-            var left = ParseEquality();
-
-            while (!PeekMatch("&&") && TryMatch("&"))
-                left &= ParseEquality();
-
-            return left;
-        }
-
-        private long ParseEquality()
-        {
-            var left = ParseRelational();
-
-            while (true)
-            {
-                if (TryMatch("=="))
-                {
-                    left = left == ParseRelational() ? 1 : 0;
-                    continue;
-                }
-
-                if (TryMatch("!="))
-                {
-                    left = left != ParseRelational() ? 1 : 0;
-                    continue;
-                }
-
-                return left;
-            }
-        }
-
-        private long ParseRelational()
-        {
-            var left = ParseShift();
-
-            while (true)
-            {
-                if (TryMatch("<="))
-                {
-                    left = left <= ParseShift() ? 1 : 0;
-                    continue;
-                }
-
-                if (TryMatch(">="))
-                {
-                    left = left >= ParseShift() ? 1 : 0;
-                    continue;
-                }
-
-                if (TryMatch("<"))
-                {
-                    left = left < ParseShift() ? 1 : 0;
-                    continue;
-                }
-
-                if (TryMatch(">"))
-                {
-                    left = left > ParseShift() ? 1 : 0;
-                    continue;
-                }
-
-                return left;
-            }
-        }
-
-        private long ParseShift()
-        {
-            var left = ParseAdditive();
-
-            while (true)
-            {
-                if (TryMatch("<<"))
-                {
-                    left <<= (int)(ParseAdditive() & 63);
-                    continue;
-                }
-
-                if (TryMatch(">>"))
-                {
-                    left >>= (int)(ParseAdditive() & 63);
-                    continue;
-                }
-
-                return left;
-            }
-        }
-
-        private long ParseAdditive()
-        {
-            var left = ParseMultiplicative();
-
-            while (true)
-            {
-                if (TryMatch("+"))
-                {
-                    left += ParseMultiplicative();
-                    continue;
-                }
-
-                if (TryMatch("-"))
-                {
-                    left -= ParseMultiplicative();
-                    continue;
-                }
-
-                return left;
-            }
-        }
-
-        private long ParseMultiplicative()
-        {
-            var left = ParseUnary();
-
-            while (true)
-            {
-                if (TryMatch("*"))
-                {
-                    left *= ParseUnary();
-                    continue;
-                }
-
-                if (TryMatch("/"))
-                {
-                    var right = ParseUnary();
-                    left = right == 0 ? 0 : left / right;
-                    continue;
-                }
-
-                if (TryMatch("%"))
-                {
-                    var right = ParseUnary();
-                    left = right == 0 ? 0 : left % right;
-                    continue;
-                }
-
-                return left;
-            }
-        }
-
-        private long ParseUnary()
-        {
-            if (TryMatch("!"))
-                return ParseUnary() == 0 ? 1 : 0;
-
-            if (TryMatch("~"))
-                return ~ParseUnary();
-
-            if (TryMatch("+"))
-                return ParseUnary();
-
-            if (TryMatch("-"))
-                return -ParseUnary();
-
-            if (TryMatchIdentifier("defined"))
-                return ParseDefinedOperator();
-
-            if (TryMatchIdentifier("__has_include"))
-                return ParseHasIncludeOperator();
-
-            return ParsePrimary();
-        }
-
-        private long ParsePrimary()
-        {
-            SkipWhitespace();
-
-            if (TryMatch("("))
-            {
-                var value = ParseConditional();
-                TryMatch(")");
-                return value;
-            }
-
-            if (Current == '\'')
-                return ReadCharacterConstant();
-
-            if (char.IsDigit(Current))
-                return ReadIntegerConstant();
-
-            if (IsIdentifierStart(Current))
-                return EvaluateIdentifier(ReadIdentifier());
-
-            if (Current != '\0')
-                _position++;
-
-            return 0;
-        }
-
-        private long EvaluateIdentifier(string name)
-        {
-            if (!_macros.TryGetValue(name, out var macro) || macro.IsFunctionLike)
-                return 0;
-
-            if (!_expansionStack.Add(name))
-                return 0;
-
-            try
-            {
-                var parser = new IfExpressionParser(macro.ReplacementText, _macros, _hasInclude, _expansionStack);
-                return parser.Parse();
-            }
-            finally
-            {
-                _expansionStack.Remove(name);
-            }
-        }
-
-        private long ParseDefinedOperator()
-        {
-            SkipWhitespace();
-
-            if (TryMatch("("))
-            {
-                var name = ReadIdentifier();
-                TryMatch(")");
-                return _macros.ContainsKey(name) ? 1 : 0;
-            }
-
-            var bareName = ReadIdentifier();
-            return _macros.ContainsKey(bareName) ? 1 : 0;
-        }
-
-        private long ParseHasIncludeOperator()
-        {
-            SkipWhitespace();
-            var hasParentheses = TryMatch("(");
-
-            if (!TryReadHeaderName(out var includeName, out var isAngled))
-                return 0;
-
-            if (hasParentheses)
-                TryMatch(")");
-
-            return _hasInclude(includeName, isAngled) ? 1 : 0;
-        }
-
-        private bool TryReadHeaderName(out string includeName, out bool isAngled)
-        {
-            includeName = string.Empty;
-            isAngled = false;
-            SkipWhitespace();
-
-            if (Current == '"')
-            {
-                var start = ++_position;
-                while (Current != '\0' && Current != '"')
-                    _position++;
-
-                if (Current != '"')
-                    return false;
-
-                includeName = _text[start.._position];
-                _position++;
-                return includeName.Length != 0;
-            }
-
-            if (Current == '<')
-            {
-                var start = ++_position;
-                while (Current != '\0' && Current != '>')
-                    _position++;
-
-                if (Current != '>')
-                    return false;
-
-                includeName = _text[start.._position];
-                _position++;
-                isAngled = true;
-                return includeName.Length != 0;
-            }
-
-            return false;
-        }
-
-        private long ReadIntegerConstant()
-        {
-            SkipWhitespace();
-
-            var start = _position;
-            var numberBase = 10;
-
-            if (Current == '0' && (Peek(1) is 'x' or 'X'))
-            {
-                numberBase = 16;
-                _position += 2;
-            }
-            else if (Current == '0' && (Peek(1) is 'b' or 'B'))
-            {
-                numberBase = 2;
-                _position += 2;
-            }
-            else if (Current == '0')
-            {
-                numberBase = 8;
-                _position++;
-            }
-
-            var digitsStart = _position;
-            while (IsValidDigitForBase(Current, numberBase) || Current == '\'')
-                _position++;
-
-            var digits = _text[digitsStart.._position].Replace("'", string.Empty);
-
-            while (IsIdentifierPart(Current))
-                _position++;
-
-            if (digits.Length == 0)
-                return start < _text.Length && _text[start] == '0' ? 0 : 0;
-
-            try
-            {
-                return Convert.ToInt64(digits, numberBase);
-            }
-            catch
-            {
-                return 0;
-            }
-        }
-
-        private long ReadCharacterConstant()
-        {
-            if (Current != '\'')
-                return 0;
-
-            _position++;
-
-            long value = 0;
-            if (Current == '\\')
-            {
-                _position++;
-                value = Current switch
-                {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '0' => 0,
-                    _ => Current,
-                };
-
-                if (Current != '\0')
-                    _position++;
-            }
-            else if (Current != '\0')
-            {
-                value = Current;
-                _position++;
-            }
-
-            while (Current != '\0' && Current != '\'')
-                _position++;
-
-            if (Current == '\'')
-                _position++;
-
-            return value;
-        }
-
-        private string ReadIdentifier()
-        {
-            SkipWhitespace();
-
-            if (!IsIdentifierStart(Current))
-                return string.Empty;
-
-            var start = _position;
-            _position++;
-
-            while (IsIdentifierPart(Current))
-                _position++;
-
-            return _text[start.._position];
-        }
-
-        private bool TryMatchIdentifier(string identifier)
-        {
-            SkipWhitespace();
-
-            if (!StartsWith(_text, _position, identifier))
-                return false;
-
-            var end = _position + identifier.Length;
-            if (end < _text.Length && IsIdentifierPart(_text[end]))
-                return false;
-
-            _position = end;
-            return true;
-        }
-
-        private bool TryMatch(string text)
-        {
-            SkipWhitespace();
-
-            if (!StartsWith(_text, _position, text))
-                return false;
-
-            _position += text.Length;
-            return true;
-        }
-
-        private bool PeekMatch(string text)
-        {
-            SkipWhitespace();
-            return StartsWith(_text, _position, text);
-        }
-
-        private void SkipWhitespace()
-        {
-            while (Current is ' ' or '\t' or '\v' or '\f' or '\r' or '\n')
-                _position++;
-        }
-
-        private char Current => Peek(0);
-
-        private char Peek(int offset)
-        {
-            var index = _position + offset;
-            return index >= 0 && index < _text.Length ? _text[index] : '\0';
-        }
-
-        private static bool IsValidDigitForBase(char ch, int numberBase)
-        {
-            return numberBase switch
-            {
-                2 => ch is '0' or '1',
-                8 => ch is >= '0' and <= '7',
-                10 => char.IsDigit(ch),
-                16 => IsHexDigit(ch),
-                _ => false,
-            };
-        }
-    }
+    private void Error(TextSpan span, string message)
+        => _preprocessor.Error(span, message);
 }

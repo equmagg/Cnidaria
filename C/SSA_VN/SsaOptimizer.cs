@@ -739,6 +739,17 @@ internal static partial class SsaOptimizer
                     }
                     break;
 
+                case GimpleIndirectGotoStatement indirectGoto:
+                    if (expressions.Length >= 1 && TryMaterializeValue(expressions[0], out GimpleValue targetValue))
+                    {
+                        if (_options.EnableBranchFolding && TryGetConstant(expressions[0], out GimpleConstantValue targetConstant) &&
+                            targetConstant.Value is GimpleLabelAddress address && indirectGoto.Targets.Contains(address.Label))
+                            return new GimpleGotoStatement(address.Label, statement.Syntax);
+
+                        return indirectGoto.WithTarget(targetValue);
+                    }
+                    break;
+
                 case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
                     if (expressions.Length >= 1 && TryMaterializeValue(expressions[0], out var returnValue))
                     {

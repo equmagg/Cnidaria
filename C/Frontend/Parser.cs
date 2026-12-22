@@ -686,9 +686,16 @@ public sealed class Parser
         return new ContinueStatementSyntax(continueKeyword, semicolon);
     }
 
-    private GotoStatementSyntax ParseGotoStatement()
+    private StatementSyntax ParseGotoStatement()
     {
         var gotoKeyword = MatchToken(SyntaxKind.GotoKeyword);
+        if (Current.Kind == SyntaxKind.StarToken)
+        {
+            SyntaxToken star = NextToken();
+            ExpressionSyntax target = ParseExpression();
+            return new IndirectGotoStatementSyntax(gotoKeyword, star, target, MatchToken(SyntaxKind.SemicolonToken));
+        }
+
         var identifier = Current.Kind is SyntaxKind.IdentifierToken or SyntaxKind.TypedefNameToken
             ? NextToken()
             : MatchToken(SyntaxKind.IdentifierToken);
@@ -1014,6 +1021,9 @@ public sealed class Parser
 
         if (IsSizeofLikeOperator(Current.Kind))
             return ParseSizeofExpression();
+
+        if (Current.Kind == SyntaxKind.AmpersandAmpersandToken && Peek(1).Kind is SyntaxKind.IdentifierToken or SyntaxKind.TypedefNameToken)
+            return new LabelAddressExpressionSyntax(NextToken(), NextToken());
 
         if (GetUnaryOperatorPrecedence(Current.Kind) != 0)
         {
@@ -1678,6 +1688,7 @@ public sealed class Parser
             SyntaxKind.CharKeyword or
             SyntaxKind.ShortKeyword or
             SyntaxKind.IntKeyword or
+            SyntaxKind.Int128Keyword or
             SyntaxKind.LongKeyword or
             SyntaxKind.FloatKeyword or
             SyntaxKind.DoubleKeyword or
@@ -1751,6 +1762,7 @@ public sealed class Parser
             SyntaxKind.CharKeyword or
             SyntaxKind.ShortKeyword or
             SyntaxKind.IntKeyword or
+            SyntaxKind.Int128Keyword or
             SyntaxKind.LongKeyword or
             SyntaxKind.FloatKeyword or
             SyntaxKind.DoubleKeyword or

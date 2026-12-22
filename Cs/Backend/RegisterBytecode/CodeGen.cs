@@ -2183,7 +2183,7 @@ namespace Cnidaria.Cs
 
             private void EmitConditionalBranch(GenTree instruction, GenTree source)
             {
-                if (instruction.Uses.Length == 2 && IsCompareOp(source.Operator))
+                if (IsCompareOp(source.Operator))
                 {
                     EmitCompareBranch(instruction, source);
                     return;
@@ -2208,13 +2208,10 @@ namespace Cnidaria.Cs
 
             private void EmitCompareBranch(GenTree instruction, GenTree source)
             {
-                if (instruction.Uses.Length != 2)
-                    throw Unsupported(instruction, "compare branch requires two operand registers");
                 if (source.Operands.Length != 2)
                     throw Unsupported(instruction, "compare branch source requires two operands");
 
                 var left = RequireUseRegister(instruction, 0);
-                var right = RequireUseRegister(instruction, 1);
                 var target = LabelForTarget(source);
                 bool branchWhenTrue = instruction.TreeKind == GenTreeKind.BranchTrue;
                 var kind = OperandStackKind(instruction, source, 0);
@@ -2241,7 +2238,22 @@ namespace Cnidaria.Cs
                     op = CompareBranchOp(instruction, source.Operator, branchWhenTrue, is64, unsigned, floating: false);
                 }
 
-                _asm.Branch(op, left, right, target);
+                if (TryGetContainedIntegerImmediate(instruction, 1, out long immediate))
+                {
+                    if (Assembler.TrySelectImmediateBranch(op, immediate, out var immediateOp, out int value))
+                    {
+                        _asm.BranchImmediate(immediateOp, left, value, target);
+                        return;
+                    }
+
+                    _asm.LiI64(MachineRegisters.BackendScratch, immediate);
+                    _asm.Branch(op, left, MachineRegisters.BackendScratch, target);
+                    return;
+                }
+
+                if (instruction.Uses.Length != 2)
+                    throw Unsupported(instruction, "compare branch requires two operand registers");
+                _asm.Branch(op, left, RequireUseRegister(instruction, 1), target);
             }
 
             private Op CompareBranchOp(GenTree instruction, GenTreeOperator compareOp, bool branchWhenTrue, bool is64, bool unsigned, bool floating)

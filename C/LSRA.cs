@@ -703,6 +703,11 @@ internal sealed class LinearScanRegisterAllocator
                 clobbers.Add(TargetRegisterInfo.X86DataRegister(_target));
                 clobbers.Add(TargetRegisterInfo.X86CounterRegister(_target));
             }
+            else if (instruction.Operator == "h*")
+            {
+                clobbers.Add(TargetRegisterInfo.X86AccumulatorRegister(_target));
+                clobbers.Add(TargetRegisterInfo.X86DataRegister(_target));
+            }
             else if (instruction.Operator is "<<" or ">>" or "rotl" or "rotr" &&
                      instruction.Operands.Length == 2 &&
                      instruction.Operands[1].Kind != LirOperandKind.Immediate)
@@ -1178,6 +1183,14 @@ internal sealed class LinearScanRegisterAllocator
             case LirInstructionKind.InlineAssembly:
                 if (terminator.Target is not null)
                     yield return terminator.Target;
+                break;
+
+            case LirInstructionKind.IndirectJump:
+                foreach (LirOperand operand in terminator.Operands)
+                {
+                    if (operand.Kind == LirOperandKind.Label && operand.Label is not null)
+                        yield return operand.Label;
+                }
                 break;
         }
     }

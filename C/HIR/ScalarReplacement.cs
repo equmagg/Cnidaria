@@ -462,6 +462,13 @@ public static class ScalarReplacement
                             Edge(i, item.Target);
                         }
                         break;
+                    case GimpleIndirectGotoStatement indirect:
+                        foreach (GimpleLabel target in indirect.Targets)
+                        {
+                            if (!Spend()) return Array.Empty<int>();
+                            Edge(i, target);
+                        }
+                        break;
                 }
             }
             var weights = new int[_function.Blocks.Length];
@@ -529,6 +536,7 @@ public static class ScalarReplacement
                             Count(cond.Rhs, weights[b], 0);
                             break;
                         case GimpleSwitchStatement sw: Count(sw.Expression, weights[b], 0); break;
+                        case GimpleIndirectGotoStatement indirect: Count(indirect.Target, weights[b], 0); break;
                         case GimpleReturnStatement ret: Count(ret.Expression, weights[b], 0); break;
                     }
                     if (_exhausted) return;
@@ -569,6 +577,7 @@ public static class ScalarReplacement
                     Visit(cond.Rhs, AccessKind.Read, accesses, weight);
                     break;
                 case GimpleSwitchStatement sw: Visit(sw.Expression, AccessKind.Read, accesses, weight); break;
+                case GimpleIndirectGotoStatement indirect: Visit(indirect.Target, AccessKind.Read, accesses, weight); break;
                 case GimpleReturnStatement ret:
                     // Lowering returns the fields stored just before the return without a trip through memory
                     if (ret.Expression is not null) Visit(ret.Expression, AccessKind.Read, accesses, weight, copy: true);
@@ -879,6 +888,7 @@ public static class ScalarReplacement
                 GimpleCallStatement call => call.WithOperands(call.Lhs is null ? null : (GimplePlace)Map(call.Lhs), Map(call.Function), Map(call.Arguments)),
                 GimpleCondStatement cond => cond.WithOperands(cond.Code, Map(cond.Lhs), Map(cond.Rhs)),
                 GimpleSwitchStatement sw => new GimpleSwitchStatement(Map(sw.Expression), sw.Cases, sw.DefaultLabel, sw.Syntax),
+                GimpleIndirectGotoStatement indirect => indirect.WithTarget(Map(indirect.Target)),
                 GimpleReturnStatement ret => new GimpleReturnStatement(ret.Function, ret.Expression is null ? null : Map(ret.Expression), ret.Syntax),
                 _ => statement,
             });

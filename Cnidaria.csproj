@@ -26,7 +26,7 @@
 
   <PropertyGroup>
     <PackageId>Cnidaria</PackageId>
-    <Version>3.7.0</Version>
+    <Version>3.7.1</Version>
     <Authors>equmag</Authors>
     <Description>Lightweight RCE safe compiler collection</Description>
 

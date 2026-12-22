@@ -8,6 +8,15 @@ pub fn size_of<T>() -> usize;
 pub fn align_of<T>() -> usize;
 
 #[rustc_intrinsic]
+pub fn needs_drop<T: ?Sized>() -> bool;
+
+#[rustc_intrinsic]
+pub unsafe fn size_of_val<T: ?Sized>(ptr: *const T) -> usize;
+
+#[rustc_intrinsic]
+pub unsafe fn align_of_val<T: ?Sized>(ptr: *const T) -> usize;
+
+#[rustc_intrinsic]
 pub unsafe fn transmute<Src, Dst>(src: Src) -> Dst;
 
 #[rustc_intrinsic]

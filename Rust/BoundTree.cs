@@ -10,9 +10,9 @@ public enum BoundNodeKind : byte
     CompilationUnit, Function, Global, Error, Literal, Variable, FunctionReference, Tuple, Array, RepeatArray,
     Unary, Binary, Conversion, Assignment, Call, FieldAccess, Index, Construction, Block, If, Loop, For, Match,
     Return, Break, Continue, Range, Let, ExpressionStatement, ItemStatement, Pattern, MatchArm,
-    LabelStatement, GotoStatement, ConditionalGotoStatement, Panic, Discriminant, ConstantReference, Length, Subslice, Closure, InlineAsm
+    LabelStatement, GotoStatement, ConditionalGotoStatement, Panic, Discriminant, ConstantReference, GenericConstant, Length, Subslice, Closure, InlineAsm, Drop, Temporary
 }
-public enum ConversionKind : byte { None, Identity, Never, MutableToSharedReference, ArrayToSliceReference, ReferenceToPointer, MutableToConstPointer, FunctionToPointer, NumericCast, PointerCast, ClosureToPointer }
+public enum ConversionKind : byte { None, Identity, Never, MutableToSharedReference, ArrayToSliceReference, ReferenceToPointer, MutableToConstPointer, FunctionToPointer, NumericCast, PointerCast, ClosureToPointer, Unsize }
 public enum ValueCategory : byte { Value, Place, MutablePlace }
 public enum BoundPatternKind : byte { Error, Wildcard, Binding, Literal, Tuple, Aggregate, Reference, Or, Range, Slice, Rest }
 public enum BindingMode : byte { Value, Reference, MutableReference }
@@ -114,6 +114,13 @@ public sealed class BoundConstantReference : BoundExpression
     public ImmutableArray<TypeSymbol> TypeArguments { get; }
     internal BoundConstantReference(SyntaxNode syntax, TypeSymbol type, GlobalSymbol constant, ImmutableArray<TypeSymbol> arguments)
         : base(BoundNodeKind.ConstantReference, syntax, type) { Constant = constant; TypeArguments = arguments; }
+}
+
+public sealed class BoundGenericConstantExpression : BoundExpression
+{
+    public TypeSymbol Argument { get; }
+    internal BoundGenericConstantExpression(SyntaxNode syntax, TypeSymbol type, TypeSymbol argument)
+        : base(BoundNodeKind.GenericConstant, syntax, type) => Argument = argument;
 }
 
 public sealed class BoundTupleExpression : BoundExpression
@@ -327,6 +334,28 @@ public sealed class BoundGotoStatement : BoundStatement
     { Label = label; Condition = condition; JumpIfTrue = jumpIfTrue; }
 }
 
+// Drops what a place's move path still owns; a child's Index is a field ordinal, within Variant if set, or a tuple or array index, and a null Flag inherits the parent's
+internal sealed record DropPath(LocalSymbol? Flag, bool Moved, ImmutableArray<DropChild> Children)
+{
+    internal static readonly DropPath Owned = new(null, false, []);
+}
+internal readonly record struct DropChild(VariantSymbol? Variant, int Index, DropPath Path);
+public sealed class BoundDropStatement : BoundStatement
+{
+    public BoundExpression Place { get; }
+    internal DropPath Path { get; }
+    public bool IsCapture { get; }
+    internal BoundDropStatement(SyntaxNode syntax, BoundExpression place, DropPath path, bool capture = false)
+        : base(BoundNodeKind.Drop, syntax, new[] { place }) { Place = place; Path = path; IsCapture = capture; }
+}
+public sealed class BoundTemporaryExpression : BoundExpression
+{
+    public LocalSymbol Temporary { get; }
+    public BoundExpression Value { get; }
+    public LocalSymbol? Flag { get; }
+    internal BoundTemporaryExpression(SyntaxNode syntax, LocalSymbol temporary, BoundExpression value, LocalSymbol? flag = null)
+        : base(BoundNodeKind.Temporary, syntax, value.Type, new[] { value }, ValueCategory.MutablePlace) { Temporary = temporary; Value = value; Flag = flag; }
+}
 public sealed class BoundPanicExpression : BoundExpression
 {
     internal BoundPanicExpression(SyntaxNode syntax, TypeSymbol never) : base(BoundNodeKind.Panic, syntax, never) { }
@@ -368,7 +397,7 @@ public sealed class BoundPattern : BoundNode
     public ImmutableArray<FieldSymbol> Fields { get; }
     public BoundExpression? Value { get; }
     public bool IsIrrefutable { get; }
-    public bool IsRest => PatternKind == BoundPatternKind.Rest || PatternKind == BoundPatternKind.Binding && Subpatterns is [BoundPattern { PatternKind: BoundPatternKind.Rest }];
+    public bool IsRest => PatternKind == BoundPatternKind.Rest || PatternKind == BoundPatternKind.Binding && Subpatterns.Length == 1 && Subpatterns[0].PatternKind == BoundPatternKind.Rest;
     internal BoundPattern(SyntaxNode syntax, TypeSymbol type, BoundPatternKind kind, ImmutableArray<BoundPattern> patterns = default,
         VariableSymbol? variable = null, Symbol? matched = null, BindingMode mode = BindingMode.Value, ImmutableArray<FieldSymbol> fields = default, BoundExpression? value = null, bool irrefutable = false)
         : base(BoundNodeKind.Pattern, syntax, (patterns.IsDefault ? ImmutableArray<BoundPattern>.Empty : patterns).Cast<BoundNode>().Concat(value is null ? [] : new[] { value }), kind == BoundPatternKind.Error)

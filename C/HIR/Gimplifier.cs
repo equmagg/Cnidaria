@@ -13,6 +13,9 @@ internal sealed class Gimplifier
 
     // Function-local lowering state is reset before each definition
     private readonly Dictionary<LabelSymbol, GimpleLabel> _labels = new();
+    private readonly Dictionary<LabelSymbol, GimpleLabel> _labelAddresses = new();
+    private GimpleTemporaryValue? _indirectGotoTarget;
+    private GimpleLabel? _indirectGotoLabel;
     private readonly Stack<GimpleLabel> _breakTargets = new();
     private readonly Stack<GimpleLabel> _continueTargets = new();
     private readonly Stack<SwitchContext> _switches = new();
@@ -281,7 +284,7 @@ internal sealed class Gimplifier
         if (constant.Value is string)
             return false;
 
-        ulong bits;
+        UInt128 bits;
         if (GimpleTypes.IsFloating(type))
         {
             if (bitWidth != 0)
@@ -293,7 +296,7 @@ internal sealed class Gimplifier
         }
         else
         {
-            bits = unchecked((ulong)Convert.ToInt64(constant.Value ?? 0, CultureInfo.InvariantCulture));
+            bits = IntegerConstantEvaluator.Bits128(constant.Value);
         }
 
         if (bitWidth != 0)
@@ -346,6 +349,8 @@ internal sealed class Gimplifier
             Emit(new GimpleReturnStatement(function.Symbol, expression, function.Syntax));
         }
 
+        EmitIndirectGotoBlocks();
+
         var blocks = _blocks.Select(static block => block.ToImmutable()).ToImmutableArray();
         return new GimpleFunctionDefinition(
             function.Syntax,
@@ -359,6 +364,9 @@ internal sealed class Gimplifier
     {
         _currentFunction = function;
         _labels.Clear();
+        _labelAddresses.Clear();
+        _indirectGotoTarget = null;
+        _indirectGotoLabel = null;
         _breakTargets.Clear();
         _continueTargets.Clear();
         _switches.Clear();
@@ -440,6 +448,17 @@ internal sealed class Gimplifier
                     RestoreStackForLabel(gotoStatement.Label, gotoStatement.Syntax);
                 Emit(new GimpleGotoStatement(GetLabel(gotoStatement.Label), gotoStatement.Syntax));
                 break;
+
+            case BoundIndirectGotoStatement indirectGoto:
+                {
+                    var type = new QualifiedType(_types.PointerTo(_types.Builtin(BuiltinTypeKind.Void)));
+                    GimpleValue target = EmitConvert(LowerExpression(indirectGoto.Expression), type, indirectGoto.Syntax);
+                    _indirectGotoTarget ??= CreateTemporary(type, indirectGoto.Syntax);
+                    _indirectGotoLabel ??= CreateGeneratedLabel("indirect_goto");
+                    EmitStore(_indirectGotoTarget, target, indirectGoto.Syntax);
+                    Emit(new GimpleGotoStatement(_indirectGotoLabel, indirectGoto.Syntax));
+                    break;
+                }
 
             case BoundLabelStatement labelStatement:
                 StartBlock(GetLabel(labelStatement.Label, labelStatement.Syntax));
@@ -1335,11 +1354,31 @@ internal sealed class Gimplifier
     /// <summary>Lowers a static expression without emitting function statements</summary>
     private GimpleValue LowerStaticExpression(BoundExpression expression)
     {
-        if (IntegerConstantEvaluator.TryEvaluate(expression, _target, out var integerValue))
+        // A cast keeps the relocation a label address needs only while the value stays pointer sized
+        BoundExpression operand = expression;
+        while (operand is BoundParenthesizedExpression or BoundConversionExpression or BoundCastExpression &&
+               (GimpleTypes.IsPointerLike(operand.Type) || GimpleTypes.IsIntegerLike(operand.Type)) && _target.SizeOf(operand.Type) == _target.PointerSize)
+        {
+            operand = operand switch
+            {
+                BoundParenthesizedExpression parenthesized => parenthesized.Expression,
+                BoundConversionExpression conversion => conversion.Expression,
+                _ => ((BoundCastExpression)operand).Expression,
+            };
+        }
+        if (operand is BoundLabelAddressExpression labelAddress)
+            return LowerLabelAddress(labelAddress, expression.Type);
+
+        if (IntegerConstantEvaluator.TryEvaluateConstant(expression, _target, out object? integerValue))
             return new GimpleConstantValue(integerValue, expression.Type, expression.Syntax);
 
         if (TryEvaluateFloatingConstantValue(expression, out var floatingValue))
-            return new GimpleConstantValue(floatingValue, expression.Type, expression.Syntax);
+        {
+            object constant = GimpleTypes.IsIntegerLike(expression.Type) && _target.SizeOf(expression.Type) == 16
+                ? GimpleTypes.IsSigned(expression.Type, _target) ? (object)(Int128)floatingValue : (UInt128)floatingValue
+                : floatingValue;
+            return new GimpleConstantValue(constant, expression.Type, expression.Syntax);
+        }
 
         if (expression.ConstantValue is not null)
             return new GimpleConstantValue(expression.ConstantValue, expression.Type, expression.Syntax);
@@ -1377,8 +1416,26 @@ internal sealed class Gimplifier
     /// Folds the floating-point constant subset that appears in static initializers. Without this the
     /// value reaches code generation as a conversion node, which every backend silently emits as zero.
     /// </summary>
-    private static bool TryEvaluateFloatingConstantValue(BoundExpression expression, out double value)
+    private bool TryEvaluateFloatingConstantValue(BoundExpression expression, out double value)
     {
+        BoundExpression? converted = expression switch
+        {
+            BoundConversionExpression conversion => conversion.Expression,
+            BoundCastExpression cast => cast.Expression,
+            _ => null,
+        };
+        if (converted is not null && GimpleTypes.IsFloating(expression.Type) && GimpleTypes.IsIntegerLike(converted.Type) &&
+            _target.SizeOf(converted.Type) == 16 && IntegerConstantEvaluator.TryEvaluateConstant(converted, _target, out object? integer))
+        {
+            bool single = _target.SizeOf(expression.Type) == 4;
+            value = integer switch
+            {
+                Int128 signed => single ? (float)signed : (double)signed,
+                UInt128 unsigned => single ? (float)unsigned : (double)unsigned,
+                _ => throw new InvalidOperationException("A wide integer constant lost its representation."),
+            };
+            return true;
+        }
         switch (expression)
         {
             case BoundConversionExpression conversion:
@@ -1464,6 +1521,9 @@ internal sealed class Gimplifier
                     unary.Type,
                     unary.Syntax);
 
+            case BoundLabelAddressExpression labelAddress:
+                return LowerLabelAddress(labelAddress, labelAddress.Type);
+
             case BoundUnaryExpression unary:
                 return new GimpleUnaryExpression(
                     GimpleOperators.FromUnaryOperator(unary.OperatorToken.Kind),
@@ -1511,7 +1571,7 @@ internal sealed class Gimplifier
                     memberAccess.Syntax);
 
             default:
-                if (IntegerConstantEvaluator.TryEvaluate(expression, _target, out var integerValue))
+                if (IntegerConstantEvaluator.TryEvaluateConstant(expression, _target, out object? integerValue))
                     return new GimpleConstantValue(integerValue, expression.Type, expression.Syntax);
 
                 return new GimpleErrorValue(expression.Syntax);
@@ -1586,9 +1646,9 @@ internal sealed class Gimplifier
     private GimpleValue LowerExpression(BoundExpression expression)
     {
         if (expression is BoundUnaryExpression or BoundBinaryExpression or BoundConditionalExpression or BoundConversionExpression or BoundCastExpression &&
-            GimpleTypes.IsIntegerLike(expression.Type) && IntegerConstantEvaluator.TryEvaluate(expression, _target, out long value))
+            GimpleTypes.IsIntegerLike(expression.Type) && IntegerConstantEvaluator.TryEvaluateConstant(expression, _target, out object? value))
         {
-            return CreateIntegerConstant(value, expression.Type, expression.Syntax);
+            return new GimpleConstantValue(value, expression.Type, expression.Syntax);
         }
 
         switch (expression)
@@ -1608,12 +1668,15 @@ internal sealed class Gimplifier
             case BoundCastExpression cast:
                 EvaluateVariableLengths(cast.Type, cast.Syntax);
                 return EmitConvert(
-                    LowerExpression(cast.Expression),
+                    LowerVariadicAggregate(cast) ?? LowerExpression(cast.Expression),
                     cast.Type,
                     cast.Syntax);
 
             case BoundUnaryExpression unary:
                 return LowerUnaryExpression(unary);
+
+            case BoundLabelAddressExpression labelAddress:
+                return LowerLabelAddress(labelAddress, labelAddress.Type);
 
             case BoundPostfixUnaryExpression postfix:
                 return LowerPostfixUnaryExpression(postfix);
@@ -2315,12 +2378,33 @@ internal sealed class Gimplifier
 
     /// <summary>Emits a call statement and yields the temporary that receives its result</summary>
     /// <remarks>A discarded result leaves the call without a destination</remarks>
-    private GimpleValue EmitCall(BoundCallExpression expression, bool discardResult)
+    /// <summary>Hands va_arg a temporary for an aggregate whose pieces were saved in separate registers</summary>
+    private GimpleValue? LowerVariadicAggregate(BoundCastExpression cast)
+    {
+        if (cast.Type.Type is not PointerType pointer || cast.Expression is not BoundCallExpression call)
+            return null;
+        BoundExpression callee = call.Expression;
+        while (callee is BoundConversionExpression conversion)
+            callee = conversion.Expression;
+        if (callee is not BoundNameExpression name || name.Symbol is not FunctionSymbol function ||
+            function.IntrinsicKind != RuntimeIntrinsicKind.BuiltinVaArg || !CAbi.GathersVariadicAggregate(_target, pointer.PointeeType, out _))
+        {
+            return null;
+        }
+        GimpleTemporaryValue gathered = CreateTemporary(pointer.PointeeType, cast.Syntax);
+        return EmitCall(call, discardResult: false, AddressOf(gathered, cast.Type, cast.Syntax));
+    }
+
+    private GimpleValue EmitCall(BoundCallExpression expression, bool discardResult, GimpleValue? extraArgument = null)
     {
         var callee = LowerCallCalleeExpression(expression.Expression);
+        if (TryExpandMemoryCall(expression, callee, discardResult, out GimpleValue expanded))
+            return expanded;
         var arguments = ImmutableArray.CreateBuilder<GimpleValue>(expression.Arguments.Length);
         foreach (var argument in expression.Arguments)
             arguments.Add(GimplifyArgument(LowerExpression(argument)));
+        if (extraArgument is not null)
+            arguments.Add(GimplifyArgument(extraArgument));
 
         var producesValue = !discardResult && !GimpleTypes.IsVoid(expression.Type) && !expression.Type.IsError;
         var result = producesValue ? CreateTemporary(expression.Type, expression.Syntax) : null;
@@ -2337,6 +2421,314 @@ internal sealed class Gimplifier
 
         return (GimpleValue?)result ?? new GimpleConstantValue(null, expression.Type, expression.Syntax);
     }
+
+    private enum MemoryRoutine : byte
+    {
+        None,
+        Copy,
+        Move,
+        Fill,
+    }
+
+    private const int InlineMemoryLimit = 64;
+    private readonly Dictionary<CType, (FieldSymbol Field, QualifiedType Pointer)> _rawAccesses = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>One pointer argument of a memory routine, with the lvalue it takes the address of when there is one</summary>
+    private readonly record struct MemoryArgument(BoundExpression Pointer, BoundExpression? Place, bool IsDeclaredObject)
+    {
+        public QualifiedType Type => Place?.Type ?? TypeCatalog.Instance.Builtin(BuiltinTypeKind.Void);
+        // A type fixes the alignment of a declared object only, a pointer handed to memcpy may be misaligned
+        public int KnownAlignment(TargetInfo target)
+            => IsDeclaredObject ? Math.Max(1, target.AlignOf(Type)) : 1;
+    }
+
+    /// <summary>Replaces a memcpy, memmove or memset of a small constant size with plain loads and stores</summary>
+    private bool TryExpandMemoryCall(BoundCallExpression call, GimpleValue callee, bool discardResult, out GimpleValue result)
+    {
+        result = null!;
+        MemoryRoutine routine = ClassifyMemoryRoutine(call, callee);
+        if (routine == MemoryRoutine.None || !IntegerConstantEvaluator.TryEvaluate(call.Arguments[2], _target, out long size) ||
+            size <= 0 || size > (_target.IsRegisterBytecode ? int.MaxValue : InlineMemoryLimit))
+        {
+            return false;
+        }
+
+        MemoryArgument destination = DescribeMemoryArgument(call.Arguments[0]);
+        if (routine == MemoryRoutine.Fill)
+            return TryExpandFill(call, destination, size, discardResult, out result);
+
+        MemoryArgument source = DescribeMemoryArgument(call.Arguments[1]);
+        QualifiedType loaded;
+        QualifiedType stored;
+        if (size is 1 or 2 or 4 or 8)
+        {
+            QualifiedType raw = UnsignedOfSize((int)size);
+            bool typedDestination = IsScalarOfSize(destination.Type, size);
+            bool typedSource = IsScalarOfSize(source.Type, size);
+            stored = typedDestination ? destination.Type : typedSource ? source.Type : raw;
+            loaded = typedSource ? source.Type : stored;
+            if (!CanAccessAs(destination, ref stored) || !CanAccessAs(source, ref loaded))
+                return false;
+        }
+        else
+        {
+            // The emitted copy interleaves its loads and stores, which an overlapping move does not allow
+            if (routine == MemoryRoutine.Move)
+                return false;
+            if (!TryGetBlockType(size, destination, source, out stored))
+                return false;
+            loaded = stored;
+        }
+
+        bool storesDirectly = destination.IsDeclaredObject && SameUnqualified(destination.Type, stored);
+        bool loadsDirectly = source.IsDeclaredObject && SameUnqualified(source.Type, loaded);
+        GimpleValue target = LowerMemoryArgument(destination, storesDirectly);
+        GimpleValue origin = LowerMemoryArgument(source, loadsDirectly);
+        GimpleValue value = loadsDirectly ? origin : RawAccess(origin, loaded, call.Syntax);
+        if (!GimpleTypes.IsAggregate(loaded))
+            value = Reinterpret(GimplifyValue(value), stored, call.Syntax);
+        EmitStore(storesDirectly ? (GimplePlace)target : RawAccess(target, stored, call.Syntax), value, call.Syntax);
+        result = MemoryCallResult(call, target, storesDirectly, discardResult);
+        return true;
+    }
+
+    private bool TryExpandFill(BoundCallExpression call, MemoryArgument destination, long size, bool discardResult, out GimpleValue result)
+    {
+        result = null!;
+        bool isConstant = IntegerConstantEvaluator.TryEvaluate(call.Arguments[1], _target, out long fill);
+        bool isZero = isConstant && (byte)fill == 0;
+        QualifiedType stored;
+        if (size is 1 or 2 or 4 or 8 && !(isZero && GimpleTypes.IsAggregate(destination.Type)))
+        {
+            stored = IsScalarOfSize(destination.Type, size) ? destination.Type : UnsignedOfSize((int)size);
+            if (size > _target.RegisterSize && !isConstant || !CanAccessAs(destination, ref stored))
+                return false;
+        }
+        else if (!isZero || !TryGetBlockType(size, destination, destination, out stored))
+        {
+            return false;
+        }
+
+        bool storesDirectly = destination.IsDeclaredObject && SameUnqualified(destination.Type, stored);
+        GimpleValue target = LowerMemoryArgument(destination, storesDirectly);
+        GimplePlace place = storesDirectly ? (GimplePlace)target : RawAccess(target, stored, call.Syntax);
+        if (isZero)
+        {
+            EmitZeroInitialize(place, call.Syntax);
+        }
+        else
+        {
+            QualifiedType raw = UnsignedOfSize((int)size);
+            const ulong everyByte = 0x0101010101010101;
+            ulong mask = ulong.MaxValue >> (64 - (int)size * 8);
+            GimpleValue pattern;
+            if (isConstant)
+            {
+                pattern = CreateStorageConstant((everyByte * (byte)fill) & mask, raw, call.Syntax);
+            }
+            else
+            {
+                pattern = EmitConvert(LowerExpression(call.Arguments[1]), _types.Builtin(BuiltinTypeKind.UnsignedChar), call.Syntax);
+                if (size > 1)
+                {
+                    pattern = EmitBinary(GimpleTreeCode.MultExpr, EmitConvert(pattern, raw, call.Syntax),
+                        CreateStorageConstant(everyByte & mask, raw, call.Syntax), raw, call.Syntax);
+                }
+            }
+            EmitStore(place, Reinterpret(pattern, stored, call.Syntax), call.Syntax);
+        }
+
+        result = MemoryCallResult(call, target, storesDirectly, discardResult);
+        return true;
+    }
+
+    // An external name is the library routine whoever defines it, C11 7.1.3 reserves it
+    private static MemoryRoutine ClassifyMemoryRoutine(BoundCallExpression call, GimpleValue callee)
+    {
+        if (callee is not GimpleSymbolValue symbol || symbol.Symbol is not FunctionSymbol function || function.StorageClass == StorageClass.Static ||
+            call.Arguments.Length != 3 || function.FunctionType is not FunctionType type || type.Parameters.Length != 3 ||
+            type.ReturnType.Type is not PointerType || type.Parameters[0].Type.Type is not PointerType ||
+            !GimpleTypes.IsIntegerLike(type.Parameters[2].Type))
+        {
+            return MemoryRoutine.None;
+        }
+
+        bool takesSource = type.Parameters[1].Type.Type is PointerType;
+        return function.Name switch
+        {
+            "memcpy" when takesSource => MemoryRoutine.Copy,
+            "memmove" when takesSource => MemoryRoutine.Move,
+            "memset" when GimpleTypes.IsIntegerLike(type.Parameters[1].Type) => MemoryRoutine.Fill,
+            _ => MemoryRoutine.None,
+        };
+    }
+
+    private static MemoryArgument DescribeMemoryArgument(BoundExpression pointer)
+    {
+        BoundExpression current = pointer;
+        while (true)
+        {
+            switch (current)
+            {
+                case BoundParenthesizedExpression parenthesized:
+                    current = parenthesized.Expression;
+                    continue;
+                case BoundCastExpression cast when cast.Type.Type is PointerType && cast.Expression.Type.Type is PointerType:
+                    current = cast.Expression;
+                    continue;
+                case BoundConversionExpression conversion when conversion.ConversionKind == BoundConversionKind.ArrayToPointer:
+                    return Describe(conversion.Expression);
+                case BoundConversionExpression conversion when conversion.ConversionKind != BoundConversionKind.Error &&
+                                                               conversion.Type.Type is PointerType && conversion.Expression.Type.Type is PointerType:
+                    current = conversion.Expression;
+                    continue;
+                case BoundUnaryExpression unary when unary.OperatorToken.Kind == SyntaxKind.AmpersandToken:
+                    return Describe(unary.Operand);
+                default:
+                    return new MemoryArgument(pointer, null, false);
+            }
+        }
+
+        MemoryArgument Describe(BoundExpression place)
+            => ArrayType.HasVariableSize(place.Type) || place.Type.Type is FunctionType || place.Type.IsError
+                ? new MemoryArgument(pointer, null, false)
+                : new MemoryArgument(pointer, place, IsDeclaredObject(place));
+    }
+
+    private static bool IsDeclaredObject(BoundExpression place)
+        => place switch
+        {
+            BoundParenthesizedExpression parenthesized => IsDeclaredObject(parenthesized.Expression),
+            BoundNameExpression name => name.Symbol is VariableSymbol or ParameterSymbol && !GimpleTypes.IsVolatileOrAtomic(name.Type),
+            BoundMemberAccessExpression member => member.Field is not null && member.OperatorToken.Kind == SyntaxKind.DotToken &&
+                !GimpleTypes.IsVolatileOrAtomic(member.Type) && IsDeclaredObject(member.Expression),
+            BoundElementAccessExpression element => element.Index is not null && !GimpleTypes.IsVolatileOrAtomic(element.Type) &&
+                StripArrayDecay(element.Expression) is BoundExpression array && array.Type.Type is ArrayType && IsDeclaredObject(array),
+            _ => false,
+        };
+
+    private static BoundExpression StripArrayDecay(BoundExpression expression)
+    {
+        expression = StripParentheses(expression);
+        return expression is BoundConversionExpression conversion && conversion.ConversionKind == BoundConversionKind.ArrayToPointer
+            ? StripParentheses(conversion.Expression)
+            : expression;
+    }
+
+    // A _Bool holds only zero and one, and long double keeps padding, so both move as raw bytes
+    private bool IsScalarOfSize(QualifiedType type, long size)
+        => type.Type switch
+        {
+            BuiltinType builtin => builtin.BuiltinKind is not (BuiltinTypeKind.Void or BuiltinTypeKind.Bool or BuiltinTypeKind.LongDouble) && _target.SizeOf(type) == size,
+            _ => type.Type.Kind is TypeKind.Enum or TypeKind.Pointer && _target.SizeOf(type) == size,
+        };
+
+    private bool CanAccessAs(MemoryArgument argument, ref QualifiedType type)
+    {
+        int size = _target.SizeOf(type);
+        if (argument.KnownAlignment(_target) >= size || argument.IsDeclaredObject && SameUnqualified(argument.Type, type))
+            return true;
+        if (!_target.SupportsMisalignedAccess)
+            return false;
+        // ARM32 lets a misaligned word through the integer registers but not through the floating ones
+        if (_target.Architecture == TargetArchitectureKind.Arm32 && GimpleTypes.IsFloating(type))
+            type = UnsignedOfSize(size);
+        return true;
+    }
+
+    /// <summary>Picks the type a block moves as unless a call is the better choice</summary>
+    private bool TryGetBlockType(long size, MemoryArgument destination, MemoryArgument source, out QualifiedType type)
+    {
+        int alignment = Math.Min(destination.KnownAlignment(_target), source.KnownAlignment(_target));
+        foreach (MemoryArgument argument in new[] { destination, source })
+        {
+            if (argument.Type.Type is TagType && GimpleTypes.IsAggregate(argument.Type) && _target.SizeOf(argument.Type) == size &&
+                UnpaddedSize(argument.Type) == size && (_target.SupportsMisalignedAccess || alignment >= _target.AlignOf(argument.Type)))
+            {
+                type = new QualifiedType(argument.Type.Type);
+                return true;
+            }
+        }
+
+        int element = 1;
+        while (element * 2 <= Math.Min(alignment, _target.RegisterSize) && size % (element * 2) == 0)
+            element *= 2;
+        type = new QualifiedType(_types.ArrayOf(UnsignedOfSize(element), size / element));
+        return _target.SupportsMisalignedAccess || (element == 1 ? size <= 4 : size / element <= 8);
+    }
+
+    // Copying members one by one drops padding, which a byte copy has to keep
+    private long UnpaddedSize(QualifiedType type)
+    {
+        if (type.Type is ArrayType array)
+            return array.Length is long length ? length * UnpaddedSize(array.ElementType) : 0;
+        if (type.Type is not TagType tag || !GimpleTypes.IsAggregate(type))
+            return GimpleTypes.IsVolatileOrAtomic(type) || type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.LongDouble ? 0 : _target.SizeOf(type);
+        if (tag.Symbol.TagKind != TagKind.Struct)
+            return 0;
+
+        long total = 0;
+        foreach (FieldSymbol field in tag.Symbol.Fields)
+        {
+            if (field.IsBitField)
+                return 0;
+            total += UnpaddedSize(field.Type);
+        }
+        return total;
+    }
+
+    private GimpleValue LowerMemoryArgument(MemoryArgument argument, bool asPlace)
+        => asPlace ? GimplifyReference(LowerPlace(argument.Place!)) : GimplifyValue(LowerExpression(argument.Pointer));
+
+    // A union member is the one access that may read an object of any type
+    private GimpleMemberAccessExpression RawAccess(GimpleValue pointer, QualifiedType type, SyntaxNode? syntax)
+    {
+        if (!_rawAccesses.TryGetValue(type.Type, out (FieldSymbol Field, QualifiedType Pointer) access))
+        {
+            var tag = new TagSymbol("<raw>", TagKind.Union, declaringSyntax: null);
+            var field = new FieldSymbol("value", new QualifiedType(type.Type), tag, ordinal: 0, declaringSyntax: null);
+            tag.TryDefineFields(ImmutableArray.Create(field));
+            access = (field, new QualifiedType(_types.PointerTo(new QualifiedType(new TagType(tag)))));
+            _rawAccesses.Add(type.Type, access);
+        }
+
+        return new GimpleMemberAccessExpression(GimplifyValue(EmitConvert(pointer, access.Pointer, syntax)), throughPointer: true, default,
+            access.Field, access.Field.Type, syntax);
+    }
+
+    /// <summary>Gives the bits of a scalar to another scalar type of the same size</summary>
+    private GimpleValue Reinterpret(GimpleValue value, QualifiedType type, SyntaxNode? syntax)
+    {
+        if (SameRepresentation(value.Type, type))
+            return value;
+        if (GimpleTypes.IsFloating(value.Type) == GimpleTypes.IsFloating(type))
+            return EmitConvert(value, new QualifiedType(type.Type), syntax);
+
+        QualifiedType raw = UnsignedOfSize(_target.SizeOf(type));
+        if (!GimpleTypes.IsFloating(value.Type) && !SameRepresentation(value.Type, raw))
+            value = EmitConvert(value, raw, syntax);
+        QualifiedType viewed = GimpleTypes.IsFloating(type) ? new QualifiedType(type.Type) : raw;
+        value = EmitUnary(GimpleTreeCode.ViewConvertExpr, value, viewed, syntax);
+        return SameRepresentation(viewed, type) ? value : EmitConvert(value, new QualifiedType(type.Type), syntax);
+    }
+
+    private GimpleValue MemoryCallResult(BoundCallExpression call, GimpleValue target, bool isPlace, bool discardResult)
+        => discardResult ? new GimpleConstantValue(null, call.Type, call.Syntax)
+            : isPlace ? AddressOf((GimplePlace)target, call.Type, call.Syntax)
+            : EmitConvert(target, call.Type, call.Syntax);
+
+    private QualifiedType UnsignedOfSize(int size)
+        => _types.Builtin(size switch
+        {
+            1 => BuiltinTypeKind.UnsignedChar,
+            2 => BuiltinTypeKind.UnsignedShort,
+            4 => BuiltinTypeKind.UnsignedInt,
+            _ => BuiltinTypeKind.UnsignedLongLong,
+        });
+
+    private static bool SameUnqualified(QualifiedType left, QualifiedType right)
+        => ReferenceEquals(left.Type, right.Type) ||
+           left.Type is TagType a && right.Type is TagType b && ReferenceEquals(a.Symbol, b.Symbol);
 
     // A direct callee stays a function declaration so the call site keeps its symbol
     private GimpleValue LowerCallCalleeExpression(BoundExpression expression)
@@ -2619,7 +3011,7 @@ internal sealed class Gimplifier
         var cleared = EmitBinary(
             GimpleTreeCode.BitAndExpr,
             unit,
-            CreateIntegerConstant(unchecked((long)keepMask), unitType, syntax),
+            CreateStorageConstant(keepMask, unitType, syntax),
             unitType,
             syntax);
         var narrowed = EmitBinary(
@@ -2653,10 +3045,15 @@ internal sealed class Gimplifier
     }
 
     private GimpleConstantValue CreateMaskConstant(int bitWidth, QualifiedType unitType, SyntaxNode? syntax)
-        => CreateIntegerConstant(unchecked((long)MaskBits(bitWidth)), unitType, syntax);
+        => CreateStorageConstant(MaskBits(bitWidth), unitType, syntax);
 
-    private static ulong MaskBits(int bitWidth)
-        => bitWidth >= 64 ? ulong.MaxValue : (1UL << bitWidth) - 1;
+    private GimpleConstantValue CreateStorageConstant(UInt128 bits, QualifiedType type, SyntaxNode? syntax)
+        => _target.SizeOf(type) == 16
+            ? new GimpleConstantValue(GimpleTypes.IsSigned(type, _target) ? (object)unchecked((Int128)bits) : bits, type, syntax)
+            : CreateIntegerConstant(unchecked((long)bits), type, syntax);
+
+    private static UInt128 MaskBits(int bitWidth)
+        => bitWidth >= 128 ? UInt128.MaxValue : ((UInt128)1 << bitWidth) - 1;
 
     private int StorageBits(QualifiedType type)
         => Math.Max(1, _target.SizeOf(type)) * 8;
@@ -3257,6 +3654,34 @@ internal sealed class Gimplifier
         return label;
     }
 
+    // An address names a block of its own that only the indirect goto enters, so no edge from that goto ever needs splitting
+    private GimpleConstantValue LowerLabelAddress(BoundLabelAddressExpression expression, QualifiedType type)
+    {
+        if (!_labelAddresses.TryGetValue(expression.Label, out GimpleLabel? landing))
+        {
+            landing = CreateGeneratedLabel(expression.Label.Name + "_address");
+            _labelAddresses.Add(expression.Label, landing);
+        }
+
+        return new GimpleConstantValue(new GimpleLabelAddress(landing, GetLabel(expression.Label), _currentFunction), type, expression.Syntax);
+    }
+
+    // Every indirect goto of a function shares one dispatch block, whose successors are the blocks of all label addresses
+    private void EmitIndirectGotoBlocks()
+    {
+        if (_indirectGotoLabel is null)
+            return;
+
+        ImmutableArray<KeyValuePair<LabelSymbol, GimpleLabel>> landings = _labelAddresses.ToImmutableArray();
+        StartBlock(_indirectGotoLabel);
+        Emit(new GimpleIndirectGotoStatement(_indirectGotoTarget!, landings.Select(static pair => pair.Value).ToImmutableArray()));
+        foreach ((LabelSymbol label, GimpleLabel landing) in landings)
+        {
+            StartBlock(landing);
+            Emit(new GimpleGotoStatement(GetLabel(label)));
+        }
+    }
+
     private GimpleLabel GetBreakTarget()
         => _breakTargets.Count != 0 ? _breakTargets.Peek() : CreateGeneratedLabel("invalid_break");
 
@@ -3294,7 +3719,7 @@ internal sealed class Gimplifier
                     {
                         var label = CreateGeneratedLabel("case");
                         caseLabels.Add(caseStatement, label);
-                        var value = IntegerConstantEvaluator.TryEvaluate(caseStatement.Expression, _target, out var constantValue)
+                        var value = IntegerConstantEvaluator.TryEvaluateConstant(caseStatement.Expression, _target, out object? constantValue)
                             ? new GimpleConstantValue(constantValue, caseStatement.Expression.Type, caseStatement.Expression.Syntax)
                             : new GimpleConstantValue(null, caseStatement.Expression.Type, caseStatement.Expression.Syntax);
 
@@ -3355,7 +3780,7 @@ internal sealed class Gimplifier
         {
             case LiteralExpressionSyntax literal:
                 return IntegerConstantEvaluator.TryConvertConstantToLong(literal.LiteralToken.Value, out value) ||
-                       TryParseIntegerLiteral(literal.LiteralToken.Text, out value);
+                       SyntaxFacts.TryParseIntegerLiteral(literal.LiteralToken.Text, out value);
 
             case ParenthesizedExpressionSyntax parenthesized:
                 return TryEvaluateIntegerConstantExpression(parenthesized.Expression, out value);
@@ -3546,70 +3971,6 @@ internal sealed class Gimplifier
         return conditionValue != 0
             ? TryEvaluateIntegerConstantExpression(whenTrue, out value)
             : TryEvaluateIntegerConstantExpression(whenFalse, out value);
-    }
-
-    /// <summary>Parses decimal, hexadecimal, or octal integer spelling into a signed value</summary>
-    private static bool TryParseIntegerLiteral(string text, out long value)
-    {
-        value = 0;
-
-        if (string.IsNullOrWhiteSpace(text))
-            return false;
-
-        var trimmed = text.Trim().Replace("'", string.Empty);
-        trimmed = trimmed.TrimEnd('u', 'U', 'l', 'L');
-
-        try
-        {
-            if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            {
-                return long.TryParse(
-                    trimmed.Substring(2),
-                    NumberStyles.AllowHexSpecifier,
-                    CultureInfo.InvariantCulture,
-                    out value);
-            }
-
-            if (trimmed.Length > 1 && trimmed[0] == '0')
-                return TryParseOctalIntegerLiteral(trimmed, out value);
-
-            if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
-                return true;
-
-            // A literal above long.MaxValue is still valid while it fits unsigned long long
-            if (ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var unsignedValue))
-            {
-                value = unchecked((long)unsignedValue);
-                return true;
-            }
-
-            return false;
-        }
-        catch (OverflowException)
-        {
-            value = 0;
-            return false;
-        }
-    }
-
-    private static bool TryParseOctalIntegerLiteral(string text, out long value)
-    {
-        value = 0;
-        ulong result = 0;
-
-        foreach (var ch in text)
-        {
-            if (ch < '0' || ch > '7')
-                return false;
-
-            checked
-            {
-                result = result * 8 + (ulong)(ch - '0');
-            }
-        }
-
-        value = unchecked((long)result);
-        return true;
     }
 
     private static GimpleConversionKind ToGimpleConversionKind(BoundConversionKind kind)

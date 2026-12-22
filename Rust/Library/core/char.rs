@@ -53,6 +53,30 @@ impl char {
         if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
     }
 
+    pub fn encode_utf8(self, dst: &mut [u8]) -> &mut str {
+        let code = self as u32;
+        let len = self.len_utf8();
+        match len {
+            1 => dst[0] = code as u8,
+            2 => {
+                dst[0] = (code >> 6 & 0x1F) as u8 | 0xC0;
+                dst[1] = (code & 0x3F) as u8 | 0x80;
+            }
+            3 => {
+                dst[0] = (code >> 12 & 0x0F) as u8 | 0xE0;
+                dst[1] = (code >> 6 & 0x3F) as u8 | 0x80;
+                dst[2] = (code & 0x3F) as u8 | 0x80;
+            }
+            _ => {
+                dst[0] = (code >> 18 & 0x07) as u8 | 0xF0;
+                dst[1] = (code >> 12 & 0x3F) as u8 | 0x80;
+                dst[2] = (code >> 6 & 0x3F) as u8 | 0x80;
+                dst[3] = (code & 0x3F) as u8 | 0x80;
+            }
+        }
+        unsafe { crate::str::from_utf8_unchecked_mut(&mut dst[..len]) }
+    }
+
     pub const fn len_utf16(self) -> usize {
         if (self as u32) < 0x10000 { 1 } else { 2 }
     }

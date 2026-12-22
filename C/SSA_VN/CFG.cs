@@ -15,6 +15,7 @@ public enum ControlFlowEdgeKind : byte
     ConditionalFalse,
     SwitchCase,
     SwitchDefault,
+    IndirectGoto,
     Return,
     ImplicitExit,
 }
@@ -268,6 +269,11 @@ public sealed class ControlFlowFunction
                             AddLabelEdge(block, @case.Target, ControlFlowEdgeKind.SwitchCase, @switch, @case.Value);
 
                         AddLabelEdge(block, @switch.DefaultLabel, ControlFlowEdgeKind.SwitchDefault, @switch, switchValue: null);
+                        break;
+
+                    case GimpleIndirectGotoStatement indirectGoto:
+                        foreach (GimpleLabel label in indirectGoto.Targets)
+                            AddLabelEdge(block, label, ControlFlowEdgeKind.IndirectGoto, indirectGoto, switchValue: null);
                         break;
 
                     case GimpleReturnStatement @return:

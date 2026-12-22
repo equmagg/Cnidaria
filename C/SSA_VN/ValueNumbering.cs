@@ -1813,6 +1813,7 @@ internal static class GimpleMemoryEffects
             GimpleCondStatement cond => HasOrderedRead(cond.Lhs) || HasOrderedRead(cond.Rhs),
             GimpleReturnStatement { Expression: not null } ret => HasOrderedRead(ret.Expression),
             GimpleSwitchStatement sw => HasOrderedRead(sw.Expression),
+            GimpleIndirectGotoStatement indirectGoto => HasOrderedRead(indirectGoto.Target),
             _ => false,
         };
 

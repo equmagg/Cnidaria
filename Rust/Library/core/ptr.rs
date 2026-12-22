@@ -14,6 +14,12 @@ pub unsafe fn write<T>(dst: *mut T, src: T) {
     unsafe { crate::intrinsics::write_via_move(dst, src) }
 }
 
+// Every instance is the compiler's drop glue for T
+#[lang = "drop_in_place"]
+pub unsafe fn drop_in_place<T: ?Sized>(to_drop: *mut T) {
+    unsafe { drop_in_place(to_drop) }
+}
+
 pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
     unsafe {
         let a = read(x);
@@ -22,10 +28,32 @@ pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
     }
 }
 
+pub unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize) {
+    if dst as usize <= src as usize {
+        unsafe { copy_nonoverlapping(src, dst, count) };
+        return;
+    }
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        unsafe { write(dst.add(i), read(src.add(i))) };
+    }
+}
+
 pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {
     let mut i = 0;
     while i < count {
         unsafe { write(dst.add(i), read(src.add(i))) };
+        i += 1;
+    }
+}
+
+pub unsafe fn write_bytes<T>(dst: *mut T, val: u8, count: usize) {
+    let bytes = dst.cast::<u8>();
+    let total = count * crate::mem::size_of::<T>();
+    let mut i = 0;
+    while i < total {
+        unsafe { write(bytes.add(i), val) };
         i += 1;
     }
 }

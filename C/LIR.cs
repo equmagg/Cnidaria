@@ -94,6 +94,8 @@ public enum LirInstructionKind : ushort
     Unreachable,
     ReturnBuffer,
     Vector,
+    // Operand 0 is the address, each further operand a label the jump may land on
+    IndirectJump,
 }
 
 public enum LirProblemKind : byte
@@ -179,9 +181,25 @@ public sealed class LirModule
             }
         }
 
+        var dataLabelAddresses = new Dictionary<FunctionSymbol, ImmutableArray<GimpleLabelAddress>.Builder>();
+        foreach (LirGlobal global in globals)
+        {
+            if (global.Initializer is null)
+                continue;
+            foreach (GimpleLabelAddress address in GimpleLabelAddress.In(global.Initializer))
+            {
+                if (address.Function is null)
+                    continue;
+                if (!dataLabelAddresses.TryGetValue(address.Function, out ImmutableArray<GimpleLabelAddress>.Builder? builder))
+                    dataLabelAddresses.Add(address.Function, builder = ImmutableArray.CreateBuilder<GimpleLabelAddress>());
+                builder.Add(address);
+            }
+        }
+
         foreach (var function in gimple.Functions)
         {
-            var lowered = LirFunctionBuilder.Lower(function, options, gimple.SemanticModel.Compilation.Options.Target);
+            ImmutableArray<GimpleLabelAddress> labelAddresses = function.Symbol is not null && dataLabelAddresses.TryGetValue(function.Symbol, out ImmutableArray<GimpleLabelAddress>.Builder? addresses) ? addresses.ToImmutable() : default;
+            LirFunctionBuilder.LoweredLirFunction lowered = LirFunctionBuilder.Lower(function, options, gimple.SemanticModel.Compilation.Options.Target, labelAddresses);
             functions.Add(lowered.Function);
             problems.AddRange(lowered.Problems);
         }
@@ -222,6 +240,8 @@ public sealed class LirFunction
     public ImmutableArray<LirBlock> Blocks { get; }
     /// <summary>Index of the first of the blocks that cannot return, which go behind the epilogue</summary>
     public int ColdBlockStart { get; }
+    /// <summary>The block each label address of the function names, from its code and from static initializers alike</summary>
+    public ImmutableArray<LirLabelSymbol> LabelAddresses { get; }
     public ImmutableArray<LirProblem> Problems { get; }
 
     internal LirFunction(
@@ -231,6 +251,7 @@ public sealed class LirFunction
         ImmutableArray<LirStackSlot> stackSlots,
         ImmutableArray<LirBlock> blocks,
         int coldBlockStart,
+        ImmutableArray<LirLabelSymbol> labelAddresses,
         ImmutableArray<LirProblem> problems)
     {
         GimpleFunctionAnnotations = gimpleFunction ?? throw new ArgumentNullException(nameof(gimpleFunction));
@@ -239,11 +260,29 @@ public sealed class LirFunction
         StackSlots = stackSlots.IsDefault ? ImmutableArray<LirStackSlot>.Empty : stackSlots;
         Blocks = blocks.IsDefault ? ImmutableArray<LirBlock>.Empty : blocks;
         ColdBlockStart = coldBlockStart;
+        LabelAddresses = labelAddresses.IsDefault ? ImmutableArray<LirLabelSymbol>.Empty : labelAddresses;
         Problems = problems.IsDefault ? ImmutableArray<LirProblem>.Empty : problems;
     }
 
     public override string ToString()
         => LirPrinter.Print(this);
+}
+
+/// <summary>The address of the block a label address names, which stands as a symbol wherever a function address may</summary>
+/// <remarks>Label is the landing label of the address, the key static initializers name it by</remarks>
+public sealed class LirLabelSymbol : Symbol
+{
+    public override SymbolKind Kind => SymbolKind.Label;
+    public override string Name { get; }
+    public GimpleLabel Label { get; }
+    public LirBlock Block { get; }
+
+    internal LirLabelSymbol(GimpleLabel label, LirBlock block)
+    {
+        Label = label;
+        Block = block;
+        Name = "&&" + label.Name;
+    }
 }
 
 public sealed class LirBlock
@@ -557,31 +596,67 @@ public readonly struct LirSwitchCase
 /// <summary>Divisors and multipliers that an integer operation can be reduced to shifts for</summary>
 public static class LirStrengthReduction
 {
-    /// <summary>Reports a constant of 2^k, or of -2^k in a signed type, at the width of a four or eight byte integer type</summary>
+    /// <summary>Reports a constant of 2^k, or of -2^k in a signed type, at the width of a four, eight or sixteen byte integer type</summary>
     public static bool TryGetPowerOfTwo(LirOperand constant, QualifiedType type, TargetInfo target, out int shift, out bool negative)
     {
         shift = 0;
         negative = false;
-        if (type.Type.Kind is not (TypeKind.Builtin or TypeKind.Enum) || IsFloating(type) || target.SizeOf(type) is not (4 or 8))
-            return false;
-
-        int bits = target.SizeOf(type) * 8;
-        bool isSigned = IsSignedInteger(type);
-        if (!TryGetIntegerConstant(constant, bits, isSigned, out long value))
-            return false;
-
-        ulong magnitude = MaskBits(unchecked((ulong)value), bits);
-        if (isSigned && value < 0)
+        if (type.Type.Kind is not (TypeKind.Builtin or TypeKind.Enum) || IsFloating(type) || target.SizeOf(type) is not (4 or 8 or 16) ||
+            constant.Kind != LirOperandKind.Immediate || constant.Immediate is string || IsFloating(constant.Type))
         {
-            magnitude = MaskBits(unchecked(0UL - magnitude), bits);
-            negative = true;
+            return false;
         }
 
-        if (magnitude == 0 || (magnitude & (magnitude - 1)) != 0)
+        int bits = target.SizeOf(type) * 8;
+        UInt128 magnitude = GetMagnitude(constant, bits, IsSignedInteger(type), out negative);
+        if (!UInt128.IsPow2(magnitude))
             return false;
-        shift = CountTrailingZeros(magnitude);
+        shift = (int)UInt128.TrailingZeroCount(magnitude);
         // A divisor or factor of one is an identity the folder already handles
         return shift >= 1;
+    }
+
+    private static UInt128 GetMagnitude(LirOperand constant, int bits, bool isSigned, out bool negative)
+    {
+        UInt128 mask = UInt128.MaxValue >> (128 - bits);
+        UInt128 value = IntegerConstantEvaluator.Bits128(constant.Immediate) & mask;
+        negative = isSigned && value >> (bits - 1) != 0;
+        return negative ? unchecked(UInt128.Zero - value) & mask : value;
+    }
+
+    /// <summary>A 128-bit divisor of Odd * 2^Shift, where 2^ChunkBits leaves a remainder of one modulo Odd</summary>
+    public readonly record struct WideDivisor(ulong Odd, int Shift, int ChunkBits, UInt128 Inverse, bool IsNegative);
+
+    /// <summary>Reports a divisor whose remainder follows from the sum of the dividend's chunks, which has to fit in one word</summary>
+    public static bool TryGetWideDivisor(LirOperand constant, out WideDivisor divisor)
+    {
+        divisor = default;
+        if (constant.Kind != LirOperandKind.Immediate || constant.Immediate is string || IsFloating(constant.Type))
+            return false;
+        UInt128 magnitude = GetMagnitude(constant, bits: 128, IsSignedInteger(constant.Type), out bool negative);
+        if (magnitude <= 1 || magnitude > long.MaxValue || UInt128.IsPow2(magnitude))
+            return false;
+
+        int shift = (int)UInt128.TrailingZeroCount(magnitude);
+        ulong odd = (ulong)(magnitude >> shift);
+        int chunkBits = 0;
+        ulong residue = 1;
+        for (int bits = 1; bits <= 64; bits++)
+        {
+            residue = residue * 2 % odd;
+            // Three chunks of 63 bits can overflow a word, while two of 64 leave a single carry
+            if (residue == 1 && bits != 63)
+                chunkBits = bits;
+        }
+        if (chunkBits == 0)
+            return false;
+
+        // An odd number inverts itself modulo 8, and each step doubles the number of correct bits
+        UInt128 inverse = odd;
+        for (int bits = 3; bits < 128; bits *= 2)
+            inverse = unchecked(inverse * (2 - odd * inverse));
+        divisor = new WideDivisor(odd, shift, chunkBits, inverse, negative);
+        return true;
     }
 
     /// <summary>Reports a constant multiplier of any value, normalized to the operation's width</summary>
@@ -642,11 +717,19 @@ public static class LirStrengthReduction
         if (!(first.Operator == "/" && second.Operator == "%") &&
             !(first.Operator == "%" && second.Operator == "/"))
             return false;
-        if (first.Operands.Length != 2 || second.Operands.Length != 2)
-            return false;
-        return SameDivisionOperand(first.Operands[0], second.Operands[0]) &&
-            SameDivisionOperand(first.Operands[1], second.Operands[1]);
+        return SameOperands(first, second);
     }
+
+    /// <summary>Reports whether these two neighbours are the high and the low half of one product</summary>
+    public static bool IsWideningMultiplyPair(LirInstruction first, LirInstruction second)
+        => first.Kind == LirInstructionKind.Binary && second.Kind == LirInstructionKind.Binary &&
+           first.Operator == "h*" && second.Operator == "*" &&
+           first.Result is not null && second.Result is not null && SameOperands(first, second);
+
+    private static bool SameOperands(LirInstruction first, LirInstruction second)
+        => first.Operands.Length == 2 && second.Operands.Length == 2 &&
+           SameDivisionOperand(first.Operands[0], second.Operands[0]) &&
+           SameDivisionOperand(first.Operands[1], second.Operands[1]);
 
     private static bool SameDivisionOperand(LirOperand left, LirOperand right)
     {
@@ -865,7 +948,7 @@ public static class LirStrengthReduction
         if (type.Type is EnumType)
             return true;
         return type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.SignedChar or BuiltinTypeKind.Short
-            or BuiltinTypeKind.Int or BuiltinTypeKind.Long or BuiltinTypeKind.LongLong;
+            or BuiltinTypeKind.Int or BuiltinTypeKind.Long or BuiltinTypeKind.LongLong or BuiltinTypeKind.Int128;
     }
 
     private static bool IsFloating(QualifiedType type)
@@ -1109,7 +1192,8 @@ public sealed class LirInstruction
     public GimpleValue? SourceValue { get; }
     public GimpleStatementAnnotations? SourceInstruction { get; }
     public ValueNumber? ValueNumber { get; }
-    public bool IsTerminator => Kind is LirInstructionKind.Jump or LirInstructionKind.Branch or LirInstructionKind.Switch or LirInstructionKind.Return or LirInstructionKind.Unreachable ||
+    public bool IsTerminator => Kind is LirInstructionKind.Jump or LirInstructionKind.Branch or LirInstructionKind.Switch or LirInstructionKind.IndirectJump or
+        LirInstructionKind.Return or LirInstructionKind.Unreachable ||
         IsTailCall || (Kind == LirInstructionKind.InlineAssembly && SourceStatement is GimpleAsmStatement { IsGoto: true });
     public bool IsTailCall => Kind == LirInstructionKind.Call && Operator == TailCall;
 
@@ -1281,6 +1365,8 @@ internal static class SoftFloat
         switch (statement)
         {
             case GimpleAssignStatement assign when assign.RhsClass is GimpleRhsClass.Unary or GimpleRhsClass.Binary:
+                if (WideInteger.Routine(target, assign.Subcode, assign.Operands[0].Type, assign.Lhs.Type) is string wideRoutine)
+                    names.Add(wideRoutine);
                 AddFormat(target, assign.Lhs.Type, names);
                 foreach (GimpleValue operand in assign.Operands)
                     AddFormat(target, operand.Type, names);
@@ -1348,6 +1434,47 @@ internal static class SoftFloat
             : 0;
 }
 
+internal static class WideInteger
+{
+    public static string? Routine(TargetInfo target, GimpleTreeCode code, QualifiedType source, QualifiedType destination)
+    {
+        bool wideSource = GimpleTypes.IsIntegerLike(source) && target.SizeOf(source) == 16;
+        bool wideDestination = GimpleTypes.IsIntegerLike(destination) && target.SizeOf(destination) == 16;
+        if (code != GimpleTreeCode.ViewConvertExpr && GimpleOperators.IsConversion(code))
+        {
+            if (wideSource && GimpleTypes.IsFloating(destination))
+                return "__float" + (GimpleTypes.IsSigned(source, target) ? "" : "un") + "ti" + (target.SizeOf(destination) == 4 ? "sf" : "df");
+            if (wideDestination && GimpleTypes.IsFloating(source))
+                return "__fix" + (GimpleTypes.IsSigned(destination, target) ? "" : "uns") + (target.SizeOf(source) == 4 ? "sf" : "df") + "ti";
+        }
+        if (!wideSource || !wideDestination)
+            return null;
+        bool signed = GimpleTypes.IsSigned(source, target);
+        return code switch
+        {
+            GimpleTreeCode.MultExpr or GimpleTreeCode.LshiftExpr or GimpleTreeCode.RshiftExpr when HasNativeWords(target) => null,
+            GimpleTreeCode.MultExpr => "__multi3",
+            GimpleTreeCode.TruncDivExpr or GimpleTreeCode.ExactDivExpr => signed ? "__divti3" : "__udivti3",
+            GimpleTreeCode.TruncModExpr => signed ? "__modti3" : "__umodti3",
+            GimpleTreeCode.LshiftExpr => "__ashlti3",
+            GimpleTreeCode.RshiftExpr => signed ? "__ashrti3" : "__lshrti3",
+            _ => null,
+        };
+    }
+
+    /// <summary>Reports whether an operation that has a routine is better expanded because of its constant operand</summary>
+    public static bool ExpandsConstant(TargetInfo target, GimpleTreeCode code, LirOperand right)
+        => code switch
+        {
+            GimpleTreeCode.LshiftExpr or GimpleTreeCode.RshiftExpr => right.Kind == LirOperandKind.Immediate && right.Immediate is not string,
+            GimpleTreeCode.TruncDivExpr or GimpleTreeCode.TruncModExpr => HasNativeWords(target) && LirStrengthReduction.TryGetWideDivisor(right, out _),
+            _ => false,
+        };
+
+    internal static bool HasNativeWords(TargetInfo target)
+        => target.RegisterSize == 8 && (target.IsX86 || target.IsArm || target.IsRiscV);
+}
+
 internal sealed class LirFunctionBuilder
 {
     private const int MaxRotatedLoopHeaderInstructions = 8;
@@ -1397,6 +1524,7 @@ internal sealed class LirFunctionBuilder
     private readonly LirOptions _options;
     private readonly TargetInfo _target;
     private readonly bool _splitsWideIntegers;
+    private int _wordBytes = 4;
     private readonly Dictionary<LirVirtualRegister, (LirVirtualRegister Low, LirVirtualRegister High)> _wordPairs = new();
     private readonly Dictionary<LirVirtualRegister, LirStackSlot> _wordPairSlots = new();
     private readonly List<LirVirtualRegister> _registers = new();
@@ -1431,19 +1559,64 @@ internal sealed class LirFunctionBuilder
     private bool _selectPlansSealed;
     private int _coldBlockStart;
 
-    private LirFunctionBuilder(GimpleFunctionAnnotations function, LirOptions options, TargetInfo target)
+    private readonly Dictionary<GimpleLabel, LirLabelSymbol> _labelSymbols = new();
+    private readonly ImmutableArray<GimpleLabelAddress> _dataLabelAddresses;
+
+    private LirFunctionBuilder(GimpleFunctionAnnotations function, LirOptions options, TargetInfo target, ImmutableArray<GimpleLabelAddress> dataLabelAddresses)
     {
         _function = function ?? throw new ArgumentNullException(nameof(function));
         _controlFlowFunction = function.ControlFlowFunction;
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _target = target;
         _splitsWideIntegers = target.Architecture is TargetArchitectureKind.I386 or TargetArchitectureKind.Arm32 or TargetArchitectureKind.RiscV32;
+        _dataLabelAddresses = dataLabelAddresses.IsDefault ? ImmutableArray<GimpleLabelAddress>.Empty : dataLabelAddresses;
     }
 
-    public static LoweredLirFunction Lower(GimpleFunctionAnnotations function, LirOptions options, TargetInfo? target)
+    public static LoweredLirFunction Lower(GimpleFunctionAnnotations function, LirOptions options, TargetInfo? target,
+        ImmutableArray<GimpleLabelAddress> dataLabelAddresses = default)
     {
-        var builder = new LirFunctionBuilder(function, options, target ?? TargetInfo.Default);
+        var builder = new LirFunctionBuilder(function, options, target ?? TargetInfo.Default, dataLabelAddresses);
         return builder.Lower();
+    }
+
+    // An address whose landing block was never reached names the labelled block, and failing that the entry, as nothing jumps to it
+    private LirLabelSymbol GetLabelSymbol(GimpleLabelAddress address)
+    {
+        if (_labelSymbols.TryGetValue(address.Label, out LirLabelSymbol? symbol))
+            return symbol;
+
+        LirBlock? block = null;
+        foreach (GimpleLabel label in new[] { address.Label, address.Body })
+        {
+            if (block is null && _controlFlowFunction.TryGetBlock(label, out ControlFlowBlock? target) && target is not null)
+                _blocksByControlFlowBlock.TryGetValue(target, out block);
+        }
+
+        symbol = new LirLabelSymbol(address.Label, block ?? GetBaseBlock(_controlFlowFunction.Entry));
+        _labelSymbols.Add(address.Label, symbol);
+        return symbol;
+    }
+
+    private LirOperand ConstantOperand(GimpleConstantValue constant)
+        => constant.Value is GimpleLabelAddress address
+            ? LirOperand.ForSymbol(GetLabelSymbol(address), constant.Type)
+            : LirOperand.ImmediateValue(constant.Value, constant.Type);
+
+    // Each edge of the jump lands on a block only it enters, so no phi copy ever has to sit on one of them
+    private void TranslateIndirectGoto(LirBlock block, GimpleStatementAnnotations instruction, GimpleIndirectGotoStatement indirectGoto)
+    {
+        ImmutableArray<LirOperand>.Builder operands = ImmutableArray.CreateBuilder<LirOperand>(indirectGoto.Targets.Length + 1);
+        operands.Add(TryGetExpression(instruction, 0, out GimpleOperandInfo expression) ? EmitValue(block, expression) : EmitValue(block, indirectGoto.Target));
+        foreach (ControlFlowBlock successor in instruction.Block.UniqueSuccessors)
+        {
+            if (_edgeSplitBlocks.ContainsKey((instruction.Block, successor)))
+                throw new InvalidOperationException($"The indirect goto edge to '{successor}' needs copies, which only a block of its own could hold.");
+            operands.Add(LirOperand.ForLabel(GetBaseBlock(successor)));
+        }
+
+        Emit(block, LirInstructionKind.IndirectJump, null, operands.ToImmutable(), address: null, op: string.Empty, conversionKind: null, callSignature: null,
+            parallelCopies: default, switchCases: default, target: null, trueTarget: null, falseTarget: null, sourceStatement: indirectGoto,
+            sourceValue: indirectGoto.Target, sourceInstruction: instruction, valueNumber: null);
     }
 
     private LoweredLirFunction Lower()
@@ -1468,6 +1641,9 @@ internal sealed class LirFunctionBuilder
             ? entryBlock
             : _blocks.First();
 
+        foreach (GimpleLabelAddress address in _dataLabelAddresses)
+            _ = GetLabelSymbol(address);
+
         var function = new LirFunction(
             _function,
             entry,
@@ -1475,6 +1651,7 @@ internal sealed class LirFunctionBuilder
             _stackSlots.ToImmutableArray(),
             _blocks.ToImmutableArray(),
             _coldBlockStart,
+            _labelSymbols.Values.ToImmutableArray(),
             _problems.ToImmutableArray());
 
         return new LoweredLirFunction(function, _problems.ToImmutableArray());
@@ -2952,6 +3129,10 @@ internal sealed class LirFunctionBuilder
                 TranslateSwitch(block, instruction, switchStatement);
                 break;
 
+            case GimpleIndirectGotoStatement indirectGoto:
+                TranslateIndirectGoto(block, instruction, indirectGoto);
+                break;
+
             case GimpleReturnStatement returnStatement:
                 TranslateReturn(block, instruction, returnStatement);
                 break;
@@ -3086,6 +3267,11 @@ internal sealed class LirFunctionBuilder
 
         var result = GetResultRegister(assign.Lhs.Type, GetDefinitionValueNumber(instruction), destination);
 
+        if (WideInteger.Routine(_target, assign.Subcode, operand.Type, result.Type) is string wideRoutine)
+        {
+            EmitSoftFloatCall(block, instruction, wideRoutine, result.Type, result, GetDefinitionValueNumber(instruction), (operand, operand.Type));
+            return LirOperand.ForRegister(result);
+        }
         if (assign.Subcode != GimpleTreeCode.ViewConvertExpr && SoftFloat.NeedsRoutine(_target, assign.Operands[0].Type, assign.Lhs.Type) &&
             TryEmitSoftFloatUnary(block, instruction, assign, operand, result))
         {
@@ -3139,13 +3325,20 @@ internal sealed class LirFunctionBuilder
         LirVirtualRegister result, ValueNumber? valueNumber)
     {
         var assign = (GimpleAssignStatement)instruction.Statement;
+        if (TryEmitPowerOfTwoArithmetic(block, instruction, code, assign.Operands[0].Type, left, right, result, valueNumber))
+            return;
+        if (WideInteger.Routine(_target, code, left.Type, result.Type) is string wideRoutine && !WideInteger.ExpandsConstant(_target, code, right))
+        {
+            if (code is GimpleTreeCode.LshiftExpr or GimpleTreeCode.RshiftExpr)
+                right = EmitSoftFloatStep(block, instruction, LirInstructionKind.Convert, GimpleTreeCode.NopExpr, new QualifiedType(TypeCatalog.Instance.Int), null, null, right);
+            EmitSoftFloatCall(block, instruction, wideRoutine, result.Type, result, valueNumber, (left, left.Type), (right, right.Type));
+            return;
+        }
         if (SoftFloat.Involves(_target, assign.Operands[0].Type, assign.Operands[1].Type) &&
             TryEmitSoftFloatBinary(block, instruction, code, assign.Operands[0].Type, left, right, result, valueNumber))
         {
             return;
         }
-        if (TryEmitPowerOfTwoArithmetic(block, instruction, code, assign.Operands[0].Type, left, right, result, valueNumber))
-            return;
 
         Emit(block, LirInstructionKind.Binary, result, ImmutableArray.Create(left, right), address: null,
             op: GimpleOperators.Spelling(code), conversionKind: null, callSignature: null, parallelCopies: default,
@@ -3174,20 +3367,20 @@ internal sealed class LirFunctionBuilder
             if (code == GimpleTreeCode.MultExpr && negative)
                 return false;
             GimpleTreeCode reduced = code == GimpleTreeCode.MultExpr ? GimpleTreeCode.LshiftExpr : remainder ? GimpleTreeCode.BitAndExpr : GimpleTreeCode.RshiftExpr;
-            LirOperand operand = remainder ? LirOperand.ImmediateValue(unchecked((long)((1UL << shift) - 1)), type) : shiftCount;
+            LirOperand operand = remainder ? Mask((Int128.One << shift) - 1) : shiftCount;
             EmitSoftFloatStep(block, instruction, LirInstructionKind.Binary, reduced, type, result, valueNumber, left, operand);
             return true;
         }
 
-        // A signed quotient or remainder takes one bytecode dispatch as a division and four as shifts
-        if (_target.IsRegisterBytecode)
+        // A signed quotient or remainder takes one bytecode dispatch as a division and four as shifts, but a wide one is a call
+        if (_target.IsRegisterBytecode && _target.SizeOf(type) <= 8)
             return false;
 
         LirOperand biased = exact ? left : EmitSignedDivisionBias(block, instruction, type, left, shift);
         if (remainder)
         {
             LirOperand truncated = EmitSoftFloatStep(block, instruction, LirInstructionKind.Binary, GimpleTreeCode.BitAndExpr, type, null, null,
-                biased, LirOperand.ImmediateValue(unchecked(-(1L << shift)), type));
+                biased, Mask(-(Int128.One << shift)));
             EmitSoftFloatStep(block, instruction, LirInstructionKind.Binary, GimpleTreeCode.MinusExpr, type, result, valueNumber, left, truncated);
             return true;
         }
@@ -3202,6 +3395,9 @@ internal sealed class LirFunctionBuilder
         EmitSoftFloatStep(block, instruction, LirInstructionKind.Binary, GimpleTreeCode.MinusExpr, type, result, valueNumber,
             LirOperand.ImmediateValue(0L, type), quotient);
         return true;
+
+        LirOperand Mask(Int128 bits)
+            => LirOperand.ImmediateValue(_target.SizeOf(type) == 16 ? (object)bits : unchecked((long)bits), type);
     }
 
     private LirOperand EmitSignedDivisionBias(LirBlock block, GimpleStatementAnnotations instruction, QualifiedType type, LirOperand dividend, int shift)
@@ -3364,7 +3560,7 @@ internal sealed class LirFunctionBuilder
         var (quotient, quotientSource) = quotientFirst ? (result, instruction) : (partnerResult, partner);
         var (remainder, remainderSource) = quotientFirst ? (partnerResult, partner) : (result, instruction);
         EmitBinary(block, quotientSource, GimpleTreeCode.TruncDivExpr, left, right, quotient, GetDefinitionValueNumber(quotientSource));
-        if (TargetRegisterInfo.IsX86(_target))
+        if (TargetRegisterInfo.IsX86(_target) && _target.SizeOf(left.Type) <= 8)
         {
             EmitBinary(block, remainderSource, GimpleTreeCode.TruncModExpr, left, right, remainder, GetDefinitionValueNumber(remainderSource));
             return;
@@ -3440,7 +3636,7 @@ internal sealed class LirFunctionBuilder
             assign.Subcode is not (GimpleTreeCode.TruncDivExpr or GimpleTreeCode.TruncModExpr) ||
             GetPrimaryDefinition(instruction) is not { } definition || !IsGimpleNameUsed(definition.Name) ||
             instruction.Operands.Length != 2 || instruction.Operands[0].Name is not { } dividend ||
-            !GimpleTypes.IsIntegerLike(assign.Lhs.Type) || _target.SizeOf(assign.Lhs.Type) > _target.RegisterSize)
+            !GimpleTypes.IsIntegerLike(assign.Lhs.Type) || _target.SizeOf(assign.Lhs.Type) > _target.RegisterSize && !WideInteger.HasNativeWords(_target))
             return false;
 
         var divisor = instruction.Operands[1];
@@ -3449,10 +3645,11 @@ internal sealed class LirFunctionBuilder
             key = (dividend, name);
             return true;
         }
-        if (divisor.Original is not GimpleConstantValue constant || !ScalarEvolution.TryGetInteger(constant.Value, out var value))
+        if (divisor.Original is not GimpleConstantValue constant || constant.Value is string)
             return false;
-        var magnitude = value < 0 ? unchecked(0UL - (ulong)value) : (ulong)value;
-        if ((magnitude & (magnitude - 1)) == 0)
+        UInt128 value = IntegerConstantEvaluator.Bits128(constant.Value);
+        UInt128 magnitude = unchecked((Int128)value) < 0 ? unchecked(UInt128.Zero - value) : value;
+        if (magnitude == 0 || UInt128.IsPow2(magnitude))
             return false;
         key = (dividend, value);
         return true;
@@ -4520,6 +4717,7 @@ internal sealed class LirFunctionBuilder
             1 => BuiltinTypeKind.UnsignedChar,
             2 => BuiltinTypeKind.UnsignedShort,
             4 => BuiltinTypeKind.UnsignedInt,
+            16 => BuiltinTypeKind.UnsignedInt128,
             _ => BuiltinTypeKind.UnsignedLongLong,
         });
 
@@ -4777,7 +4975,7 @@ internal sealed class LirFunctionBuilder
                 return EmitLoad(block, EmitAddress(block, temporary), temporary.Type, value, expression, destination);
 
             case GimpleConstantValue constant:
-                return LirOperand.ImmediateValue(constant.Value, constant.Type);
+                return ConstantOperand(constant);
 
             case GimpleAddressOfExpression addressOf:
                 return EmitAddressOf(block, addressOf, expression, destination);
@@ -4997,7 +5195,7 @@ internal sealed class LirFunctionBuilder
         int functionIndex,
         LirVirtualRegister? destination)
     {
-        if (call.Arguments.Length != 4)
+        if (call.Arguments.Length is not (4 or 5))
         {
             _problems.Add(new LirProblem(
                 LirProblemKind.UnsupportedNode,
@@ -6264,6 +6462,14 @@ internal sealed class LirFunctionBuilder
                     yield return terminator.Target;
                 break;
 
+            case LirInstructionKind.IndirectJump:
+                foreach (LirOperand operand in terminator.Operands)
+                {
+                    if (operand.Kind == LirOperandKind.Label && operand.Label is not null)
+                        yield return operand.Label;
+                }
+                break;
+
             case LirInstructionKind.InlineAssembly when terminator.SourceStatement is GimpleAsmStatement { IsGoto: true }:
                 foreach (var operand in terminator.Operands)
                 {
@@ -6304,7 +6510,7 @@ internal sealed class LirFunctionBuilder
 
         var pending = new PendingInstruction(kind, result, operands, address, op, conversionKind, callSignature, parallelCopies, switchCases,
             target, trueTarget, falseTarget, sourceStatement, sourceValue, sourceInstruction, valueNumber, treeCode, vectorOperation, vectorType);
-        if (_splitsWideIntegers && TryEmitWordPairs(block, pending))
+        if (TryEmitWordPairs(block, pending))
             return;
         EmitInstruction(block, pending);
     }
@@ -6363,15 +6569,21 @@ internal sealed class LirFunctionBuilder
         VectorOperation VectorOperation,
         VectorType? VectorType);
 
-    private static QualifiedType LowWord => TypeCatalog.Instance.Builtin(BuiltinTypeKind.UnsignedInt);
+    private QualifiedType LowWord => UnsignedOfSize(_wordBytes);
 
-    private static QualifiedType SignedWord => new QualifiedType(TypeCatalog.Instance.Int);
+    private QualifiedType SignedWord => TypeCatalog.Instance.Builtin(_wordBytes == 8 ? BuiltinTypeKind.LongLong : BuiltinTypeKind.Int);
 
     private QualifiedType HighWord(QualifiedType type)
-        => GimpleTypes.IsSigned(type, _target) ? SignedWord : LowWord;
+        => TypeCatalog.Instance.Builtin((_target.SizeOf(type) == 16, GimpleTypes.IsSigned(type, _target)) switch
+        {
+            (true, true) => BuiltinTypeKind.LongLong,
+            (true, false) => BuiltinTypeKind.UnsignedLongLong,
+            (false, true) => BuiltinTypeKind.Int,
+            _ => BuiltinTypeKind.UnsignedInt,
+        });
 
     private bool IsWordPair(QualifiedType type)
-        => GimpleTypes.IsIntegerLike(type) && _target.SizeOf(type) == 8;
+        => GimpleTypes.IsIntegerLike(type) && (_target.SizeOf(type) == 16 || _splitsWideIntegers && _target.SizeOf(type) == 8);
 
     private bool IsWordPairRegister(LirOperand operand)
         => operand.Kind == LirOperandKind.Register && operand.Register is not null && IsWordPair(operand.Register.Type);
@@ -6410,7 +6622,7 @@ internal sealed class LirFunctionBuilder
     {
         if (!_wordPairs.TryGetValue(register, out var pair))
         {
-            pair = (NewVirtualRegister(LowWord, sourceName: null, valueNumber: null), NewVirtualRegister(HighWord(register.Type), sourceName: null, valueNumber: null));
+            pair = (NewVirtualRegister(UnsignedOfSize(_target.SizeOf(register.Type) / 2), sourceName: null, valueNumber: null), NewVirtualRegister(HighWord(register.Type), sourceName: null, valueNumber: null));
             _wordPairs.Add(register, pair);
         }
 
@@ -6426,10 +6638,11 @@ internal sealed class LirFunctionBuilder
                 var (lowRegister, highRegister) = WordPairOf(operand.Register!);
                 return (LirOperand.ForRegister(lowRegister), LirOperand.ForRegister(highRegister));
             case LirOperandKind.Immediate:
-                TryGetImmediateBits(operand.Immediate, operand.Type, out var bits);
-                ulong highBits = bits >> 32;
-                return (LirOperand.ImmediateValue((long)(uint)bits, LowWord),
-                    LirOperand.ImmediateValue(GimpleTypes.IsSigned(operand.Type, _target) ? (long)(int)(uint)highBits : (long)(uint)highBits, high));
+                UInt128 bits = IntegerConstantEvaluator.Bits128(operand.Immediate);
+                int bytes = _target.SizeOf(operand.Type) / 2;
+                ulong highBits = (ulong)(bits >> (bytes * 8));
+                return (LirOperand.ImmediateValue(bytes == 8 ? (object)(ulong)bits : (uint)bits, UnsignedOfSize(bytes)),
+                    LirOperand.ImmediateValue(bytes == 8 ? unchecked((long)highBits) : GimpleTypes.IsSigned(operand.Type, _target) ? (long)(int)(uint)highBits : (long)(uint)highBits, high));
             default:
                 return (LirOperand.Undefined(operand.UndefinedName, LowWord), LirOperand.Undefined(operand.UndefinedName, high));
         }
@@ -6470,6 +6683,11 @@ internal sealed class LirFunctionBuilder
                 (code, left, right) = (mirrored, right, left);
         }
 
+        if (GimpleOperators.IsComparison(code) && IsWordPair(type))
+        {
+            LirOperand truth = WordBinary(block, pending, code, new QualifiedType(TypeCatalog.Instance.Int), left, right);
+            return WordConvert(block, pending, type, truth, into);
+        }
         LirVirtualRegister result = into ?? NewVirtualRegister(type, sourceName: null, valueNumber: null);
         EmitWordStep(block, pending, LirInstructionKind.Binary, result, ImmutableArray.Create(left, right), address: null, GimpleOperators.Spelling(code),
             conversionKind: null, code);
@@ -6492,8 +6710,8 @@ internal sealed class LirFunctionBuilder
     // A conversion between words of one size keeps the bits and becomes a copy
     private LirOperand WordConvert(LirBlock block, PendingInstruction pending, QualifiedType type, LirOperand operand, LirVirtualRegister? into = null)
     {
-        if (operand.Kind == LirOperandKind.Immediate && _target.SizeOf(operand.Type) == _target.SizeOf(type) && TryGetImmediateBits(operand.Immediate, operand.Type, out var bits))
-            operand = LirOperand.ImmediateValue(GimpleTypes.IsSigned(type, _target) ? (long)(int)(uint)bits : (long)(uint)bits, type);
+        if (operand.Kind == LirOperandKind.Immediate && _target.SizeOf(operand.Type) >= _target.SizeOf(type) && TryGetImmediateBits(operand.Immediate, operand.Type, out ulong bits))
+            operand = LirOperand.ImmediateValue(LirStrengthReduction.NormalizeConstant(unchecked((long)bits), _target.SizeOf(type) * 8, GimpleTypes.IsSigned(type, _target)), type);
         else if (operand.Kind == LirOperandKind.Undefined)
             operand = LirOperand.Undefined(operand.UndefinedName, type);
         if (SameType(operand.Type, type) && into is null)
@@ -6524,7 +6742,24 @@ internal sealed class LirFunctionBuilder
     {
         if (!InvolvesWordPair(pending))
             return false;
-        // An address wraps at 32 bits and takes only the low word of a 64-bit index
+        int saved = _wordBytes;
+        _wordBytes = pending.Result is not null && _target.SizeOf(pending.Result.Type) == 16 ||
+            !pending.Operands.IsDefault && pending.Operands.Any(operand => GimpleTypes.IsIntegerLike(operand.Type) && _target.SizeOf(operand.Type) == 16) ||
+            !pending.ParallelCopies.IsDefault && pending.ParallelCopies.Any(copy => _target.SizeOf(copy.Destination.Type) == 16) ? 8 : 4;
+        try
+        {
+            EmitWordPairs(block, pending);
+        }
+        finally
+        {
+            _wordBytes = saved;
+        }
+        return true;
+    }
+
+    private void EmitWordPairs(LirBlock block, PendingInstruction pending)
+    {
+        // An address takes only as many low words as the target's pointer holds
         if (pending.Address is not null && AddressTouchesWordPair(pending.Address))
             pending = pending with { Address = LowWordAddress(pending.Address) };
         if (!pending.Operands.IsDefault && pending.Operands.Any(static operand => operand.Kind == LirOperandKind.Address))
@@ -6539,11 +6774,11 @@ internal sealed class LirFunctionBuilder
         if (!InvolvesWordPair(pending))
         {
             EmitInstruction(block, pending);
-            return true;
+            return;
         }
         if (!TryEmitWordInstructions(block, pending))
             EmitThroughWideHomes(block, pending);
-        return true;
+        return;
     }
 
     private bool TryEmitWordInstructions(LirBlock block, PendingInstruction pending)
@@ -6577,8 +6812,22 @@ internal sealed class LirFunctionBuilder
             {
                 FunctionType? functionType = _function.Symbol?.FunctionType;
                 AbiValue abi = CAbi.ClassifyValue(_target, result.Type, isReturn: false, isVariadicUnnamedArgument: false, functionType?.IsVariadic == true);
-                if (abi.PassingKind != AbiPassingKind.MultiRegister || abi.Segments.Length != 2)
+                if (abi.PassingKind != AbiPassingKind.MultiRegister || abi.Segments.Length != 2 || functionType is null)
                     return false;
+                var cursor = new AbiCursor();
+                if (CAbi.RequiresHiddenReturnBuffer(_target, functionType.ReturnType))
+                    _ = CAbi.AssignHiddenReturnBufferLocation(_target, ref cursor, _target.PointerSize);
+                foreach (ParameterSymbol parameter in functionType.Parameters)
+                {
+                    AbiValue classified = CAbi.ClassifyValue(_target, parameter.Type, isReturn: false, isVariadicUnnamedArgument: false, functionType.IsVariadic);
+                    AbiPlacement placement = CAbi.PlaceArgument(classified, ref cursor, _target.PointerSize);
+                    if (parameter.Name == pending.Op)
+                    {
+                        if (!placement.KeepsClassification(abi))
+                            return false;
+                        break;
+                    }
+                }
                 var (low, high) = WordPairOf(result);
                 EmitWordStep(block, pending, LirInstructionKind.Parameter, low, ImmutableArray.Create(LirOperand.ImmediateValue(0, SignedWord)), address: null,
                     pending.Op ?? string.Empty, conversionKind: null, GimpleTreeCode.None);
@@ -6600,7 +6849,7 @@ internal sealed class LirFunctionBuilder
             {
                 var (low, high) = WordPairOf(result);
                 WordLoad(block, pending, low, pending.Address, 0);
-                WordLoad(block, pending, high, pending.Address, 4);
+                WordLoad(block, pending, high, pending.Address, _wordBytes);
                 return true;
             }
 
@@ -6608,7 +6857,7 @@ internal sealed class LirFunctionBuilder
             {
                 var (low, high) = SplitWords(operands[0]);
                 WordStore(block, pending, low, pending.Address, 0);
-                WordStore(block, pending, high, pending.Address, 4);
+                WordStore(block, pending, high, pending.Address, _wordBytes);
                 return true;
             }
 
@@ -6645,7 +6894,9 @@ internal sealed class LirFunctionBuilder
                     copies.Add(new LirParallelCopy(low, sourceLow));
                     copies.Add(new LirParallelCopy(high, SameType(sourceHigh.Type, high.Type) ? sourceHigh : WordConvert(block, pending, high.Type, sourceHigh)));
                 }
-                EmitInstruction(block, pending with { ParallelCopies = copies.ToImmutable() });
+                PendingInstruction split = pending with { ParallelCopies = copies.ToImmutable() };
+                if (!TryEmitWordPairs(block, split))
+                    EmitInstruction(block, split);
                 return true;
             }
 
@@ -6683,7 +6934,7 @@ internal sealed class LirFunctionBuilder
         if (!IsWordPair(result.Type))
             return false;
 
-        var (resultLow, resultHigh) = WordPairOf(result);
+        (LirVirtualRegister resultLow, LirVirtualRegister resultHigh) = WordPairOf(result);
         switch (pending.Op)
         {
             case "~":
@@ -6723,9 +6974,25 @@ internal sealed class LirFunctionBuilder
 
         if (op is "<<" or ">>")
         {
-            if (right.Kind != LirOperandKind.Immediate || right.Immediate is string || !TryGetImmediateBits(right.Immediate, right.Type, out var count))
+            if (right.Kind != LirOperandKind.Immediate && WideInteger.HasNativeWords(_target))
+            {
+                EmitWordVariableShift(block, pending, op == "<<", left, right, result);
+                return true;
+            }
+            if (right.Kind != LirOperandKind.Immediate || right.Immediate is string)
                 return false;
-            EmitWordShift(block, pending, op == "<<", left, (int)(count & 63), result);
+            int count = (int)(IntegerConstantEvaluator.Bits128(right.Immediate) & (UInt128)(_wordBytes * 16 - 1));
+            EmitWordShift(block, pending, op == "<<", left, count, result);
+            return true;
+        }
+        if (op == "*" && _wordBytes == 8 && IsWordPairValue(right))
+        {
+            EmitWordMultiply(block, pending, left, right, result);
+            return true;
+        }
+        if (op is "/" or "%" && WideInteger.HasNativeWords(_target) && LirStrengthReduction.TryGetWideDivisor(right, out LirStrengthReduction.WideDivisor divisor))
+        {
+            EmitWordDivide(block, pending, op == "%", left, divisor, result);
             return true;
         }
         if (op is not ("+" or "-" or "&" or "|" or "^") || !IsWordPairValue(right))
@@ -6733,7 +7000,7 @@ internal sealed class LirFunctionBuilder
 
         var (leftLow, leftHigh) = SplitWords(left);
         var (rightLow, rightHigh) = SplitWords(right);
-        var (resultLow, resultHigh) = WordPairOf(result);
+        (LirVirtualRegister resultLow, LirVirtualRegister resultHigh) = WordPairOf(result);
         QualifiedType highType = resultHigh.Type;
         leftHigh = WordConvert(block, pending, highType, leftHigh);
         rightHigh = WordConvert(block, pending, highType, rightHigh);
@@ -6761,12 +7028,29 @@ internal sealed class LirFunctionBuilder
             default:
             {
                 GimpleTreeCode code = op == "&" ? GimpleTreeCode.BitAndExpr : op == "|" ? GimpleTreeCode.BitIorExpr : GimpleTreeCode.BitXorExpr;
-                LirOperand low = WordBinary(block, pending, code, LowWord, leftLow, rightLow);
-                WordBinary(block, pending, code, highType, leftHigh, rightHigh, resultHigh);
+                LirOperand low = WordBitwise(block, pending, code, LowWord, leftLow, rightLow);
+                WordConvert(block, pending, highType, WordBitwise(block, pending, code, highType, leftHigh, rightHigh), resultHigh);
                 WordConvert(block, pending, LowWord, low, resultLow);
                 return true;
             }
         }
+    }
+
+    // A mask narrower than the pair leaves one of its words all zeros or all ones
+    private LirOperand WordBitwise(LirBlock block, PendingInstruction pending, GimpleTreeCode code, QualifiedType type, LirOperand left, LirOperand right)
+    {
+        if (left.Kind == LirOperandKind.Immediate)
+            (left, right) = (right, left);
+        if (right.Kind == LirOperandKind.Immediate && TryGetImmediateBits(right.Immediate, right.Type, out ulong bits))
+        {
+            ulong ones = ulong.MaxValue >> (64 - _wordBytes * 8);
+            bits &= ones;
+            if (bits == (code == GimpleTreeCode.BitAndExpr ? ones : 0))
+                return left;
+            if (bits == (code == GimpleTreeCode.BitAndExpr ? 0 : ones) && code != GimpleTreeCode.BitXorExpr)
+                return right;
+        }
+        return WordBinary(block, pending, code, type, left, right);
     }
 
     private static GimpleTreeCode ComparisonCode(string op)
@@ -6789,27 +7073,84 @@ internal sealed class LirFunctionBuilder
         QualifiedType highType = HighWord(left.Type);
         leftHigh = WordConvert(block, pending, highType, leftHigh);
         rightHigh = WordConvert(block, pending, highType, rightHigh);
-        QualifiedType resultType = into?.Type ?? SignedWord;
+        QualifiedType truthType = new QualifiedType(TypeCatalog.Instance.Int);
+        QualifiedType resultType = into?.Type ?? truthType;
         if (code is GimpleTreeCode.EqExpr or GimpleTreeCode.NeExpr)
         {
-            LirOperand lowDifference = WordBinary(block, pending, GimpleTreeCode.BitXorExpr, LowWord, leftLow, rightLow);
-            LirOperand highDifference = WordConvert(block, pending, LowWord, WordBinary(block, pending, GimpleTreeCode.BitXorExpr, highType, leftHigh, rightHigh));
+            LirOperand lowDifference = WordBitwise(block, pending, GimpleTreeCode.BitXorExpr, LowWord, leftLow, rightLow);
+            LirOperand highDifference = WordConvert(block, pending, LowWord, WordBitwise(block, pending, GimpleTreeCode.BitXorExpr, highType, leftHigh, rightHigh));
             LirOperand difference = WordBinary(block, pending, GimpleTreeCode.BitIorExpr, LowWord, lowDifference, highDifference);
             return WordBinary(block, pending, code, resultType, difference, LirOperand.ImmediateValue(0L, LowWord), into);
         }
 
         GimpleTreeCode strict = code is GimpleTreeCode.LtExpr or GimpleTreeCode.LeExpr ? GimpleTreeCode.LtExpr : GimpleTreeCode.GtExpr;
-        LirOperand highDecides = WordBinary(block, pending, strict, SignedWord, leftHigh, rightHigh);
-        LirOperand highEqual = WordBinary(block, pending, GimpleTreeCode.EqExpr, SignedWord, leftHigh, rightHigh);
-        LirOperand lowDecides = WordBinary(block, pending, code, SignedWord, leftLow, rightLow);
-        LirOperand tie = WordBinary(block, pending, GimpleTreeCode.BitAndExpr, SignedWord, highEqual, lowDecides);
+        LirOperand highDecides = WordBinary(block, pending, strict, truthType, leftHigh, rightHigh);
+        LirOperand highEqual = WordBinary(block, pending, GimpleTreeCode.EqExpr, truthType, leftHigh, rightHigh);
+        LirOperand lowDecides = WordBinary(block, pending, code, truthType, leftLow, rightLow);
+        LirOperand tie = WordBinary(block, pending, GimpleTreeCode.BitAndExpr, truthType, highEqual, lowDecides);
         return WordBinary(block, pending, GimpleTreeCode.BitIorExpr, resultType, highDecides, tie, into);
+    }
+
+    private void EmitWordMultiply(LirBlock block, PendingInstruction pending, LirOperand left, LirOperand right, LirVirtualRegister result)
+    {
+        (LirOperand leftLow, LirOperand leftHigh) = SplitWords(left);
+        (LirOperand rightLow, LirOperand rightHigh) = SplitWords(right);
+        (LirVirtualRegister resultLow, LirVirtualRegister resultHigh) = WordPairOf(result);
+        (bool leftZero, bool leftSign) = HighWordExtension(pending, left);
+        (bool rightZero, bool rightSign) = HighWordExtension(pending, right);
+        bool signed = leftSign && rightSign && !(leftZero && rightZero);
+        QualifiedType factorType = signed ? SignedWord : LowWord;
+        LirOperand leftFactor = InRegister(block, WordConvert(block, pending, factorType, leftLow), factorType);
+        LirOperand rightFactor = InRegister(block, WordConvert(block, pending, factorType, rightLow), factorType);
+        LirOperand high = WordBinary(block, pending, GimpleTreeCode.MultHighpartExpr, factorType, leftFactor, rightFactor);
+        LirOperand low = WordBinary(block, pending, GimpleTreeCode.MultExpr, factorType, leftFactor, rightFactor);
+        if (!signed && !rightZero)
+            high = AddCrossProduct(leftLow, rightHigh);
+        if (!signed && !leftZero)
+            high = AddCrossProduct(rightLow, leftHigh);
+        WordConvert(block, pending, resultHigh.Type, high, resultHigh);
+        WordConvert(block, pending, LowWord, low, resultLow);
+
+        LirOperand AddCrossProduct(LirOperand lowFactor, LirOperand highFactor)
+        {
+            LirOperand product = WordBinary(block, pending, GimpleTreeCode.MultExpr, LowWord, lowFactor, WordConvert(block, pending, LowWord, highFactor));
+            return WordBinary(block, pending, GimpleTreeCode.PlusExpr, LowWord, high, product);
+        }
+    }
+
+    // Reports whether the high word is all zeros, and whether it repeats the sign of the low one
+    private (bool Zero, bool Sign) HighWordExtension(PendingInstruction pending, LirOperand value)
+    {
+        if (value.Kind == LirOperandKind.Immediate)
+        {
+            UInt128 bits = IntegerConstantEvaluator.Bits128(value.Immediate);
+            ulong high = (ulong)(bits >> 64);
+            return (high == 0, high == ((ulong)bits >> 63 == 0 ? 0 : ulong.MaxValue));
+        }
+        if (value.Kind != LirOperandKind.Register || pending.SourceInstruction is null)
+            return (false, false);
+        foreach (GimpleOperandInfo operand in pending.SourceInstruction.Operands)
+        {
+            if (operand.Name is not GimpleName name || operand.IsAddress || !ReferenceEquals(GetRegister(name), value.Register))
+                continue;
+            if (name.Definition?.Statement is not GimpleAssignStatement assign || !ReferenceEquals(assign.Lhs, name) ||
+                assign.Subcode == GimpleTreeCode.ViewConvertExpr || !GimpleOperators.IsConversion(assign.Subcode))
+            {
+                return (false, false);
+            }
+            QualifiedType source = assign.Operands[0].Type;
+            if (!GimpleTypes.IsIntegerLike(source) || _target.SizeOf(source) > 8)
+                return (false, false);
+            bool signed = GimpleTypes.IsSigned(source, _target);
+            return (!signed, signed || _target.SizeOf(source) < 8);
+        }
+        return (false, false);
     }
 
     private void EmitWordShift(LirBlock block, PendingInstruction pending, bool left, LirOperand value, int count, LirVirtualRegister result)
     {
         var (low, high) = SplitWords(value);
-        var (resultLow, resultHigh) = WordPairOf(result);
+        (LirVirtualRegister resultLow, LirVirtualRegister resultHigh) = WordPairOf(result);
         QualifiedType highType = resultHigh.Type;
         bool arithmetic = !left && GimpleTypes.IsSigned(value.Type, _target);
         if (count == 0)
@@ -6821,15 +7162,15 @@ internal sealed class LirFunctionBuilder
 
         if (left)
         {
-            if (count >= 32)
+            if (count >= _wordBytes * 8)
             {
-                LirOperand moved = count == 32 ? low : WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, low, count - 32);
+                LirOperand moved = count == _wordBytes * 8 ? low : WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, low, count - _wordBytes * 8);
                 WordConvert(block, pending, highType, moved, resultHigh);
                 WordConvert(block, pending, LowWord, LirOperand.ImmediateValue(0L, LowWord), resultLow);
                 return;
             }
 
-            LirOperand carried = WordShift(block, pending, GimpleTreeCode.RshiftExpr, LowWord, low, 32 - count);
+            LirOperand carried = WordShift(block, pending, GimpleTreeCode.RshiftExpr, LowWord, low, _wordBytes * 8 - count);
             LirOperand shiftedHigh = WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, WordConvert(block, pending, LowWord, high), count);
             WordConvert(block, pending, highType, WordBinary(block, pending, GimpleTreeCode.BitIorExpr, LowWord, shiftedHigh, carried), resultHigh);
             WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, low, count, resultLow);
@@ -6837,22 +7178,118 @@ internal sealed class LirFunctionBuilder
         }
 
         LirOperand signedHigh = WordConvert(block, pending, arithmetic ? SignedWord : LowWord, high);
-        if (count >= 32)
+        if (count >= _wordBytes * 8)
         {
-            LirOperand moved = count == 32 ? signedHigh : WordShift(block, pending, GimpleTreeCode.RshiftExpr, signedHigh.Type, signedHigh, count - 32);
+            LirOperand moved = count == _wordBytes * 8 ? signedHigh : WordShift(block, pending, GimpleTreeCode.RshiftExpr, signedHigh.Type, signedHigh, count - _wordBytes * 8);
             LirOperand fill = arithmetic
-                ? WordShift(block, pending, GimpleTreeCode.RshiftExpr, SignedWord, signedHigh, 31)
+                ? WordShift(block, pending, GimpleTreeCode.RshiftExpr, SignedWord, signedHigh, _wordBytes * 8 - 1)
                 : LirOperand.ImmediateValue(0L, LowWord);
             WordConvert(block, pending, LowWord, moved, resultLow);
             WordConvert(block, pending, highType, fill, resultHigh);
             return;
         }
 
-        LirOperand borrowed = WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, WordConvert(block, pending, LowWord, high), 32 - count);
+        LirOperand borrowed = WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, WordConvert(block, pending, LowWord, high), _wordBytes * 8 - count);
         LirOperand shiftedLow = WordShift(block, pending, GimpleTreeCode.RshiftExpr, LowWord, low, count);
         LirOperand newLow = WordBinary(block, pending, GimpleTreeCode.BitIorExpr, LowWord, shiftedLow, borrowed);
         WordConvert(block, pending, highType, WordShift(block, pending, GimpleTreeCode.RshiftExpr, signedHigh.Type, signedHigh, count), resultHigh);
         WordConvert(block, pending, LowWord, newLow, resultLow);
+    }
+
+    // A register shift takes its count modulo the word on every target with native words, so bit six alone tells whether a word crosses over
+    private void EmitWordVariableShift(LirBlock block, PendingInstruction pending, bool left, LirOperand value, LirOperand count, LirVirtualRegister result)
+    {
+        (LirOperand low, LirOperand high) = SplitWords(value);
+        (LirVirtualRegister resultLow, LirVirtualRegister resultHigh) = WordPairOf(result);
+        bool arithmetic = !left && GimpleTypes.IsSigned(value.Type, _target);
+        QualifiedType outerType = arithmetic ? SignedWord : LowWord;
+        GimpleTreeCode code = left ? GimpleTreeCode.LshiftExpr : GimpleTreeCode.RshiftExpr;
+        // The outer word is the one the shift moves zeros or signs into
+        LirOperand outer = InRegister(block, WordConvert(block, pending, outerType, left ? low : high), outerType);
+        LirOperand inner = InRegister(block, WordConvert(block, pending, LowWord, left ? high : low), LowWord);
+        count = InRegister(block, WordConvert(block, pending, SignedWord, IsWordPairValue(count) ? SplitWords(count).Low : count), SignedWord);
+
+        LirOperand inverted = WordUnary(block, pending, GimpleTreeCode.BitNotExpr, SignedWord, count);
+        LirOperand staysInWord = WordShift(block, pending, GimpleTreeCode.RshiftExpr, SignedWord,
+            WordShift(block, pending, GimpleTreeCode.LshiftExpr, SignedWord, inverted, 57), 63);
+        LirOperand shiftedOuter = WordBinary(block, pending, code, outerType, outer, count);
+        LirOperand carried = WordBinary(block, pending, left ? GimpleTreeCode.RshiftExpr : GimpleTreeCode.LshiftExpr, LowWord,
+            WordShift(block, pending, left ? GimpleTreeCode.RshiftExpr : GimpleTreeCode.LshiftExpr, LowWord, WordConvert(block, pending, LowWord, outer), 1), inverted);
+        LirOperand shiftedInner = WordBinary(block, pending, GimpleTreeCode.BitIorExpr, LowWord, WordBinary(block, pending, code, LowWord, inner, count), carried);
+        LirOperand newInner = Choose(LowWord, shiftedInner, WordConvert(block, pending, LowWord, shiftedOuter));
+        LirOperand newOuter = arithmetic
+            ? Choose(outerType, shiftedOuter, WordShift(block, pending, GimpleTreeCode.RshiftExpr, outerType, outer, 63))
+            : WordBinary(block, pending, GimpleTreeCode.BitAndExpr, outerType, shiftedOuter, WordConvert(block, pending, outerType, staysInWord));
+        WordConvert(block, pending, resultHigh.Type, left ? newInner : newOuter, resultHigh);
+        WordConvert(block, pending, LowWord, left ? newOuter : newInner, resultLow);
+
+        LirOperand Choose(QualifiedType type, LirOperand within, LirOperand crossing)
+        {
+            LirOperand difference = WordBinary(block, pending, GimpleTreeCode.BitXorExpr, type, within, crossing);
+            LirOperand kept = WordBinary(block, pending, GimpleTreeCode.BitAndExpr, type, difference, WordConvert(block, pending, type, staysInWord));
+            return WordBinary(block, pending, GimpleTreeCode.BitXorExpr, type, kept, crossing);
+        }
+    }
+
+    // The chunks add up to a word with the dividend's remainder, and what is left after it divides exactly by a multiplication
+    private void EmitWordDivide(LirBlock block, PendingInstruction pending, bool remainder, LirOperand dividend, LirStrengthReduction.WideDivisor divisor,
+        LirVirtualRegister result)
+    {
+        QualifiedType type = dividend.Type;
+        QualifiedType wide = UnsignedOfSize(16);
+        bool signed = GimpleTypes.IsSigned(type, _target);
+        dividend = InRegister(block, dividend, type);
+        LirOperand sign = signed ? WordShift(block, pending, GimpleTreeCode.RshiftExpr, type, dividend, 127) : LirOperand.ImmediateValue(0L, type);
+        LirOperand magnitude = WordConvert(block, pending, wide, signed ? ApplySign(type, dividend, sign) : dividend);
+        (LirOperand low, LirOperand high) = SplitWords(magnitude);
+
+        LirOperand sum = Chunk(divisor.Shift);
+        for (int position = divisor.Shift + divisor.ChunkBits; position < 128; position += divisor.ChunkBits)
+        {
+            LirOperand chunk = Chunk(position);
+            sum = WordBinary(block, pending, GimpleTreeCode.PlusExpr, LowWord, sum, chunk);
+            if (divisor.ChunkBits == 64)
+                sum = WordBinary(block, pending, GimpleTreeCode.PlusExpr, LowWord, sum, WordBinary(block, pending, GimpleTreeCode.LtExpr, LowWord, sum, chunk));
+        }
+        LirOperand rest = WordBinary(block, pending, GimpleTreeCode.TruncModExpr, LowWord, sum, LirOperand.ImmediateValue((long)divisor.Odd, LowWord));
+
+        if (remainder)
+        {
+            if (divisor.Shift != 0)
+            {
+                LirOperand lowest = WordBinary(block, pending, GimpleTreeCode.BitAndExpr, LowWord, low, LirOperand.ImmediateValue((1L << divisor.Shift) - 1, LowWord));
+                rest = WordBinary(block, pending, GimpleTreeCode.BitIorExpr, LowWord, WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, rest, divisor.Shift), lowest);
+            }
+            if (signed)
+                rest = ApplySign(SignedWord, WordConvert(block, pending, SignedWord, rest), WordConvert(block, pending, SignedWord, SplitWords(sign).Low));
+            WordConvert(block, pending, type, rest, result);
+            return;
+        }
+
+        LirOperand multiple = divisor.Shift == 0 ? magnitude : WordShift(block, pending, GimpleTreeCode.RshiftExpr, wide, magnitude, divisor.Shift);
+        multiple = WordBinary(block, pending, GimpleTreeCode.MinusExpr, wide, multiple, WordConvert(block, pending, wide, rest));
+        LirOperand quotient = WordBinary(block, pending, GimpleTreeCode.MultExpr, wide, multiple, LirOperand.ImmediateValue(divisor.Inverse, wide));
+        quotient = WordConvert(block, pending, type, quotient);
+        if (signed)
+            quotient = ApplySign(type, quotient, divisor.IsNegative ? WordUnary(block, pending, GimpleTreeCode.BitNotExpr, type, sign) : sign);
+        WordConvert(block, pending, type, quotient, result);
+
+        LirOperand Chunk(int position)
+        {
+            LirOperand upper = WordConvert(block, pending, LowWord, high);
+            LirOperand bits = position == 0 ? low
+                : position == 64 ? upper
+                : position > 64 ? WordShift(block, pending, GimpleTreeCode.RshiftExpr, LowWord, upper, position - 64)
+                : WordShift(block, pending, GimpleTreeCode.RshiftExpr, LowWord, low, position);
+            if (position is > 0 and < 64 && position + divisor.ChunkBits > 64)
+                bits = WordBinary(block, pending, GimpleTreeCode.BitIorExpr, LowWord, bits, WordShift(block, pending, GimpleTreeCode.LshiftExpr, LowWord, upper, 64 - position));
+            return divisor.ChunkBits == 64 || position + divisor.ChunkBits >= 128
+                ? bits
+                : WordBinary(block, pending, GimpleTreeCode.BitAndExpr, LowWord, bits, LirOperand.ImmediateValue((1L << divisor.ChunkBits) - 1, LowWord));
+        }
+
+        LirOperand ApplySign(QualifiedType signedType, LirOperand value, LirOperand mask)
+            => WordBinary(block, pending, GimpleTreeCode.MinusExpr, signedType, WordBinary(block, pending, GimpleTreeCode.BitXorExpr, signedType, value, mask), mask);
     }
 
     private bool TryEmitWordConversion(LirBlock block, PendingInstruction pending, LirVirtualRegister result, LirOperand operand)
@@ -6868,8 +7305,8 @@ internal sealed class LirFunctionBuilder
 
         if (IsWordPair(result.Type))
         {
-            var (resultLow, resultHigh) = WordPairOf(result);
-            if (IsWordPair(operand.Type))
+            (LirVirtualRegister resultLow, LirVirtualRegister resultHigh) = WordPairOf(result);
+            if (IsWordPair(operand.Type) && _target.SizeOf(operand.Type) == _target.SizeOf(result.Type))
             {
                 if (!IsWordPairValue(operand))
                     return false;
@@ -6878,13 +7315,18 @@ internal sealed class LirFunctionBuilder
                 WordConvert(block, pending, LowWord, low, resultLow);
                 return true;
             }
-            if (TouchesWordPair(operand) || _target.SizeOf(operand.Type) > 4)
+            if (IsWordPairValue(operand) && _target.SizeOf(operand.Type) > _target.SizeOf(result.Type))
+            {
+                WordConvert(block, pending, result.Type, SplitWords(operand).Low, result);
+                return true;
+            }
+            if (_target.SizeOf(operand.Type) > _wordBytes)
                 return false;
 
             bool signed = GimpleTypes.IsSigned(operand.Type, _target) && !GimpleTypes.IsPointerLike(operand.Type);
             LirOperand word = WordConvert(block, pending, signed ? SignedWord : LowWord, operand);
             if (signed)
-                WordConvert(block, pending, resultHigh.Type, WordShift(block, pending, GimpleTreeCode.RshiftExpr, SignedWord, word, 31), resultHigh);
+                WordConvert(block, pending, resultHigh.Type, WordShift(block, pending, GimpleTreeCode.RshiftExpr, SignedWord, word, _wordBytes * 8 - 1), resultHigh);
             else
                 WordConvert(block, pending, resultHigh.Type, LirOperand.ImmediateValue(0L, resultHigh.Type), resultHigh);
             WordConvert(block, pending, LowWord, word, resultLow);
@@ -6901,8 +7343,7 @@ internal sealed class LirFunctionBuilder
             return true;
         }
 
-        EmitWordStep(block, pending, LirInstructionKind.Convert, result, ImmutableArray.Create(operandLow), address: null,
-            GimpleOperators.Name(GimpleTreeCode.NopExpr), ConversionKindOf(GimpleTreeCode.NopExpr), GimpleTreeCode.NopExpr);
+        WordConvert(block, pending, result.Type, operandLow, result);
         return true;
     }
 
@@ -6916,7 +7357,7 @@ internal sealed class LirFunctionBuilder
                 : GetOrCreateAnonymousStackSlot(operand.Type, "wide"));
             var (low, high) = SplitWords(operand);
             WordStore(block, pending, low, slot, 0);
-            WordStore(block, pending, high, slot, 4);
+            WordStore(block, pending, high, slot, _wordBytes);
             EmitWordStep(block, pending, LirInstructionKind.Load, result, ImmutableArray<LirOperand>.Empty, LirAddress.ForField(slot, null, result.Type, 0),
                 string.Empty, conversionKind: null, GimpleTreeCode.None);
             return true;
@@ -6929,7 +7370,7 @@ internal sealed class LirFunctionBuilder
             EmitWordStep(block, pending, LirInstructionKind.Store, null, ImmutableArray.Create(operand), LirAddress.ForField(slot, null, operand.Type, 0),
                 string.Empty, conversionKind: null, GimpleTreeCode.None);
             WordLoad(block, pending, low, slot, 0);
-            WordLoad(block, pending, high, slot, 4);
+            WordLoad(block, pending, high, slot, _wordBytes);
             return true;
         }
 
@@ -6990,7 +7431,7 @@ internal sealed class LirFunctionBuilder
         if (wideCondition)
         {
             conditionLeft = EmitWordComparison(block, pending, ComparisonCode(pending.Op ?? string.Empty), operands[0], operands[1]);
-            conditionRight = LirOperand.ImmediateValue(0L, SignedWord);
+            conditionRight = LirOperand.ImmediateValue(0L, conditionLeft.Type);
             op = "!=";
             treeCode = GimpleTreeCode.NeExpr;
         }
@@ -7003,7 +7444,7 @@ internal sealed class LirFunctionBuilder
 
         var (trueLow, trueHigh) = SplitWords(operands[2]);
         var (falseLow, falseHigh) = SplitWords(operands[3]);
-        var (resultLow, resultHigh) = WordPairOf(result);
+        (LirVirtualRegister resultLow, LirVirtualRegister resultHigh) = WordPairOf(result);
         Emit(block, LirInstructionKind.Select, resultLow, ImmutableArray.Create(conditionLeft, conditionRight, trueLow, falseLow), address: null, op,
             conversionKind: null, callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null, falseTarget: null,
             pending.SourceStatement, pending.SourceValue, pending.SourceInstruction, valueNumber: null, treeCode);
@@ -7019,8 +7460,8 @@ internal sealed class LirFunctionBuilder
     {
         var (low, high) = SplitWords(value);
         LirOperand highWord = WordConvert(block, pending, LowWord, high);
-        List<IGrouping<uint, LirSwitchCase>> groups = pending.SwitchCases
-            .GroupBy(switchCase => TryGetImmediateBits(switchCase.Value.Immediate, switchCase.Value.Type, out var bits) ? (uint)(bits >> 32) : 0u)
+        List<IGrouping<ulong, LirSwitchCase>> groups = pending.SwitchCases
+            .GroupBy(switchCase => (ulong)(IntegerConstantEvaluator.Bits128(switchCase.Value.Immediate) >> (_wordBytes * 8)))
             .ToList();
         LirBlock test = block;
         for (var i = 0; i < groups.Count; i++)
@@ -7034,8 +7475,8 @@ internal sealed class LirFunctionBuilder
             ImmutableArray<LirSwitchCase> lowCases = groups[i]
                 .Select(switchCase =>
                 {
-                    TryGetImmediateBits(switchCase.Value.Immediate, switchCase.Value.Type, out var bits);
-                    return new LirSwitchCase(LirOperand.ImmediateValue((long)(uint)bits, LowWord), switchCase.Target);
+                    UInt128 bits = IntegerConstantEvaluator.Bits128(switchCase.Value.Immediate);
+                    return new LirSwitchCase(LirOperand.ImmediateValue(_wordBytes == 8 ? unchecked((long)(ulong)bits) : (long)(uint)bits, LowWord), switchCase.Target);
                 })
                 .ToImmutableArray();
             Emit(cases, LirInstructionKind.Switch, null, ImmutableArray.Create(low), address: null, op: string.Empty, conversionKind: null, callSignature: null,
@@ -7066,7 +7507,11 @@ internal sealed class LirFunctionBuilder
     }
 
     private LirOperand LowWordOf(LirOperand operand)
-        => IsWordPairRegister(operand) ? LirOperand.ForRegister(WordPairOf(operand.Register!).Low) : operand;
+    {
+        while (IsWordPairRegister(operand) && _target.SizeOf(operand.Type) > _target.PointerSize)
+            operand = LirOperand.ForRegister(WordPairOf(operand.Register!).Low);
+        return operand;
+    }
 
     private bool TryEmitWordBranch(LirBlock block, PendingInstruction pending, ImmutableArray<LirOperand> operands)
     {
@@ -7085,7 +7530,9 @@ internal sealed class LirFunctionBuilder
             truth = EmitWordComparison(block, pending, ComparisonCode(pending.Op ?? string.Empty), operands[0], operands[1]);
         }
 
-        EmitInstruction(block, pending with { Operands = ImmutableArray.Create(truth), Op = string.Empty, TreeCode = GimpleTreeCode.NeExpr });
+        PendingInstruction branch = pending with { Operands = ImmutableArray.Create(truth), Op = string.Empty, TreeCode = GimpleTreeCode.NeExpr };
+        if (!TryEmitWordPairs(block, branch))
+            EmitInstruction(block, branch);
         return true;
     }
 
@@ -7144,7 +7591,7 @@ internal sealed class LirFunctionBuilder
         var (low, high) = WordPairOf(wide);
         LirAddress slot = LirAddress.ForStackSlot(home.HomeSlot!);
         WordLoad(block, pending, low, slot, 0);
-        WordLoad(block, pending, high, slot, 4);
+        WordLoad(block, pending, high, slot, _target.SizeOf(wide.Type) / 2);
     }
 
     private LirOperand MaterializeWide(LirBlock block, PendingInstruction pending, LirOperand operand)
@@ -7153,6 +7600,15 @@ internal sealed class LirFunctionBuilder
             return LirOperand.ForSegments(operand.Type, operand.Parts.Select(part => MaterializeWide(block, pending, part)).ToImmutableArray());
         if (operand.Kind == LirOperandKind.Address && operand.Address is not null && AddressTouchesWordPair(operand.Address))
             return LirOperand.ForAddress(MaterializeWideAddress(block, pending, operand.Address));
+        if (IsWordPairValue(operand) && operand.Kind == LirOperandKind.Immediate)
+        {
+            LirVirtualRegister constant = NewVirtualRegister(operand.Type, sourceName: null, valueNumber: null);
+            (LirVirtualRegister constantLow, LirVirtualRegister constantHigh) = WordPairOf(constant);
+            (LirOperand lowValue, LirOperand highValue) = SplitWords(operand);
+            WordConvert(block, pending, constantLow.Type, lowValue, constantLow);
+            WordConvert(block, pending, constantHigh.Type, highValue, constantHigh);
+            operand = LirOperand.ForRegister(constant);
+        }
         if (!IsWordPairRegister(operand))
             return operand;
 
@@ -7160,7 +7616,7 @@ internal sealed class LirFunctionBuilder
         LirStackSlot slot = WordPairSlot(operand.Register!);
         LirAddress address = LirAddress.ForStackSlot(slot);
         WordStore(block, pending, LirOperand.ForRegister(low), address, 0);
-        WordStore(block, pending, LirOperand.ForRegister(high), address, 4);
+        WordStore(block, pending, LirOperand.ForRegister(high), address, _target.SizeOf(operand.Type) / 2);
         LirVirtualRegister wide = NewVirtualRegister(operand.Type, sourceName: null, valueNumber: null);
         wide.HomeSlot = slot;
         return LirOperand.ForRegister(wide);
@@ -7241,7 +7697,7 @@ internal sealed class LirFunctionBuilder
     }
 
     private LirOperand GetPhiInputOperand(GimpleValue input)
-        => input is GimpleConstantValue constant ? LirOperand.ImmediateValue(constant.Value, constant.Type) : GetOperand((GimpleName)input);
+        => input is GimpleConstantValue constant ? ConstantOperand(constant) : GetOperand((GimpleName)input);
 
     private LirOperand GetOperand(GimpleName name)
     {
@@ -7712,6 +8168,10 @@ public sealed class LirPrinter
                 line += "switch " + FormatOperand(instruction.Operands[0]) + " default " + FormatBlock(instruction.Target);
                 if (instruction.SwitchCases.Length != 0)
                     line += " { " + string.Join(", ", instruction.SwitchCases.Select(c => FormatOperand(c.Value) + " -> " + FormatBlock(c.Target))) + " }";
+                break;
+
+            case LirInstructionKind.IndirectJump:
+                line += "jump *" + string.Join(", ", instruction.Operands.Select(FormatOperand));
                 break;
 
             case LirInstructionKind.Return:

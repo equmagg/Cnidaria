@@ -112,6 +112,24 @@ public static class Inliner
         var callGraph = CallGraphInfo.Build(functions.Select(static entry => entry.Function), definitions);
         var callCounts = CountDirectCalls(functions.Select(static entry => entry.Function), definitions);
         var referencedFunctions = CollectReferencesOtherThanCalls(members);
+        // A copy would leave the stored addresses naming the original body
+        var labelAddressHolders = new HashSet<FunctionSymbol>();
+        foreach (GimpleNode member in members)
+        {
+            if (member is not GimpleGlobalDeclaration global)
+                continue;
+            foreach (GimpleVariableDeclaration declaration in global.Declarators)
+            {
+                if (declaration.Initializer is null)
+                    continue;
+                foreach (GimpleLabelAddress address in GimpleLabelAddress.In(declaration.Initializer))
+                {
+                    if (address.Function is not null)
+                        labelAddressHolders.Add(address.Function);
+                }
+            }
+        }
+
         var entriesBySymbol = new Dictionary<FunctionSymbol, FunctionEntry>();
         foreach (var entry in functions)
         {
@@ -133,6 +151,7 @@ public static class Inliner
                 analyses,
                 callCounts,
                 referencedFunctions,
+                labelAddressHolders,
                 callGraph.RecursiveFunctions,
                 options,
                 ref siteOrdinal);
@@ -154,6 +173,7 @@ public static class Inliner
                 analyses,
                 callCounts,
                 referencedFunctions,
+                labelAddressHolders,
                 callGraph.RecursiveFunctions,
                 options,
                 ref siteOrdinal);
@@ -193,6 +213,7 @@ public static class Inliner
         FunctionAnalyses analyses,
         Dictionary<FunctionSymbol, int> callCounts,
         HashSet<string> referencedFunctions,
+        HashSet<FunctionSymbol> labelAddressHolders,
         HashSet<FunctionSymbol> recursiveFunctions,
         InliningOptions options,
         ref int siteOrdinal)
@@ -233,6 +254,7 @@ public static class Inliner
                     siteGrowth,
                     callCounts,
                     referencedFunctions,
+                    labelAddressHolders,
                     recursiveFunctions,
                     options,
                     initialSize,
@@ -325,6 +347,7 @@ public static class Inliner
         int siteGrowth,
         Dictionary<FunctionSymbol, int> callCounts,
         HashSet<string> referencedFunctions,
+        HashSet<FunctionSymbol> labelAddressHolders,
         HashSet<FunctionSymbol> recursiveFunctions,
         InliningOptions options,
         int initialCallerSize,
@@ -356,7 +379,8 @@ public static class Inliner
             return false;
         }
 
-        if (analysis.HasControlFlowProblems || analysis.HasAsmGoto || analysis.ReachableBlocks == 0)
+        if (analysis.HasControlFlowProblems || analysis.HasAsmGoto || analysis.HasIndirectGoto || analysis.ReachableBlocks == 0 ||
+            labelAddressHolders.Contains(calleeSymbol))
             return false;
 
         // The last call to a static function nothing else refers to takes its body away instead of copying it
@@ -402,6 +426,7 @@ public static class Inliner
             : callerTemporaries.Max(static temporary => temporary.Ordinal) + 1;
 
         var cloner = new InlineCloner(
+            caller.Symbol,
             callee,
             site.Call,
             site.ResultTarget,
@@ -588,6 +613,7 @@ public static class Inliner
         var inlineCost = 0;
         var reachableBlocks = 0;
         var hasAsmGoto = false;
+        bool hasIndirectGoto = false;
         var marksNoReturn = false;
         var callsNoReturn = new bool[cfg.Blocks.Length];
         var locals = new HashSet<Symbol>();
@@ -616,6 +642,8 @@ public static class Inliner
                 inlineCost += cost.Cost;
                 if (statement is GimpleAsmStatement { IsGoto: true })
                     hasAsmGoto = true;
+                if (statement is GimpleIndirectGotoStatement)
+                    hasIndirectGoto = true;
                 if (statement is not GimpleCallStatement call)
                     continue;
                 if (TryResolveDirectCallee(call.Function, out var callee))
@@ -639,6 +667,7 @@ public static class Inliner
             inlineCost,
             reachableBlocks,
             hasAsmGoto,
+            hasIndirectGoto,
             cfg.Problems.Length != 0,
             ReachesExit(cfg, callsNoReturn),
             marksNoReturn,
@@ -658,7 +687,7 @@ public static class Inliner
                 if (statements[i] is not GimpleCallStatement call || call.IsNoReturn || !analyses.IsNoReturnCall(call))
                     continue;
                 var marked = new GimpleCallStatement(call.Lhs, call.Function, call.Arguments, call.FunctionType, call.Type, call.Syntax,
-                    call.IsTailCall, isNoReturn: true);
+                    call.IsTailCall, isNoReturn: true, call.Virtual);
                 blocks.Add(new GimpleBasicBlock(label, ImmutableArray.Create(statements, start, i - start).Add(marked)));
                 label = new GimpleLabel("inline_" + siteOrdinal++.ToString(CultureInfo.InvariantCulture) + "_unreachable", syntax: call.Syntax);
                 start = i + 1;
@@ -803,6 +832,7 @@ public static class Inliner
 
     private sealed class InlineCloner
     {
+        private readonly FunctionSymbol? _caller;
         private readonly GimpleFunctionDefinition _callee;
         private readonly GimpleCallStatement _call;
         private readonly GimplePlace? _resultTarget;
@@ -818,6 +848,7 @@ public static class Inliner
         public GimpleLabel EntryLabel => _labels[_callee.EntryLabel];
 
         public InlineCloner(
+            FunctionSymbol? caller,
             GimpleFunctionDefinition callee,
             GimpleCallStatement call,
             GimplePlace? resultTarget,
@@ -826,6 +857,7 @@ public static class Inliner
             int nextTemporaryOrdinal,
             List<GimpleTemporaryValue> callerTemporaries)
         {
+            _caller = caller;
             _callee = callee;
             _call = call;
             _resultTarget = resultTarget;
@@ -993,7 +1025,8 @@ public static class Inliner
                     call.Type,
                     call.Syntax,
                     call.IsTailCall,
-                    call.IsNoReturn),
+                    call.IsNoReturn,
+                    call.Virtual),
                 GimpleGotoStatement gotoStatement => new GimpleGotoStatement(CloneLabel(gotoStatement.Target), gotoStatement.Syntax),
                 GimpleCondStatement conditional => new GimpleCondStatement(
                     conditional.Code,
@@ -1098,6 +1131,8 @@ public static class Inliner
             {
                 GimpleSymbolValue symbolValue => CloneSymbolValue(symbolValue),
                 GimpleTemporaryValue temporary => MapTemporary(temporary),
+                GimpleConstantValue constant when constant.Value is GimpleLabelAddress address => new GimpleConstantValue(
+                    new GimpleLabelAddress(CloneLabel(address.Label), CloneLabel(address.Body), _caller), constant.Type, constant.Syntax),
                 GimpleConstantValue constant => new GimpleConstantValue(constant.Value, constant.Type, constant.Syntax),
                 GimpleUnaryExpression unary => new GimpleUnaryExpression(
                     unary.Code,
@@ -1419,6 +1454,8 @@ public static class Inliner
         public int InlineCost { get; }
         public int ReachableBlocks { get; }
         public bool HasAsmGoto { get; }
+        /// <summary>A copy may jump through an address of the original body, as stored addresses are not told apart from computed ones</summary>
+        public bool HasIndirectGoto { get; }
         public bool HasControlFlowProblems { get; }
         public bool CanReturn { get; }
         public bool MarksNoReturn { get; }
@@ -1429,6 +1466,7 @@ public static class Inliner
             int inlineCost,
             int reachableBlocks,
             bool hasAsmGoto,
+            bool hasIndirectGoto,
             bool hasControlFlowProblems,
             bool canReturn,
             bool marksNoReturn,
@@ -1438,6 +1476,7 @@ public static class Inliner
             InlineCost = inlineCost;
             ReachableBlocks = reachableBlocks;
             HasAsmGoto = hasAsmGoto;
+            HasIndirectGoto = hasIndirectGoto;
             HasControlFlowProblems = hasControlFlowProblems;
             CanReturn = canReturn;
             MarksNoReturn = marksNoReturn;

@@ -327,6 +327,7 @@ internal static class TypeNameParser
             case SyntaxKind.CharKeyword:
             case SyntaxKind.ShortKeyword:
             case SyntaxKind.IntKeyword:
+            case SyntaxKind.Int128Keyword:
             case SyntaxKind.LongKeyword:
             case SyntaxKind.SignedKeyword:
             case SyntaxKind.UnsignedKeyword:
@@ -652,7 +653,7 @@ internal sealed class DeclarationCollector
         out long value)
     {
         if (token.Kind == SyntaxKind.IntegerLiteralToken)
-            return TryParseEnumIntegerLiteral(token.Text, out value);
+            return SyntaxFacts.TryParseIntegerLiteral(token.Text, out value);
 
         if (token.Kind is SyntaxKind.CharacterLiteralToken or
             SyntaxKind.WideCharacterLiteralToken or
@@ -681,45 +682,6 @@ internal sealed class DeclarationCollector
 
         value = 0;
         return false;
-    }
-
-    internal static bool TryParseEnumIntegerLiteral(string text, out long value)
-    {
-        value = 0;
-        if (string.IsNullOrWhiteSpace(text))
-            return false;
-
-        var normalized = text.Replace("'", string.Empty);
-        var end = normalized.Length;
-        while (end > 0 && normalized[end - 1] is 'u' or 'U' or 'l' or 'L')
-            end--;
-
-        normalized = normalized.Substring(0, end);
-        if (normalized.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            return long.TryParse(normalized.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
-
-        if (normalized.Length > 1 && normalized[0] == '0')
-        {
-            try
-            {
-                foreach (var character in normalized.Substring(1))
-                {
-                    if (character < '0' || character > '7')
-                        return false;
-
-                    value = checked(value * 8 + character - '0');
-                }
-
-                return true;
-            }
-            catch (OverflowException)
-            {
-                value = 0;
-                return false;
-            }
-        }
-
-        return long.TryParse(normalized, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
     }
 
     private void CollectInitDeclarator(
@@ -1055,6 +1017,10 @@ internal sealed class DeclarationCollector
             case LabelStatementSyntax labelStatement:
                 DeclareLabel(scope, new LabelSymbol(labelStatement.IdentifierToken.Text, labelStatement));
                 CollectStatement(labelStatement.Statement, scope);
+                break;
+
+            case IndirectGotoStatementSyntax indirectGoto:
+                VisitExpression(indirectGoto.Expression, scope);
                 break;
 
             case CaseStatementSyntax caseStatement:
@@ -1487,6 +1453,7 @@ internal sealed class DeclarationTypeParser
                 case SyntaxKind.CharKeyword:
                 case SyntaxKind.ShortKeyword:
                 case SyntaxKind.IntKeyword:
+                case SyntaxKind.Int128Keyword:
                 case SyntaxKind.LongKeyword:
                 case SyntaxKind.SignedKeyword:
                 case SyntaxKind.UnsignedKeyword:
@@ -1549,7 +1516,7 @@ internal sealed class DeclarationTypeParser
             if (tokens[i].Kind != SyntaxKind.IdentifierToken || tokens[i].Text is not ("vector_size" or "__vector_size__") ||
                 tokens[i + 1].Kind != SyntaxKind.OpenParenToken || tokens[i + 3].Kind != SyntaxKind.CloseParenToken)
                 continue;
-            if (!DeclarationCollector.TryParseEnumIntegerLiteral(tokens[i + 2].Text, out size))
+            if (!SyntaxFacts.TryParseIntegerLiteral(tokens[i + 2].Text, out size))
                 size = -1;
             return true;
         }
@@ -1592,7 +1559,7 @@ internal sealed class DeclarationTypeParser
     /// <summary>Reports whether a token is a type specifier, after which a typedef name is the declared identifier instead</summary>
     public static bool IsTypeSpecifier(SyntaxKind kind)
         => kind is SyntaxKind.VoidKeyword or SyntaxKind.BoolKeyword or SyntaxKind.UnderscoreBoolKeyword or SyntaxKind.CharKeyword
-            or SyntaxKind.ShortKeyword or SyntaxKind.IntKeyword or SyntaxKind.LongKeyword or SyntaxKind.SignedKeyword
+            or SyntaxKind.ShortKeyword or SyntaxKind.IntKeyword or SyntaxKind.Int128Keyword or SyntaxKind.LongKeyword or SyntaxKind.SignedKeyword
             or SyntaxKind.UnsignedKeyword or SyntaxKind.FloatKeyword or SyntaxKind.DoubleKeyword or SyntaxKind.UnderscoreComplexKeyword
             or SyntaxKind.UnderscoreImaginaryKeyword or SyntaxKind.UnderscoreBitIntKeyword or SyntaxKind.UnderscoreDecimal32Keyword
             or SyntaxKind.UnderscoreDecimal64Keyword or SyntaxKind.UnderscoreDecimal128Keyword or SyntaxKind.StructKeyword
@@ -1809,6 +1776,7 @@ internal sealed class DeclarationTypeParser
         private bool _char;
         private bool _short;
         private bool _int;
+        private bool _int128;
         private bool _float;
         private bool _double;
         private bool _signed;
@@ -1816,13 +1784,14 @@ internal sealed class DeclarationTypeParser
         private bool _named;
         private int _long;
 
-        private readonly bool Any => _void || _bool || _char || _short || _int || _float || _double || _signed || _unsigned || _named || _long != 0;
+        private readonly bool Any => _void || _bool || _char || _short || _int || _int128 || _float || _double || _signed || _unsigned || _named || _long != 0;
 
         /// <summary>Adds a type specifier, or reports that no type in C11 6.7.2 spells it together with the ones already seen</summary>
         public bool TryAdd(SyntaxKind kind)
         {
             bool conflicts = kind switch
             {
+                SyntaxKind.Int128Keyword => _void || _bool || _char || _short || _int || _int128 || _float || _double || _named || _long != 0,
                 SyntaxKind.CharKeyword => _void || _bool || _char || _short || _int || _float || _double || _named || _long != 0,
                 SyntaxKind.ShortKeyword => _void || _bool || _char || _short || _float || _double || _named || _long != 0,
                 SyntaxKind.IntKeyword => _void || _bool || _char || _int || _float || _double || _named,
@@ -1831,7 +1800,7 @@ internal sealed class DeclarationTypeParser
                 SyntaxKind.SignedKeyword or SyntaxKind.UnsignedKeyword => _void || _bool || _float || _double || _signed || _unsigned || _named,
                 _ => Any,
             };
-            if (conflicts)
+            if (conflicts || _int128 && kind is not (SyntaxKind.SignedKeyword or SyntaxKind.UnsignedKeyword))
                 return false;
 
             switch (kind)
@@ -1851,6 +1820,9 @@ internal sealed class DeclarationTypeParser
                     break;
                 case SyntaxKind.IntKeyword:
                     _int = true;
+                    break;
+                case SyntaxKind.Int128Keyword:
+                    _int128 = true;
                     break;
                 case SyntaxKind.LongKeyword:
                     _long++;
@@ -1888,6 +1860,8 @@ internal sealed class DeclarationTypeParser
                     return BuiltinTypeKind.Float;
                 if (_double)
                     return _long > 0 ? BuiltinTypeKind.LongDouble : BuiltinTypeKind.Double;
+                if (_int128)
+                    return _unsigned ? BuiltinTypeKind.UnsignedInt128 : BuiltinTypeKind.Int128;
                 if (_short)
                     return _unsigned ? BuiltinTypeKind.UnsignedShort : BuiltinTypeKind.Short;
                 if (_long >= 2)
@@ -2247,6 +2221,7 @@ internal static class StructUnionFieldParser
             SyntaxKind.ShortKeyword or
             SyntaxKind.IntKeyword or
             SyntaxKind.LongKeyword or
+            SyntaxKind.Int128Keyword or
             SyntaxKind.FloatKeyword or
             SyntaxKind.DoubleKeyword or
             SyntaxKind.SignedKeyword or
@@ -2715,7 +2690,7 @@ internal sealed class DeclaratorParser
                 return false;
 
             var token = _tokens[_position];
-            if (token.Kind == SyntaxKind.IntegerLiteralToken && TryParseIntegerLiteral(token.Text, out value))
+            if (token.Kind == SyntaxKind.IntegerLiteralToken && SyntaxFacts.TryParseIntegerLiteral(token.Text, out value))
             {
                 _position++;
                 return true;
@@ -2839,46 +2814,6 @@ internal sealed class DeclaratorParser
                     return true;
                 default:
                     return false;
-            }
-        }
-
-        private static bool TryParseIntegerLiteral(string text, out long value)
-        {
-            value = 0;
-            if (string.IsNullOrWhiteSpace(text))
-                return false;
-
-            var trimmed = text.Replace("'", string.Empty);
-            var end = trimmed.Length;
-            while (end > 0 && trimmed[end - 1] is 'u' or 'U' or 'l' or 'L')
-                end--;
-            trimmed = trimmed[..end];
-
-            try
-            {
-                // Parsed as unsigned: a literal above long.MaxValue is still valid while it
-                // fits unsigned long long, and the bit pattern is what callers need
-                if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (trimmed.Length == 2)
-                        return false;
-                    value = unchecked((long)Convert.ToUInt64(trimmed[2..], 16));
-                    return true;
-                }
-
-                if (trimmed.Length > 1 && trimmed[0] == '0')
-                {
-                    value = unchecked((long)Convert.ToUInt64(trimmed[1..], 8));
-                    return true;
-                }
-
-                value = unchecked((long)Convert.ToUInt64(trimmed, 10));
-                return true;
-            }
-            catch
-            {
-                value = 0;
-                return false;
             }
         }
     }
@@ -3057,6 +2992,7 @@ internal sealed class DeclaratorParser
             case SyntaxKind.CharKeyword:
             case SyntaxKind.ShortKeyword:
             case SyntaxKind.IntKeyword:
+            case SyntaxKind.Int128Keyword:
             case SyntaxKind.LongKeyword:
             case SyntaxKind.FloatKeyword:
             case SyntaxKind.DoubleKeyword:

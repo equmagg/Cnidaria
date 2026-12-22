@@ -294,6 +294,22 @@ internal static class RiscVAssemblyParser
                 ValidateOperandCount(mnemonic, operands, 2, lineNumber);
                 instructions = One(ParseBranch(RVInstrKind.Blt, ImmutableArray.Create("zero", operands[0], operands[1])));
                 return true;
+            case "bgt":
+                ValidateOperandCount(mnemonic, operands, 3, lineNumber);
+                instructions = One(ParseBranch(RVInstrKind.Blt, ImmutableArray.Create(operands[1], operands[0], operands[2])));
+                return true;
+            case "ble":
+                ValidateOperandCount(mnemonic, operands, 3, lineNumber);
+                instructions = One(ParseBranch(RVInstrKind.Bge, ImmutableArray.Create(operands[1], operands[0], operands[2])));
+                return true;
+            case "bgtu":
+                ValidateOperandCount(mnemonic, operands, 3, lineNumber);
+                instructions = One(ParseBranch(RVInstrKind.Bltu, ImmutableArray.Create(operands[1], operands[0], operands[2])));
+                return true;
+            case "bleu":
+                ValidateOperandCount(mnemonic, operands, 3, lineNumber);
+                instructions = One(ParseBranch(RVInstrKind.Bgeu, ImmutableArray.Create(operands[1], operands[0], operands[2])));
+                return true;
         }
 
         instructions = Array.Empty<RVInstruction>();

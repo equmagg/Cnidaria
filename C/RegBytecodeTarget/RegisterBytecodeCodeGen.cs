@@ -154,6 +154,8 @@ public sealed class RegisterBytecodeProgram
 
     private static RuntimeType MapRuntimeType(RuntimeTypeSystem runtimeTypes, QualifiedType type, TargetInfo target)
     {
+        if (GimpleTypes.IsIntegerLike(type) && target.SizeOf(type) == 16)
+            return GetRuntimeAggregate(runtimeTypes, type, target);
         if (type.Type is BuiltinType builtin)
         {
             return GetRuntimePrimitive(runtimeTypes, builtin.BuiltinKind != BuiltinTypeKind.Char ? builtin.BuiltinKind
@@ -295,6 +297,9 @@ public sealed class RegisterBytecodeCodeGenerator
     private readonly Dictionary<int, RuntimeMethod> _runtimeMethodsById = new Dictionary<int, RuntimeMethod>();
     private readonly Dictionary<int, Label> _methodEntryLabels = new Dictionary<int, Label>();
     private readonly List<FunctionPointerFixup> _functionPointerFixups = new List<FunctionPointerFixup>();
+    private readonly List<(int Pc, GimpleLabel Label)> _labelAddressFixups = new();
+    private readonly Dictionary<GimpleLabel, int> _labelAddressPcs = new();
+    private readonly Dictionary<LirBlock, List<GimpleLabel>> _labelAddressBlocks = new();
     private int _entryMethodId;
     private int _writableGlobalDataBlobOffset = -1;
     private readonly List<GlobalPointerFixup> _globalPointerFixups = new();
@@ -526,21 +531,29 @@ public sealed class RegisterBytecodeCodeGenerator
 
     private CodeImage PatchFunctionPointerFixups(CodeImage image)
     {
-        if (_functionPointerFixups.Count == 0)
+        if (_functionPointerFixups.Count == 0 && _labelAddressFixups.Count == 0)
             return image;
 
         var code = image.Code.ToArray();
-        foreach (var fixup in _functionPointerFixups)
+        void Patch(int pc, int targetPc)
         {
-            var targetPc = ResolveMethodEntryPc(image, fixup.MethodId);
-            if ((uint)fixup.Pc >= (uint)code.Length)
-                throw new InvalidOperationException($"Invalid function-pointer fixup PC {fixup.Pc}.");
+            if ((uint)pc >= (uint)code.Length)
+                throw new InvalidOperationException($"Invalid code-address fixup PC {pc}.");
 
-            var old = code[fixup.Pc];
+            InstrDesc old = code[pc];
             if (old.Op is not (Op.LiI32 or Op.LiI64))
-                throw new InvalidOperationException($"Function-pointer fixup at PC {fixup.Pc} points at {old.Op}, not a load-immediate instruction.");
+                throw new InvalidOperationException($"Code-address fixup at PC {pc} points at {old.Op}, not a load-immediate instruction.");
 
-            code[fixup.Pc] = new InstrDesc(old.Op, old.Rd, old.Rs1, old.Rs2, old.Rs3, old.Aux, targetPc);
+            code[pc] = new InstrDesc(old.Op, old.Rd, old.Rs1, old.Rs2, old.Rs3, old.Aux, targetPc);
+        }
+
+        foreach (FunctionPointerFixup fixup in _functionPointerFixups)
+            Patch(fixup.Pc, ResolveMethodEntryPc(image, fixup.MethodId));
+        foreach ((int pc, GimpleLabel label) in _labelAddressFixups)
+        {
+            Patch(pc, _labelAddressPcs.TryGetValue(label, out int targetPc)
+                ? targetPc
+                : throw new InvalidOperationException($"The address of label '{label.Name}' names a function that was not emitted."));
         }
 
         return new CodeImage(
@@ -556,7 +569,7 @@ public sealed class RegisterBytecodeCodeGenerator
             ImmutableArray<VTableSlotRecord>.Empty,
             image.Blob,
             validate: true,
-            codeAddressRelocations: image.CodeAddressRelocations.AddRange(_functionPointerFixups.Select(f => f.Pc)));
+            codeAddressRelocations: image.CodeAddressRelocations.AddRange(_functionPointerFixups.Select(f => f.Pc)).AddRange(_labelAddressFixups.Select(f => f.Pc)));
     }
 
     private RuntimeMethod GetRuntimeMethod(int methodId)
@@ -689,26 +702,31 @@ public sealed class RegisterBytecodeCodeGenerator
         public int ByteOffset { get; }
         public Symbol? Target { get; }
         public string? Text { get; }
+        public GimpleLabel? Label { get; }
         public long Addend { get; }
         public int UnitIndex { get; }
 
-        private GlobalPointerFixup(int byteOffset, Symbol? target, string? text, long addend, int unitIndex = -1)
+        private GlobalPointerFixup(int byteOffset, Symbol? target, string? text, GimpleLabel? label, long addend, int unitIndex = -1)
         {
             ByteOffset = byteOffset;
             Target = target;
             Text = text;
+            Label = label;
             Addend = addend;
             UnitIndex = unitIndex;
         }
 
         public static GlobalPointerFixup ForSymbol(int byteOffset, Symbol target, long addend)
-            => new GlobalPointerFixup(byteOffset, target, null, addend);
+            => new GlobalPointerFixup(byteOffset, target, null, null, addend);
 
         public static GlobalPointerFixup ForText(int byteOffset, string text)
-            => new GlobalPointerFixup(byteOffset, null, text, 0);
+            => new GlobalPointerFixup(byteOffset, null, text, null, 0);
+
+        public static GlobalPointerFixup ForLabel(int byteOffset, GimpleLabel label)
+            => new GlobalPointerFixup(byteOffset, null, null, label, 0);
 
         public GlobalPointerFixup Rebase(int regionOffset, int unitIndex)
-            => new GlobalPointerFixup(checked(ByteOffset + regionOffset), Target, Text, Addend, unitIndex);
+            => new GlobalPointerFixup(checked(ByteOffset + regionOffset), Target, Text, Label, Addend, unitIndex);
     }
 
     private static bool IsReadOnlyGlobal(LirGlobal global)
@@ -850,6 +868,12 @@ public sealed class RegisterBytecodeCodeGenerator
             throw new NotSupportedException($"Unsupported global initializer expression '{expression.GetType().Name}'.");
 
         var value = constant.Value;
+        if (value is GimpleLabelAddress labelAddress)
+        {
+            _pendingPointerFixups.Add(GlobalPointerFixup.ForLabel(destinationOffset, labelAddress.Label));
+            return;
+        }
+
         if (value is string literal && type.Type is not ArrayType)
         {
             _pendingPointerFixups.Add(GlobalPointerFixup.ForText(destinationOffset, literal));
@@ -878,7 +902,7 @@ public sealed class RegisterBytecodeCodeGenerator
         }
 
         var size = Math.Min(Math.Max(1, _target.SizeOf(type)), availableSize);
-        var integer = ConvertGlobalIntegerConstant(value);
+        UInt128 integer = IntegerConstantEvaluator.Bits128(value);
         for (var index = 0; index < size; index++)
             destination[destinationOffset + index] = unchecked((byte)(integer >> (index * 8)));
     }
@@ -950,6 +974,14 @@ public sealed class RegisterBytecodeCodeGenerator
         var jumpOnlyBlocks = allocation.FindJumpOnlyBlocks();
         foreach (var pair in jumpOnlyBlocks)
             labels[pair.Key] = labels[pair.Value];
+        _labelAddressBlocks.Clear();
+        foreach (LirLabelSymbol labelSymbol in function.LabelAddresses)
+        {
+            LirBlock block = jumpOnlyBlocks.TryGetValue(labelSymbol.Block, out LirBlock? target) ? target : labelSymbol.Block;
+            if (!_labelAddressBlocks.TryGetValue(block, out List<GimpleLabel>? blockLabels))
+                _labelAddressBlocks.Add(block, blockLabels = new List<GimpleLabel>());
+            blockLabels.Add(labelSymbol.Label);
+        }
 
         var context = new FunctionEmissionContext(this, function, unitIndex, allocation, labels, jumpOnlyBlocks);
         _assembler.BeginMethod(methodId, GetMethodEntryLabel(methodId), -1, ToStackFrameLayout(allocation.Frame));
@@ -1156,7 +1188,9 @@ public sealed class RegisterBytecodeCodeGenerator
             // Internal names belong to the initializer's translation unit, not the startup function's
             foreach (var fixup in _owner._globalPointerFixups)
             {
-                if (fixup.Text is not null)
+                if (fixup.Label is not null)
+                    MaterializeLabelAddress(fixup.Label, GpScratch0);
+                else if (fixup.Text is not null)
                     LoadCStringLiteral(fixup.Text, GpScratch0);
                 else if (fixup.Target is null || !TryMaterializeStaticSymbolAddress(fixup.Target, GpScratch0, fixup.UnitIndex) &&
                          !(fixup.Target is FunctionSymbol function && TryMaterializeFunctionPointer(function, GpScratch0, fixup.UnitIndex)))
@@ -1208,6 +1242,11 @@ public sealed class RegisterBytecodeCodeGenerator
                     continue;
                 _currentBlock = block;
                 _asm.Bind(_labels[block]);
+                if (_owner._labelAddressBlocks.TryGetValue(block, out List<GimpleLabel>? addressLabels))
+                {
+                    foreach (GimpleLabel addressLabel in addressLabels)
+                        _owner._labelAddressPcs.Add(addressLabel, _asm.Pc);
+                }
                 foreach (var instruction in block.Instructions)
                     EmitInstruction(instruction);
             }
@@ -1324,6 +1363,10 @@ public sealed class RegisterBytecodeCodeGenerator
 
                 case LirInstructionKind.Switch:
                     EmitSwitch(instruction);
+                    break;
+
+                case LirInstructionKind.IndirectJump:
+                    EmitRaw(Op.JIndirect, MachineRegister.Invalid, LoadOperand(instruction.Operands[0], GpScratch0));
                     break;
 
                 case LirInstructionKind.Return:
@@ -2006,11 +2049,11 @@ public sealed class RegisterBytecodeCodeGenerator
             var ap = LoadOperand(instruction.Operands[0], GpScratch0);
             EmitMem(Op.LdPtr, GpScratch1, ap, 0, MachineRegister.Invalid, MemoryBase.Register, _owner._target.PointerAlignment);
             AlignPointerRegister(GpScratch1, align);
+            int homeSlotSize = CAbi.VariadicHomeSlotSize(_owner._target, _owner._allocationOptions.StackArgumentSlotSize);
+            EmitI64Imm(Op.I64AddImm, GpScratch2, GpScratch1, CAbi.AlignUp(size, homeSlotSize));
+            EmitMem(Op.StPtr, GpScratch2, ap, 0, MachineRegister.Invalid, MemoryBase.Register, _owner._target.PointerAlignment);
             var destination = GetWritableRegister(instruction.Result, GpScratch0, FpScratch0);
             MoveRegister(destination, GpScratch1);
-            var homeSlotSize = CAbi.VariadicHomeSlotSize(_owner._target, _owner._allocationOptions.StackArgumentSlotSize);
-            EmitI64Imm(Op.I64AddImm, GpScratch1, GpScratch1, CAbi.AlignUp(size, homeSlotSize));
-            EmitMem(Op.StPtr, GpScratch1, ap, 0, MachineRegister.Invalid, MemoryBase.Register, _owner._target.PointerAlignment);
             StoreWritableRegisterIfSpilled(instruction.Result, destination);
         }
 
@@ -2045,14 +2088,26 @@ public sealed class RegisterBytecodeCodeGenerator
             var homeSlotSize = CAbi.VariadicHomeSlotSize(_owner._target, _owner._allocationOptions.StackArgumentSlotSize);
             var baseOffset = checked(_allocation.Frame.OutgoingArgumentAreaOffset + CAbi.AlignUp(normalStackBytes, homeSlotSize));
 
+            int offset = baseOffset;
             for (var i = 0; i < variadicCount; i++)
             {
                 var operand = instruction.Operands[firstVariadicOperand + i];
-                if (IsAggregateType(operand.Type))
-                    throw Unsupported(instruction, "Aggregate variadic arguments are not supported yet.");
-                var source = LoadOperand(operand, IsFloatType(operand.Type) ? FpScratch0 : GpScratch0);
-                EmitMem(StoreOpForType(operand.Type), source, MachineRegister.Invalid,
-                    checked(baseOffset + i * homeSlotSize), MachineRegister.Invalid, MemoryBase.StackPointer, AlignmentOf(operand.Type));
+                offset = CAbi.AlignUp(offset, _owner._target.AlignOf(operand.Type));
+                if (GimpleTypes.IsIntegerLike(operand.Type) && _owner._target.SizeOf(operand.Type) == 16)
+                {
+                    MaterializeOperandStorageAddress(operand, GpScratch1, instruction);
+                    EmitI64Imm(Op.I64AddImm, GpScratch0, Sp, offset);
+                    EmitRaw(Op.CpBlk, GpScratch0, GpScratch1, MachineRegister.Invalid, imm: 16);
+                }
+                else
+                {
+                    if (IsAggregateType(operand.Type))
+                        throw Unsupported(instruction, "Aggregate variadic arguments are not supported yet.");
+                    MachineRegister source = LoadOperand(operand, IsFloatType(operand.Type) ? FpScratch0 : GpScratch0);
+                    EmitMem(StoreOpForType(operand.Type), source, MachineRegister.Invalid,
+                        offset, MachineRegister.Invalid, MemoryBase.StackPointer, AlignmentOf(operand.Type));
+                }
+                offset = checked(offset + CAbi.AlignUp(_owner._target.SizeOf(operand.Type), homeSlotSize));
             }
 
             EmitI64Imm(Op.I64AddImm, VarArgsRegister, Sp, baseOffset);
@@ -2178,21 +2233,47 @@ public sealed class RegisterBytecodeCodeGenerator
                 return;
             }
 
-            var integerLeft = LoadOperand(instruction.Operands[0], GpScratch1);
-            var integerRight = LoadOperand(instruction.Operands[1], GpScratch2);
             var is64 = Is64BitInteger(leftType) || Is64BitInteger(rightType) || IsPointerLike(leftType) || IsPointerLike(rightType);
             var unsigned = IsPointerLike(leftType) || IsPointerLike(rightType) || IsUnsignedInteger(leftType) || IsUnsignedInteger(rightType);
+            var inverted = trueFallsThrough && !falseFallsThrough;
+            var comparison = inverted ? InvertComparisonOperator(instruction.Operator) : instruction.Operator;
+            var target = LabelOf(inverted ? instruction.FalseTarget : instruction.TrueTarget);
 
-            if (trueFallsThrough && !falseFallsThrough)
+            if (!TryEmitImmediateComparisonBranch(instruction.Operands[0], instruction.Operands[1], comparison, is64, unsigned, target))
             {
-                _asm.Branch(SelectIntegerBranchOp(InvertComparisonOperator(instruction.Operator), is64, unsigned), integerLeft, integerRight, LabelOf(instruction.FalseTarget));
-                return;
+                var integerLeft = LoadOperand(instruction.Operands[0], GpScratch1);
+                var integerRight = LoadOperand(instruction.Operands[1], GpScratch2);
+                _asm.Branch(SelectIntegerBranchOp(comparison, is64, unsigned), integerLeft, integerRight, target);
             }
 
-            _asm.Branch(SelectIntegerBranchOp(instruction.Operator, is64, unsigned), integerLeft, integerRight, LabelOf(instruction.TrueTarget));
-            if (!falseFallsThrough)
+            if (!inverted && !falseFallsThrough)
                 _asm.J(LabelOf(instruction.FalseTarget));
         }
+
+        private bool TryEmitImmediateComparisonBranch(LirOperand left, LirOperand right, string comparison, bool is64, bool unsigned, Label target)
+        {
+            if (left.Kind == LirOperandKind.Immediate && right.Kind != LirOperandKind.Immediate)
+                return TryEmitImmediateComparisonBranch(right, left, SwapComparisonOperator(comparison), is64, unsigned, target);
+
+            if (right.Kind != LirOperandKind.Immediate || !TryGetIntegerImmediate(right.Immediate, out var value))
+                return false;
+            if (!Assembler.TrySelectImmediateBranch(SelectIntegerBranchOp(comparison, is64, unsigned), value, out var op, out var immediate))
+                return false;
+
+            _asm.BranchImmediate(op, LoadOperand(left, GpScratch1), immediate, target);
+            return true;
+        }
+
+        private static string SwapComparisonOperator(string op)
+            => op switch
+            {
+                "<" => ">",
+                "<=" => ">=",
+                ">" => "<",
+                ">=" => "<=",
+                "==" or "!=" => op,
+                _ => throw new ArgumentOutOfRangeException(nameof(op)),
+            };
 
         private static string InvertComparisonOperator(string op)
             => op switch
@@ -2654,6 +2735,14 @@ public sealed class RegisterBytecodeCodeGenerator
                    || _owner._hostExternMethodIdsByName.TryGetValue(function.Name, out methodId);
         }
 
+        private void MaterializeLabelAddress(GimpleLabel label, MachineRegister destination)
+        {
+            int pc = _owner._target.PointerSize == 4
+                ? _asm.Emit(InstrDesc.Li(Op.LiI32, destination, 0))
+                : _asm.Emit(InstrDesc.Li(Op.LiI64, destination, 0));
+            _owner._labelAddressFixups.Add((pc, label));
+        }
+
         private bool TryMaterializeFunctionPointer(FunctionSymbol function, MachineRegister destination, int? unitIndex = null)
         {
             if (!TryGetCallableMethodId(function, out var methodId, out var isPrintf, unitIndex))
@@ -2749,6 +2838,11 @@ public sealed class RegisterBytecodeCodeGenerator
                 case LirOperandKind.Symbol:
                     if (operand.Symbol is null)
                         throw new InvalidOperationException("Symbol operand has no symbol.");
+                    if (operand.Symbol is LirLabelSymbol labelSymbol)
+                    {
+                        MaterializeLabelAddress(labelSymbol.Label, preferred);
+                        return preferred;
+                    }
                     if (TryMaterializeStaticSymbolAddress(operand.Symbol, preferred))
                         return preferred;
                     if (operand.Symbol is FunctionSymbol function)
@@ -3655,7 +3749,7 @@ public sealed class RegisterBytecodeCodeGenerator
             => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;
 
         private static bool IsAggregateType(QualifiedType type)
-            => CAbi.IsAggregate(type);
+            => CAbi.IsAggregate(type) || type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Int128 or BuiltinTypeKind.UnsignedInt128;
 
         private static bool IsIntegerLike(QualifiedType type)
             => (type.Type.Kind is TypeKind.Builtin or TypeKind.Enum) && !IsFloatType(type) && !IsVoid(type);

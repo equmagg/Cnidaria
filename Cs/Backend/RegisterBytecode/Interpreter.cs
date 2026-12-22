@@ -545,6 +545,14 @@ namespace Cnidaria.Cs
                     case Op.J:
                         _pc = unchecked((int)ins.Imm);
                         break;
+                    case Op.JIndirect:
+                        {
+                            long targetPc = GetGpr(ins.Rs1);
+                            if (targetPc < _image.Methods[_currentMethodIndex].EntryPc || targetPc >= _image.GetMethodEndPc(_currentMethodIndex))
+                                throw new InvalidOperationException($"Indirect jump target PC {targetPc} lies outside the method at PC {executingPc}");
+                            _pc = (int)targetPc;
+                        }
+                        break;
                     case Op.Leave:
                         Leave(unchecked((int)ins.Imm));
                         break;
@@ -651,6 +659,18 @@ namespace Cnidaria.Cs
                     case Op.BrF64LeUn: if (!(F64(ins.Rs1) > F64(ins.Rs2))) _pc = unchecked((int)ins.Imm); break;
                     case Op.BrF64GtUn: if (!(F64(ins.Rs1) <= F64(ins.Rs2))) _pc = unchecked((int)ins.Imm); break;
                     case Op.BrF64GeUn: if (!(F64(ins.Rs1) < F64(ins.Rs2))) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI32EqImm: if ((int)GetGpr(ins.Rs1) == ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI32NeImm: if ((int)GetGpr(ins.Rs1) != ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI32LtImm: if ((int)GetGpr(ins.Rs1) < ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI32GeImm: if ((int)GetGpr(ins.Rs1) >= ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrU32LtImm: if ((uint)GetGpr(ins.Rs1) < (uint)ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrU32GeImm: if ((uint)GetGpr(ins.Rs1) >= (uint)ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI64EqImm: if (GetGpr(ins.Rs1) == ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI64NeImm: if (GetGpr(ins.Rs1) != ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI64LtImm: if (GetGpr(ins.Rs1) < ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrI64GeImm: if (GetGpr(ins.Rs1) >= ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrU64LtImm: if ((ulong)GetGpr(ins.Rs1) < (ulong)(long)ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
+                    case Op.BrU64GeImm: if ((ulong)GetGpr(ins.Rs1) >= (ulong)(long)ins.BranchImmediate) _pc = unchecked((int)ins.Imm); break;
 
                     case Op.MovI:
                     case Op.MovRef:

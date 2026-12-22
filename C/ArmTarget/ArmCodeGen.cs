@@ -36,6 +36,8 @@ public sealed class ArmCodeGenerator
     private readonly ArmCodeGeneratorOptions _options;
     private readonly Dictionary<FunctionSymbol, string> _functionLabels = new Dictionary<FunctionSymbol, string>();
     private readonly Dictionary<string, string> _functionLabelsByName = new Dictionary<string, string>(StringComparer.Ordinal);
+    private readonly Dictionary<GimpleLabel, string> _labelAddressLabels = new Dictionary<GimpleLabel, string>();
+    private readonly Dictionary<LirBlock, List<string>> _labelAddressBlocks = new Dictionary<LirBlock, List<string>>();
     private readonly Dictionary<Symbol, string> _dataLabels = new Dictionary<Symbol, string>();
     private readonly Dictionary<string, string> _dataLabelsByName = new Dictionary<string, string>(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _stringLabels = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -285,6 +287,8 @@ public sealed class ArmCodeGenerator
             var label = CreateUniqueGlobalLabel(symbol.Name);
             _functionLabels.Add(symbol, label);
             _functionLabelsByName.Add(symbol.Name, label);
+            foreach (LirLabelSymbol labelAddress in function.LabelAddresses)
+                _labelAddressLabels.Add(labelAddress.Label, CreateLocalLabel($"{label}_{labelAddress.Label.Name}"));
         }
     }
 
@@ -530,6 +534,12 @@ public sealed class ArmCodeGenerator
 
     private int EmitConstantInitializer(DataSectionBuilder section, QualifiedType type, object? value, int availableSize)
     {
+        if (value is GimpleLabelAddress labelAddress)
+        {
+            EmitPointerRelocation(section, GetLabelAddressLabel(labelAddress.Label));
+            return Math.Min(availableSize, _target.PointerSize);
+        }
+
         if (value is string text)
         {
             if (type.Type is ArrayType)
@@ -566,6 +576,15 @@ public sealed class ArmCodeGenerator
             return Math.Min(availableSize, 8);
         }
 
+        if (GimpleTypes.IsIntegerLike(type) && _target.SizeOf(type) == 16)
+        {
+            UInt128 bits = IntegerConstantEvaluator.Bits128(value);
+            int count = Math.Min(16, availableSize);
+            for (int i = 0; i < count; ++i)
+                section.EmitByte((byte)(bits >> ((_target.Endianness == TargetEndianness.Big ? 15 - i : i) * 8)));
+            return count;
+        }
+
         var size = Math.Min(Math.Max(1, _target.SizeOf(type)), availableSize);
         section.EmitInteger(ConvertIntegerConstant(value), size, _target.Endianness);
         return size;
@@ -587,8 +606,16 @@ public sealed class ArmCodeGenerator
         _text.Reference(symbol);
     }
 
+    private string GetLabelAddressLabel(GimpleLabel label)
+        => _labelAddressLabels.TryGetValue(label, out string? text)
+            ? text
+            : throw new InvalidOperationException($"The address of label '{label.Name}' names a function that was not emitted.");
+
     private string GetSymbolLabel(Symbol symbol)
     {
+        if (symbol is LirLabelSymbol labelSymbol)
+            return GetLabelAddressLabel(labelSymbol.Label);
+
         if (symbol is FunctionSymbol function)
         {
             if (_functionLabels.TryGetValue(function, out var functionLabel))
@@ -622,6 +649,14 @@ public sealed class ArmCodeGenerator
         var jumpOnlyBlocks = allocation.FindJumpOnlyBlocks();
         foreach (var pair in jumpOnlyBlocks)
             blockLabels[pair.Key] = blockLabels[pair.Value];
+        _labelAddressBlocks.Clear();
+        foreach (LirLabelSymbol labelSymbol in function.LabelAddresses)
+        {
+            LirBlock block = jumpOnlyBlocks.TryGetValue(labelSymbol.Block, out LirBlock? target) ? target : labelSymbol.Block;
+            if (!_labelAddressBlocks.TryGetValue(block, out List<string>? labels))
+                _labelAddressBlocks.Add(block, labels = new List<string>());
+            labels.Add(_labelAddressLabels[labelSymbol.Label]);
+        }
 
         var context = new FunctionEmissionContext(this, function, allocation, label, blockLabels, jumpOnlyBlocks);
         var startOffset = _text.ByteLength;
@@ -880,7 +915,8 @@ public sealed class ArmCodeGenerator
         => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;
 
     private static bool IsAggregateType(QualifiedType type)
-        => type.Type.Kind is TypeKind.Struct or TypeKind.Union or TypeKind.Array;
+        => type.Type.Kind is TypeKind.Struct or TypeKind.Union or TypeKind.Array ||
+            type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Int128 or BuiltinTypeKind.UnsignedInt128;
 
     private static bool IsFloatType(QualifiedType type)
         => IsFloat32(type) || IsFloat64(type);
@@ -1182,6 +1218,11 @@ public sealed class ArmCodeGenerator
                 _fallthroughBlock = NextEmittedBlock(blockIndex);
                 ClearIntegerRepresentationFacts();
                 _owner._text.DefineLabel(LabelOf(block));
+                if (_owner._labelAddressBlocks.TryGetValue(block, out List<string>? addressLabels))
+                {
+                    foreach (string addressLabel in addressLabels)
+                        _owner._text.DefineLabel(addressLabel);
+                }
                 foreach (var instruction in block.Instructions)
                 {
                     EmitInstruction(instruction);
@@ -1313,6 +1354,10 @@ public sealed class ArmCodeGenerator
                     break;
                 case LirInstructionKind.Switch:
                     EmitSwitch(instruction);
+                    break;
+                case LirInstructionKind.IndirectJump:
+                    Emit(ArmInstruction.Unary(_owner._machineTarget.Is64Bit ? ArmInstrKind.Br : ArmInstrKind.Bx,
+                        Reg(ToArm(LoadOperand(instruction.Operands[0], Scratch0)), _owner._target.PointerSize)));
                     break;
                 case LirInstructionKind.Return:
                     EmitReturn(instruction);
@@ -1625,7 +1670,7 @@ public sealed class ArmCodeGenerator
 
         private void EmitVaArg(LirInstruction instruction)
         {
-            if (instruction.Operands.Length != 4)
+            if (instruction.Operands.Length is not (4 or 5))
                 throw Unsupported(instruction, "VaArg expects a va_list pointer, kind, size, and alignment.");
             if (instruction.Result is null)
                 return;
@@ -1644,12 +1689,15 @@ public sealed class ArmCodeGenerator
             var loadedAp = LoadOperand(instruction.Operands[0], Scratch4);
             if (loadedAp != Scratch4)
                 MoveRegister(Scratch4, loadedAp, _owner._target.PointerSize);
+            bool indirect = CAbi.PassesVariadicByReference(_owner._target, size);
             LoadFromMemory(Scratch1, Scratch4, 0, _owner._target.PointerSize, false);
-            AlignPointerRegister(Scratch1, align);
+            AlignPointerRegister(Scratch1, indirect ? 1 : Math.Min(align, CAbi.MaxArgumentAlignment(_owner._target)));
             var destination = GetWritableRegister(instruction.Result!, Scratch0);
             MoveRegister(destination, Scratch1, _owner._target.PointerSize);
-            AddImmediate(Scratch1, Scratch1, AlignUp(size, _owner._target.PointerSize));
+            AddImmediate(Scratch1, Scratch1, indirect ? _owner._target.PointerSize : AlignUp(size, _owner._target.PointerSize));
             StoreToMemory(Scratch1, Scratch4, 0, _owner._target.PointerSize);
+            if (indirect)
+                LoadFromMemory(destination, destination, 0, _owner._target.PointerSize, false);
             StoreWritableRegisterIfSpilled(instruction.Result!, destination);
         }
 
@@ -1659,9 +1707,26 @@ public sealed class ArmCodeGenerator
             if (loadedAp != Scratch4)
                 MoveRegister(Scratch4, loadedAp, 8);
 
+            AbiValue value = default;
+            bool gathers = instruction.Operands.Length == 5 && instruction.Operands[4].Type.Type is PointerType pointer &&
+                CAbi.GathersVariadicAggregate(_owner._target, pointer.PointeeType, out value);
+            bool indirect = !gathers && CAbi.PassesVariadicByReference(_owner._target, size);
+            if (indirect)
+                (kind, size, align) = (0, 8, 8);
             var overflowLabel = _owner.CreateLocalLabel(_functionLabel + "_va_overflow");
             var doneLabel = _owner.CreateLocalLabel(_functionLabel + "_va_done");
-            if (kind == 0 && size <= 16)
+            if (gathers)
+            {
+                EmitAapcs64RegisterVaArg(Scratch4, 16, 28, value.Segments.Length * 16, 16, overflowLabel);
+                MachineRegister gathered = LoadOperand(instruction.Operands[4], Scratch2);
+                for (int i = 0; i < value.Segments.Length; i++)
+                {
+                    LoadFromMemory(FpScratch0, Scratch1, i * 16, value.Segments[i].Size, false);
+                    StoreToMemory(FpScratch0, gathered, value.Segments[i].Offset, value.Segments[i].Size);
+                }
+                MoveRegister(Scratch1, gathered, 8);
+            }
+            else if (kind == 0 && size <= 16)
                 EmitAapcs64RegisterVaArg(Scratch4, 8, 24, AlignUp(size, 8), Math.Min(Math.Max(align, 1), 16), overflowLabel);
             else if (kind == 1 && size <= 16)
                 EmitAapcs64RegisterVaArg(Scratch4, 16, 28, 16, 16, overflowLabel);
@@ -1674,7 +1739,10 @@ public sealed class ArmCodeGenerator
             _owner._text.DefineLabel(doneLabel);
 
             var destination = GetWritableRegister(instruction.Result!, Scratch0);
-            MoveRegister(destination, Scratch1, 8);
+            if (indirect)
+                LoadFromMemory(destination, Scratch1, 0, 8, false);
+            else
+                MoveRegister(destination, Scratch1, 8);
             StoreWritableRegisterIfSpilled(instruction.Result!, destination);
         }
 
@@ -1704,9 +1772,10 @@ public sealed class ArmCodeGenerator
                 Reg(ToArm(Scratch3), 8),
                 Reg(ToArm(Scratch2), 8)));
             AddImmediate(Scratch1, Scratch1, needed);
+            // An argument that did not fit used up the registers left over
+            StoreToMemory(Scratch1, ap, offsetField, 4);
             Emit(ArmInstruction.Binary(ArmInstrKind.Cmp, Reg(ToArm(Scratch1), 8), ArmOperand.ImmediateOperand(0)));
             EmitConditionalJump(ArmCondition.Gt, overflowLabel);
-            StoreToMemory(Scratch1, ap, offsetField, 4);
             MoveRegister(Scratch1, Scratch3, 8);
         }
 
@@ -2273,6 +2342,13 @@ public sealed class ArmCodeGenerator
                     break;
                 case "*":
                     Emit(ArmInstruction.Ternary(ArmInstrKind.Mul, Reg(ToArm(destination), size), Reg(ToArm(left), size), Reg(ToArm(right), size)));
+                    break;
+                case "h*":
+                    Emit(ArmInstruction.Ternary(
+                        IsSignedIntegerType(instruction.Operands[0].Type) ? ArmInstrKind.Smulh : ArmInstrKind.Umulh,
+                        Reg(ToArm(destination), size),
+                        Reg(ToArm(left), size),
+                        Reg(ToArm(right), size)));
                     break;
                 case "/":
                     Emit(ArmInstruction.Ternary(
@@ -3780,7 +3856,7 @@ public sealed class ArmCodeGenerator
             foreach (var (move, from, to) in RegisterMoveSequencer.Order(destinations, sources, register => IsVectorRegister(register) ? FpScratch0 : Scratch0))
             {
                 if (from != MachineRegister.Invalid)
-                    MoveRegister(to, from, move < 0 ? 8 : RegisterSize(parts[move].Type));
+                    MoveRegister(to, from, move < 0 ? _owner._target.RegisterSize : RegisterSize(parts[move].Type));
                 else
                     LoadOperandIntoAs(parts[move], to, parts[move].Type, instruction);
             }

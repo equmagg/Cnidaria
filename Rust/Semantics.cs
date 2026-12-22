@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
@@ -16,6 +17,7 @@ public sealed class CompilationOptions
     public bool IsLibrary { get; init; }
     public bool OverflowChecks { get; init; } = true;
     public TargetArchitectureKind? TargetArchitecture { get; init; }
+    public OperatingSystemKind TargetOperatingSystem { get; init; }
 }
 
 public readonly record struct SemanticDiagnostic(string Code, string Message, SyntaxTree SyntaxTree, TextSpan Position) : IDiagnostic
@@ -49,6 +51,8 @@ public sealed class Compilation
     internal Binder Binding => _binding.Value;
 
     public Compilation(SyntaxTree root, CompilationOptions? options = null, IReadOnlyDictionary<string, SyntaxTree>? modules = null)
+        : this(root, options, modules, null) { }
+    internal Compilation(SyntaxTree root, CompilationOptions? options, IReadOnlyDictionary<string, SyntaxTree>? modules, ImmutableArray<Compilation>? references)
     {
         ArgumentNullException.ThrowIfNull(root);
         Options = options ?? new CompilationOptions();
@@ -62,8 +66,11 @@ public sealed class Compilation
         if (SyntaxTrees.Length != ModuleSources.Count + 1)
             throw new ArgumentException("Each module must have its own syntax tree.", nameof(modules));
         _models = SyntaxTrees.ToImmutableDictionary(t => t, t => new SemanticModel(this, t));
-        bool noCore = root.Root.Attributes.Any(a => a.IsInner && a.Path?.Segments.SingleOrDefault()?.Identifier.ValueText == "no_core");
-        References = noCore ? [] : [CoreLibrary.For(Options.PointerWidth)];
+        bool CrateAttribute(string name) => root.Root.Attributes.Any(a => a.IsInner && a.Path?.Segments.SingleOrDefault()?.Identifier.ValueText == name);
+        if (references is ImmutableArray<Compilation> explicitReferences) References = explicitReferences;
+        else if (CrateAttribute("no_core")) References = [];
+        else if (CrateAttribute("no_std")) References = [StandardLibrary.Core(Options.PointerWidth), StandardLibrary.Alloc(Options.PointerWidth)];
+        else References = [StandardLibrary.Core(Options.PointerWidth), StandardLibrary.Alloc(Options.PointerWidth), StandardLibrary.Std(Options)];
         _binding = new Lazy<Binder>(() =>
         {
             var binder = new Binder(this);
@@ -185,15 +192,31 @@ public sealed class Compilation
     }
 }
 
-///<summary>Compiles the embedded core crate once per pointer width for every crate that does not opt out with #![no_core]</summary>
-internal static class CoreLibrary
+///<summary>Compiles the embedded core and alloc crates once per pointer width, and std once per target, for the crates that do not opt out with #![no_core] or #![no_std]</summary>
+internal static class StandardLibrary
 {
-    private static readonly Lazy<Compilation> Core32 = new(() => Create(32)), Core64 = new(() => Create(64));
-    internal static Compilation For(int pointerWidth) => pointerWidth == 32 ? Core32.Value : Core64.Value;
-
-    private static Compilation Create(int pointerWidth)
+    private static readonly Lazy<Compilation> Core32 = new(() => Create("core", new CompilationOptions { CrateName = "core", PointerWidth = 32, IsLibrary = true }, []));
+    private static readonly Lazy<Compilation> Core64 = new(() => Create("core", new CompilationOptions { CrateName = "core", PointerWidth = 64, IsLibrary = true }, []));
+    private static readonly Lazy<Compilation> Alloc32 = new(() => Create("alloc", new CompilationOptions { CrateName = "alloc", PointerWidth = 32, IsLibrary = true }, [Core(32)]));
+    private static readonly Lazy<Compilation> Alloc64 = new(() => Create("alloc", new CompilationOptions { CrateName = "alloc", PointerWidth = 64, IsLibrary = true }, [Core(64)]));
+    private static readonly ConcurrentDictionary<(int, TargetArchitectureKind?, OperatingSystemKind), Lazy<Compilation>> Stds = new();
+    internal static Compilation Core(int pointerWidth) => pointerWidth == 32 ? Core32.Value : Core64.Value;
+    internal static Compilation Alloc(int pointerWidth) => pointerWidth == 32 ? Alloc32.Value : Alloc64.Value;
+    // std depends on the target through cfg and inline asm, so it is built for each target a crate names
+    internal static Compilation Std(CompilationOptions options)
     {
-        SyntaxTree root = Parse("lib");
+        var key = (options.PointerWidth, options.TargetArchitecture, options.TargetOperatingSystem);
+        var std = new CompilationOptions
+        {
+            CrateName = "std", PointerWidth = options.PointerWidth, IsLibrary = true,
+            TargetArchitecture = options.TargetArchitecture, TargetOperatingSystem = options.TargetOperatingSystem
+        };
+        return Stds.GetOrAdd(key, _ => new Lazy<Compilation>(() => Create("std", std, [Core(options.PointerWidth), Alloc(options.PointerWidth)]))).Value;
+    }
+
+    private static Compilation Create(string crate, CompilationOptions options, ImmutableArray<Compilation> references)
+    {
+        SyntaxTree root = Parse(crate, "lib");
         var modules = new Dictionary<string, SyntaxTree>(StringComparer.Ordinal);
         void Modules(IEnumerable<ItemSyntax> items, string prefix)
         {
@@ -201,27 +224,28 @@ internal static class CoreLibrary
             {
                 string name = prefix.Length == 0 ? Binder.Name(module.Identifier) : prefix + "::" + Binder.Name(module.Identifier);
                 if (module.Body is not null) { Modules(module.Body.Items, name); continue; }
-                SyntaxTree tree = Parse(name.Replace("::", "/"));
+                SyntaxTree tree = Parse(crate, name.Replace("::", "/"));
                 modules.Add(name, tree);
                 Modules(tree.Root.Items, name);
             }
         }
         Modules(root.Root.Items, "");
-        var compilation = Compilation.Create(root, new CompilationOptions { CrateName = "core", PointerWidth = pointerWidth, IsLibrary = true }, modules);
+        var compilation = new Compilation(root, options, modules, references);
         ImmutableArray<IDiagnostic> diagnostics = compilation.GetDiagnostics();
-        if (!diagnostics.IsEmpty) throw new InvalidOperationException("The Rust core library does not compile:" + Environment.NewLine + string.Join(Environment.NewLine, diagnostics));
+        if (!diagnostics.IsEmpty) throw new InvalidOperationException($"The Rust {crate} library does not compile:{Environment.NewLine}{string.Join(Environment.NewLine, diagnostics)}");
         return compilation;
     }
 
-    private static SyntaxTree Parse(string module)
+    private static SyntaxTree Parse(string crate, string module)
     {
-        Assembly assembly = typeof(CoreLibrary).Assembly;
+        Assembly assembly = typeof(StandardLibrary).Assembly;
         string resource = module.Replace('/', '.');
-        string[] candidates = [".Rust.Library.core." + resource + ".rs", ".Rust.Library.core." + resource + ".mod.rs"];
+        string[] candidates = [$".Rust.Library.{crate}.{resource}.rs", $".Rust.Library.{crate}.{resource}.mod.rs"];
         string name = assembly.GetManifestResourceNames().Single(n => candidates.Any(c => n.EndsWith(c, StringComparison.Ordinal)));
         using Stream stream = assembly.GetManifestResourceStream(name)!;
         using var reader = new StreamReader(stream);
-        return SyntaxTree.ParseText(reader.ReadToEnd(), filePath: "core/src/" + module + (name.EndsWith(".mod.rs", StringComparison.Ordinal) ? "/mod.rs" : ".rs"));
+        string file = name.EndsWith(".mod.rs", StringComparison.Ordinal) ? "/mod.rs" : ".rs";
+        return SyntaxTree.ParseText(reader.ReadToEnd(), filePath: $"{crate}/src/{module}{file}");
     }
 }
 

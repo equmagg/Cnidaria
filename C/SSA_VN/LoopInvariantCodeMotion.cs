@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 
 namespace Cnidaria.C;
 
@@ -90,7 +91,7 @@ internal static class LoopInvariantCodeMotion
 
             foreach (var statement in block.Statements)
             {
-                if (statement is GimpleAsmStatement)
+                if (statement is GimpleAsmStatement or GimpleIndirectGotoStatement)
                     return false;
                 statements++;
             }
@@ -893,6 +894,9 @@ internal static class LoopInvariantCodeMotion
             case GimpleSwitchStatement dispatch:
                 nodes += CountNodes(dispatch.Expression);
                 break;
+            case GimpleIndirectGotoStatement indirectGoto:
+                nodes += CountNodes(indirectGoto.Target);
+                break;
         }
         return nodes;
     }
@@ -934,7 +938,9 @@ internal static class LoopInvariantCodeMotion
             names.Add(block.Label!.Name);
         foreach (var loop in analysis.Loops)
         {
-            if (loop.Preheader is not null)
+            // An indirect goto lands at the address of the header itself, so no block can be put in front of that entry
+            if (loop.Preheader is not null ||
+                loop.Header.UniquePredecessors.Any(predecessor => !loop.Blocks.Contains(predecessor) && predecessor.Terminator is GimpleIndirectGotoStatement))
                 continue;
             string name = loop.Header.Label!.Name + "_licm";
             while (!names.Add(name))

@@ -742,6 +742,10 @@ internal static class SymbolCollector
                 Collect(switchStatement.Expression, symbols, names);
                 break;
 
+            case GimpleIndirectGotoStatement indirectGoto:
+                Collect(indirectGoto.Target, symbols, names);
+                break;
+
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
                 Collect(returnStatement.Expression, symbols, names);
                 break;
@@ -800,6 +804,11 @@ internal static class SymbolCollector
 
             case GimpleSymbolValue symbolValue:
                 symbols.Add(symbolValue.Symbol);
+                break;
+
+            // A label address points into the code of its function, which must stay as it was compiled
+            case GimpleConstantValue constant when constant.Value is GimpleLabelAddress address && address.Function is not null:
+                symbols.Add(address.Function);
                 break;
 
             case GimpleUnaryExpression unary:

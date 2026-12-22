@@ -99,6 +99,7 @@ public enum GimpleNodeKind : ushort
     CallStatement,
     CondStatement,
     GotoStatement,
+    IndirectGotoStatement,
     SwitchStatement,
     ReturnStatement,
     AsmStatement,
@@ -741,6 +742,10 @@ public sealed class GimpleAssignStatement : GimpleStatement
             : $"{Lhs} = {GimpleOperators.Name(Subcode)}(...)";
 }
 
+/// <summary>Marks a call through a vtable slot: the vtable type of the static class and the slot index</summary>
+/// <remarks>The object is the call's first argument; the callee is the value loaded from the slot</remarks>
+public sealed record GimpleVirtualTarget(QualifiedType Class, int Token);
+
 /// <summary>Invokes a callee with ordered arguments and optionally stores the result</summary>
 /// <remarks>Calls never nest inside another statement so side effects stay explicitly sequenced</remarks>
 public sealed class GimpleCallStatement : GimpleStatement
@@ -758,6 +763,8 @@ public sealed class GimpleCallStatement : GimpleStatement
     public QualifiedType Type { get; }
     public bool IsTailCall { get; }
     public bool IsNoReturn { get; }
+    /// <summary>Gets the vtable slot an indirect call dispatches through, or null for any other call</summary>
+    public GimpleVirtualTarget? Virtual { get; }
 
     public GimpleCallStatement(
         GimplePlace? lhs,
@@ -767,7 +774,8 @@ public sealed class GimpleCallStatement : GimpleStatement
         QualifiedType type,
         SyntaxNode? syntax = null,
         bool isTailCall = false,
-        bool isNoReturn = false)
+        bool isNoReturn = false,
+        GimpleVirtualTarget? virtualTarget = null)
         : base(syntax ?? lhs?.Syntax ?? function?.Syntax)
     {
         Lhs = lhs;
@@ -777,11 +785,12 @@ public sealed class GimpleCallStatement : GimpleStatement
         Type = GimpleTypeHelpers.Normalize(type);
         IsTailCall = isTailCall;
         IsNoReturn = isNoReturn;
+        Virtual = virtualTarget;
     }
 
     /// <summary>Creates a statement with the same signature and a replaced destination and operand list</summary>
     public GimpleCallStatement WithOperands(GimplePlace? lhs, GimpleValue function, ImmutableArray<GimpleValue> arguments)
-        => new GimpleCallStatement(lhs, function, arguments, FunctionType, Type, Syntax, IsTailCall, IsNoReturn);
+        => new GimpleCallStatement(lhs, function, arguments, FunctionType, Type, Syntax, IsTailCall, IsNoReturn, Virtual);
 
     private static ImmutableArray<GimpleValue> NormalizeArguments(ImmutableArray<GimpleValue> arguments)
     {
@@ -811,6 +820,66 @@ public sealed class GimpleGotoStatement : GimpleStatement
         : base(syntax ?? target?.Syntax)
     {
         Target = target ?? throw new ArgumentNullException(nameof(target));
+    }
+}
+
+/// <summary>Transfers control to the label whose address Target holds</summary>
+/// <remarks>Targets lists every label of the function whose address is taken, so the edges cover every place the jump may land</remarks>
+public sealed class GimpleIndirectGotoStatement : GimpleStatement
+{
+    public override GimpleNodeKind Kind => GimpleNodeKind.IndirectGotoStatement;
+    public override bool IsTerminator => true;
+
+    public GimpleValue Target { get; }
+    public ImmutableArray<GimpleLabel> Targets { get; }
+
+    public GimpleIndirectGotoStatement(GimpleValue target, ImmutableArray<GimpleLabel> targets, SyntaxNode? syntax = null)
+        : base(syntax ?? target?.Syntax)
+    {
+        Target = target ?? throw new ArgumentNullException(nameof(target));
+        Targets = targets.IsDefault ? ImmutableArray<GimpleLabel>.Empty : targets;
+    }
+
+    public GimpleIndirectGotoStatement WithTarget(GimpleValue target)
+        => ReferenceEquals(target, Target) ? this : new GimpleIndirectGotoStatement(target, Targets, Syntax);
+
+    public override string ToString() => $"goto *{Target};";
+}
+
+/// <summary>The value of a pointer constant that is the address of a label</summary>
+/// <remarks>Label opens the block an indirect goto lands in, Body the block the source label names</remarks>
+public sealed class GimpleLabelAddress
+{
+    public GimpleLabel Label { get; }
+    public GimpleLabel Body { get; }
+    public FunctionSymbol? Function { get; }
+
+    public GimpleLabelAddress(GimpleLabel label, GimpleLabel body, FunctionSymbol? function)
+    {
+        Label = label ?? throw new ArgumentNullException(nameof(label));
+        Body = body ?? throw new ArgumentNullException(nameof(body));
+        Function = function;
+    }
+
+    public override string ToString() => "&&" + Body.Name;
+
+    /// <summary>Enumerates the label addresses a static initializer stores</summary>
+    public static IEnumerable<GimpleLabelAddress> In(GimpleInitializer initializer)
+    {
+        switch (initializer)
+        {
+            case GimpleExpressionInitializer expression when expression.Expression is GimpleConstantValue constant && constant.Value is GimpleLabelAddress address:
+                yield return address;
+                break;
+
+            case GimpleInitializerList list:
+                foreach (GimpleInitializerListItem item in list.Items)
+                {
+                    foreach (GimpleLabelAddress address in In(item.Initializer))
+                        yield return address;
+                }
+                break;
+        }
     }
 }
 

@@ -1573,7 +1573,7 @@ namespace Cnidaria.Cs
             private bool IsCompareBranchWithImmediate(GenTree parent)
                 => parent.Kind is GenTreeKind.BranchTrue or GenTreeKind.BranchFalse &&
                    parent.Operator is GenTreeOperator.Ceq or GenTreeOperator.Clt or GenTreeOperator.CltUn or GenTreeOperator.Cgt or GenTreeOperator.CgtUn &&
-                   (_target.IsX86 || RegisterInfo.IsArm64(_target));
+                   (_target.IsX86 || RegisterInfo.IsArm64(_target) || _target.IsRegisterBytecode);
 
             private bool CanContainBinaryImmediate(GenTree parent, int operandIndex, GenTree operand)
             {

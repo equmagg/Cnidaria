@@ -44,6 +44,7 @@ public enum GimpleTreeCode : ushort
     PlusExpr,
     MinusExpr,
     MultExpr,
+    MultHighpartExpr,
     PointerPlusExpr,
     PointerDiffExpr,
     TruncDivExpr,
@@ -371,6 +372,7 @@ public static class GimpleOperators
         classes[(int)GimpleTreeCode.PlusExpr] = GimpleTreeCodeClass.Binary;
         classes[(int)GimpleTreeCode.MinusExpr] = GimpleTreeCodeClass.Binary;
         classes[(int)GimpleTreeCode.MultExpr] = GimpleTreeCodeClass.Binary;
+        classes[(int)GimpleTreeCode.MultHighpartExpr] = GimpleTreeCodeClass.Binary;
         classes[(int)GimpleTreeCode.PointerPlusExpr] = GimpleTreeCodeClass.Binary;
         classes[(int)GimpleTreeCode.PointerDiffExpr] = GimpleTreeCodeClass.Binary;
         classes[(int)GimpleTreeCode.TruncDivExpr] = GimpleTreeCodeClass.Binary;
@@ -460,6 +462,7 @@ public static class GimpleOperators
         spellings[(int)GimpleTreeCode.MinusExpr] = "-";
         spellings[(int)GimpleTreeCode.PointerDiffExpr] = "-";
         spellings[(int)GimpleTreeCode.MultExpr] = "*";
+        spellings[(int)GimpleTreeCode.MultHighpartExpr] = "h*";
         spellings[(int)GimpleTreeCode.TruncDivExpr] = "/";
         spellings[(int)GimpleTreeCode.ExactDivExpr] = "/";
         spellings[(int)GimpleTreeCode.RdivExpr] = "/";
@@ -491,6 +494,7 @@ public static class GimpleOperators
         var commutative = new bool[CodeCount];
         commutative[(int)GimpleTreeCode.PlusExpr] = true;
         commutative[(int)GimpleTreeCode.MultExpr] = true;
+        commutative[(int)GimpleTreeCode.MultHighpartExpr] = true;
         commutative[(int)GimpleTreeCode.BitAndExpr] = true;
         commutative[(int)GimpleTreeCode.BitIorExpr] = true;
         commutative[(int)GimpleTreeCode.BitXorExpr] = true;
@@ -560,7 +564,9 @@ public static class GimpleTypes
             BuiltinTypeKind.Long or
             BuiltinTypeKind.UnsignedLong or
             BuiltinTypeKind.LongLong or
-            BuiltinTypeKind.UnsignedLongLong;
+            BuiltinTypeKind.UnsignedLongLong or
+            BuiltinTypeKind.Int128 or
+            BuiltinTypeKind.UnsignedInt128;
     }
 
     public static bool IsAggregate(QualifiedType type)
@@ -592,6 +598,7 @@ public static class GimpleTypes
             BuiltinTypeKind.Int or
             BuiltinTypeKind.Long or
             BuiltinTypeKind.LongLong or
+            BuiltinTypeKind.Int128 or
             BuiltinTypeKind.Float or
             BuiltinTypeKind.Double or
             BuiltinTypeKind.LongDouble;

@@ -38,6 +38,9 @@ namespace Cnidaria.Cs
             return (byte)register;
         }
 
+        public static bool IsImmediateBranch(Op op)
+            => op is >= Op.BrI32EqImm and <= Op.BrU64GeImm;
+
         public static MachineRegister DecodeRegister(byte register)
         {
             if (register == InvalidRegister)
@@ -229,6 +232,8 @@ namespace Cnidaria.Cs
         SwitchI64 = 28,
         CallFinally = 29,
         EndFilter = 30,
+        // Rs1 holds a PC of the current method
+        JIndirect = 31,
 
         BrTrueI32 = 32,
         BrFalseI32 = 33,
@@ -278,6 +283,18 @@ namespace Cnidaria.Cs
         BrF64LeUn = 77,
         BrF64GtUn = 78,
         BrF64GeUn = 79,
+        BrI32EqImm = 80,
+        BrI32NeImm = 81,
+        BrI32LtImm = 82,
+        BrI32GeImm = 83,
+        BrU32LtImm = 84,
+        BrU32GeImm = 85,
+        BrI64EqImm = 86,
+        BrI64NeImm = 87,
+        BrI64LtImm = 88,
+        BrI64GeImm = 89,
+        BrU64LtImm = 90,
+        BrU64GeImm = 91,
 
         MovI = 96,
         MovF = 97,
@@ -681,6 +698,17 @@ namespace Cnidaria.Cs
         public static InstrDesc Br2(Op op, MachineRegister rs1, MachineRegister rs2, int targetPc, ushort aux = 0)
             => new InstrDesc(op, rs1: RegisterVmIsa.EncodeRegister(rs1), rs2: RegisterVmIsa.EncodeRegister(rs2), aux: aux, imm: targetPc);
 
+        // An immediate branch keeps its comparand in the high half of Imm and its target PC in the low half
+        public static InstrDesc BrImm(Op op, MachineRegister rs1, int value, int targetPc)
+            => new InstrDesc(op, rs1: RegisterVmIsa.EncodeRegister(rs1), imm: PackBranchImmediate(value, targetPc));
+
+        private static long PackBranchImmediate(int value, int targetPc)
+            => ((long)value << 32) | (uint)targetPc;
+
+        public int BranchImmediate => (int)(Imm >> 32);
+
+        public long Target => RegisterVmIsa.IsImmediateBranch(Op) ? (uint)Imm : Imm;
+
         public static InstrDesc Mem(Op op, MachineRegister rdOrValue, MachineRegister address, long offset, MachineRegister index = MachineRegister.Invalid, ushort aux = 0)
             => new InstrDesc(op, RegisterVmIsa.EncodeRegister(rdOrValue), RegisterVmIsa.EncodeRegister(address), RegisterVmIsa.EncodeRegister(index), aux: aux, imm: offset);
 
@@ -716,7 +744,7 @@ namespace Cnidaria.Cs
         }
 
         public InstrDesc WithTargetPc(int targetPc)
-            => new InstrDesc(Op, Rd, Rs1, Rs2, Rs3, Aux, targetPc);
+            => new InstrDesc(Op, Rd, Rs1, Rs2, Rs3, Aux, RegisterVmIsa.IsImmediateBranch(Op) ? PackBranchImmediate(BranchImmediate, targetPc) : targetPc);
 
         public InstrDesc WithAux(ushort aux)
             => new InstrDesc(Op, Rd, Rs1, Rs2, Rs3, aux, Imm);
@@ -1356,7 +1384,7 @@ namespace Cnidaria.Cs
 
                 if (IsPcTargetInstruction(inst.Op))
                 {
-                    int targetPc = CheckedPc(inst.Imm, pc, "branch target");
+                    int targetPc = CheckedPc(inst.Target, pc, "branch target");
                     ValidateSameMethodTarget(pc, targetPc, methodIndex, methodByPc);
                 }
                 else if (IsSwitchInstruction(inst.Op))
@@ -1618,6 +1646,7 @@ namespace Cnidaria.Cs
                 case Op.SwitchI32:
                 case Op.SwitchI64:
                 case Op.EndFilter:
+                case Op.JIndirect:
                     RequireGpr(inst.Rs1, pc, nameof(inst.Rs1));
                     break;
             }
@@ -1972,7 +2001,8 @@ namespace Cnidaria.Cs
                 or Op.BrF32Eq or Op.BrF32Ne or Op.BrF32Lt or Op.BrF32Le or Op.BrF32Gt or Op.BrF32Ge
                 or Op.BrF64Eq or Op.BrF64Ne or Op.BrF64Lt or Op.BrF64Le or Op.BrF64Gt or Op.BrF64Ge
                 or Op.BrF32LtUn or Op.BrF32LeUn or Op.BrF32GtUn or Op.BrF32GeUn
-                or Op.BrF64LtUn or Op.BrF64LeUn or Op.BrF64GtUn or Op.BrF64GeUn;
+                or Op.BrF64LtUn or Op.BrF64LeUn or Op.BrF64GtUn or Op.BrF64GeUn
+                || RegisterVmIsa.IsImmediateBranch(op);
 
         private static bool IsSwitchInstruction(Op op)
             => op is Op.SwitchI32 or Op.SwitchI64;
@@ -2045,7 +2075,8 @@ namespace Cnidaria.Cs
                 or Op.BrI32Eq or Op.BrI32Ne or Op.BrI32Lt or Op.BrI32Le or Op.BrI32Gt or Op.BrI32Ge
                 or Op.BrU32Lt or Op.BrU32Le or Op.BrU32Gt or Op.BrU32Ge
                 or Op.BrI64Eq or Op.BrI64Ne or Op.BrI64Lt or Op.BrI64Le or Op.BrI64Gt or Op.BrI64Ge
-                or Op.BrU64Lt or Op.BrU64Le or Op.BrU64Gt or Op.BrU64Ge;
+                or Op.BrU64Lt or Op.BrU64Le or Op.BrU64Gt or Op.BrU64Ge
+                || RegisterVmIsa.IsImmediateBranch(op);
 
         private static bool IsReferenceBranch(Op op)
             => op is Op.BrTrueRef or Op.BrFalseRef or Op.BrRefEq or Op.BrRefNe;
@@ -2057,7 +2088,7 @@ namespace Cnidaria.Cs
                 or Op.BrF64LtUn or Op.BrF64LeUn or Op.BrF64GtUn or Op.BrF64GeUn;
 
         private static bool IsTwoOperandBranch(Op op)
-            => op is not (Op.BrTrueI32 or Op.BrFalseI32 or Op.BrTrueI64 or Op.BrFalseI64 or Op.BrTrueRef or Op.BrFalseRef);
+            => op is not (Op.BrTrueI32 or Op.BrFalseI32 or Op.BrTrueI64 or Op.BrFalseI64 or Op.BrTrueRef or Op.BrFalseRef) && !RegisterVmIsa.IsImmediateBranch(op);
     }
 
     internal readonly struct Label : IEquatable<Label>
@@ -2122,7 +2153,7 @@ namespace Cnidaria.Cs
 
         public bool EndsWithoutFallthrough
             => _code.Count != 0 && _lastBoundPc != _code.Count &&
-               _code[^1].Op is Op.J or Op.RetVoid or Op.RetI or Op.RetF or Op.RetRef or Op.RetValue or Op.Trap;
+               _code[^1].Op is Op.J or Op.JIndirect or Op.RetVoid or Op.RetI or Op.RetF or Op.RetRef or Op.RetValue or Op.Trap;
 
         public void BeginMethod(int runtimeMethodId, int staticConstructorTypeLayoutIndex = -1, StackFrameLayout? frame = null, ushort flags = 0)
         {
@@ -2597,6 +2628,55 @@ namespace Cnidaria.Cs
             if (!IsTwoRegisterBranchOp(op))
                 throw new ArgumentOutOfRangeException(nameof(op));
             EmitTarget(InstrDesc.Br2(op, a, b, -1), target);
+        }
+
+        public void BranchImmediate(Op op, MachineRegister rs, int value, Label target)
+        {
+            if (!RegisterVmIsa.IsImmediateBranch(op))
+                throw new ArgumentOutOfRangeException(nameof(op));
+            EmitTarget(InstrDesc.BrImm(op, rs, value, -1), target);
+        }
+
+        // Maps a two-register integer branch op compared against the register value "value" to its immediate form, if encodable
+        public static bool TrySelectImmediateBranch(Op op, long value, out Op immediateOp, out int immediate)
+        {
+            immediate = unchecked((int)value);
+            switch (op)
+            {
+                case Op.BrI32Eq: immediateOp = Op.BrI32EqImm; return true;
+                case Op.BrI32Ne: immediateOp = Op.BrI32NeImm; return true;
+                case Op.BrI32Lt: immediateOp = Op.BrI32LtImm; return true;
+                case Op.BrI32Ge: immediateOp = Op.BrI32GeImm; return true;
+                case Op.BrU32Lt: immediateOp = Op.BrU32LtImm; return true;
+                case Op.BrU32Ge: immediateOp = Op.BrU32GeImm; return true;
+                case Op.BrI64Eq: immediateOp = Op.BrI64EqImm; return immediate == value;
+                case Op.BrI64Ne: immediateOp = Op.BrI64NeImm; return immediate == value;
+                case Op.BrI64Lt: immediateOp = Op.BrI64LtImm; return immediate == value;
+                case Op.BrI64Ge: immediateOp = Op.BrI64GeImm; return immediate == value;
+                case Op.BrU64Lt: immediateOp = Op.BrU64LtImm; return immediate == value;
+                case Op.BrU64Ge: immediateOp = Op.BrU64GeImm; return immediate == value;
+            }
+
+            // x <= c is x < c + 1 and x > c is x >= c + 1 unless c is the operand type's maximum
+            var (strict, comparand, maximum) = op switch
+            {
+                Op.BrI32Le => (Op.BrI32Lt, unchecked((int)value), int.MaxValue),
+                Op.BrI32Gt => (Op.BrI32Ge, unchecked((int)value), int.MaxValue),
+                Op.BrU32Le => (Op.BrU32Lt, unchecked((uint)value), uint.MaxValue),
+                Op.BrU32Gt => (Op.BrU32Ge, unchecked((uint)value), uint.MaxValue),
+                Op.BrI64Le => (Op.BrI64Lt, value, long.MaxValue),
+                Op.BrI64Gt => (Op.BrI64Ge, value, long.MaxValue),
+                Op.BrU64Le => (Op.BrU64Lt, value, -1L),
+                Op.BrU64Gt => (Op.BrU64Ge, value, -1L),
+                _ => (Op.Invalid, 0L, 0L),
+            };
+            if (strict == Op.Invalid || comparand == maximum)
+            {
+                immediateOp = Op.Invalid;
+                return false;
+            }
+
+            return TrySelectImmediateBranch(strict, unchecked(comparand + 1), out immediateOp, out immediate);
         }
 
         private static bool IsTwoRegisterBranchOp(Op op)
@@ -3427,7 +3507,7 @@ namespace Cnidaria.Cs
             {
                 var inst = image.Code[pc];
                 if (IsPcTargetInstruction(inst.Op))
-                    AddTarget(targets, inst.Imm, image.Code.Length);
+                    AddTarget(targets, inst.Target, image.Code.Length);
                 else if (IsSwitchInstruction(inst.Op))
                 {
                     int start = CheckedIndex(inst.Imm, image.SwitchTable.Length);
@@ -3525,6 +3605,9 @@ namespace Cnidaria.Cs
             if (inst.Op is Op.Throw or Op.EndFilter)
                 return FormatRegister(inst.Rs1);
 
+            if (inst.Op == Op.JIndirect)
+                return "*" + FormatRegister(inst.Rs1);
+
             if (inst.Op == Op.LdExceptionRef)
                 return FormatRegister(inst.Rd);
 
@@ -3532,6 +3615,8 @@ namespace Cnidaria.Cs
             {
                 if (inst.Op is Op.J or Op.Leave or Op.CallFinally)
                     return FormatTarget(inst.Imm, labels, options);
+                if (RegisterVmIsa.IsImmediateBranch(inst.Op))
+                    return $"{FormatRegister(inst.Rs1)}, {FormatImmediate(inst.BranchImmediate)}, {FormatTarget(inst.Target, labels, options)}";
                 if (IsTwoOperandBranch(inst.Op))
                     return FormatRegister(inst.Rs1) + ", " + FormatRegister(inst.Rs2) + ", " + FormatTarget(inst.Imm, labels, options);
                 return FormatRegister(inst.Rs1) + ", " + FormatTarget(inst.Imm, labels, options);
@@ -3879,16 +3964,7 @@ namespace Cnidaria.Cs
                 or Op.LiTypeHandle or Op.LiMethodHandle or Op.LiFieldHandle or Op.LiStaticBase;
 
         private static bool IsPcTargetInstruction(Op op)
-            => op is Op.J or Op.Leave or Op.CallFinally or Op.BrTrueI32 or Op.BrFalseI32 or Op.BrTrueI64 or Op.BrFalseI64 or Op.BrTrueRef or Op.BrFalseRef
-                or Op.BrI32Eq or Op.BrI32Ne or Op.BrI32Lt or Op.BrI32Le or Op.BrI32Gt or Op.BrI32Ge
-                or Op.BrU32Lt or Op.BrU32Le or Op.BrU32Gt or Op.BrU32Ge
-                or Op.BrI64Eq or Op.BrI64Ne or Op.BrI64Lt or Op.BrI64Le or Op.BrI64Gt or Op.BrI64Ge
-                or Op.BrU64Lt or Op.BrU64Le or Op.BrU64Gt or Op.BrU64Ge
-                or Op.BrRefEq or Op.BrRefNe
-                or Op.BrF32Eq or Op.BrF32Ne or Op.BrF32Lt or Op.BrF32Le or Op.BrF32Gt or Op.BrF32Ge
-                or Op.BrF64Eq or Op.BrF64Ne or Op.BrF64Lt or Op.BrF64Le or Op.BrF64Gt or Op.BrF64Ge
-                or Op.BrF32LtUn or Op.BrF32LeUn or Op.BrF32GtUn or Op.BrF32GeUn
-                or Op.BrF64LtUn or Op.BrF64LeUn or Op.BrF64GtUn or Op.BrF64GeUn;
+            => CodeImage.IsPcTargetInstruction(op);
 
         private static bool IsSwitchInstruction(Op op)
             => op is Op.SwitchI32 or Op.SwitchI64;
@@ -3939,7 +4015,7 @@ namespace Cnidaria.Cs
             => IsOpInRange(op, Op.StackAlloc, Op.GlobalData);
 
         private static bool IsTwoOperandBranch(Op op)
-            => op is not (Op.BrTrueI32 or Op.BrFalseI32 or Op.BrTrueI64 or Op.BrFalseI64 or Op.BrTrueRef or Op.BrFalseRef);
+            => op is not (Op.BrTrueI32 or Op.BrFalseI32 or Op.BrTrueI64 or Op.BrFalseI64 or Op.BrTrueRef or Op.BrFalseRef) && !RegisterVmIsa.IsImmediateBranch(op);
 
         private static bool IsOpInRange(Op op, Op first, Op last)
             => (ushort)op >= (ushort)first && (ushort)op <= (ushort)last;

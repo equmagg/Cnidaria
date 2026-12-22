@@ -667,3 +667,210 @@ unsigned __fixunssfsi(float value)
 }
 
 #endif
+
+
+typedef unsigned __int128 uint128;
+
+uint128 __ashlti3(uint128 value, int count)
+{
+    uint64_t low = (uint64_t)value;
+    uint64_t high = (uint64_t)(value >> 64);
+    if (!count)
+        return value;
+    if (count >= 64)
+        return (uint128)(low << (count - 64)) << 64;
+    return ((uint128)((high << count) | (low >> (64 - count))) << 64) | (low << count);
+}
+
+uint128 __lshrti3(uint128 value, int count)
+{
+    uint64_t low = (uint64_t)value;
+    uint64_t high = (uint64_t)(value >> 64);
+    if (!count)
+        return value;
+    if (count >= 64)
+        return high >> (count - 64);
+    return ((uint128)(high >> count) << 64) | ((low >> count) | (high << (64 - count)));
+}
+
+__int128 __ashrti3(__int128 value, int count)
+{
+    uint64_t low = (uint64_t)value;
+    int64_t high = (int64_t)(value >> 64);
+    if (!count)
+        return value;
+    if (count >= 64)
+        return high >> (count - 64);
+    return (__int128)(((uint128)(uint64_t)(high >> count) << 64) | ((low >> count) | ((uint64_t)high << (64 - count))));
+}
+
+uint128 __multi3(uint128 a, uint128 b)
+{
+    uint64_t al = (uint64_t)a;
+    uint64_t bl = (uint64_t)b;
+    uint64_t a0 = (uint32_t)al;
+    uint64_t a1 = al >> 32;
+    uint64_t b0 = (uint32_t)bl;
+    uint64_t b1 = bl >> 32;
+    uint64_t first = a0 * b0;
+    uint64_t middle = a1 * b0 + (first >> 32);
+    uint64_t carry = middle >> 32;
+    middle = (uint32_t)middle + a0 * b1;
+    uint64_t high = a1 * b1 + carry + (middle >> 32);
+    high += (uint64_t)(a >> 64) * bl + al * (uint64_t)(b >> 64);
+    return ((uint128)high << 64) | (middle << 32) | (uint32_t)first;
+}
+
+static uint128 divide128(uint128 a, uint128 b, uint128 *remainder)
+{
+    uint128 quotient = 0;
+    if (!(uint64_t)(a >> 64) && !(uint64_t)(b >> 64))
+    {
+        uint64_t low = (uint64_t)a;
+        uint64_t divisor = (uint64_t)b;
+        *remainder = low % divisor;
+        return low / divisor;
+    }
+    if (a >= b)
+    {
+        uint128 bit = 1;
+        // Stop before the top bit leaves the divisor, keeping the subtraction exact
+        while (!(b >> 127) && b <= (a >> 1))
+        {
+            b <<= 1;
+            bit <<= 1;
+        }
+        do
+        {
+            if (a >= b)
+            {
+                a -= b;
+                quotient |= bit;
+            }
+            b >>= 1;
+            bit >>= 1;
+        } while (bit);
+    }
+    *remainder = a;
+    return quotient;
+}
+
+uint128 __udivti3(uint128 a, uint128 b)
+{
+    uint128 remainder;
+    return divide128(a, b, &remainder);
+}
+
+uint128 __umodti3(uint128 a, uint128 b)
+{
+    uint128 remainder;
+    divide128(a, b, &remainder);
+    return remainder;
+}
+
+__int128 __divti3(__int128 a, __int128 b)
+{
+    uint128 remainder;
+    uint128 magnitudeA = a < 0 ? -(uint128)a : (uint128)a;
+    uint128 magnitudeB = b < 0 ? -(uint128)b : (uint128)b;
+    uint128 quotient = divide128(magnitudeA, magnitudeB, &remainder);
+    return (__int128)((a < 0) != (b < 0) ? -quotient : quotient);
+}
+
+__int128 __modti3(__int128 a, __int128 b)
+{
+    uint128 remainder;
+    uint128 magnitudeA = a < 0 ? -(uint128)a : (uint128)a;
+    uint128 magnitudeB = b < 0 ? -(uint128)b : (uint128)b;
+    divide128(magnitudeA, magnitudeB, &remainder);
+    return (__int128)(a < 0 ? -remainder : remainder);
+}
+
+// Round once at the destination precision, including a carry into the exponent
+static uint64_t float128_bits(uint128 value, int precision, int bias)
+{
+    if (!value)
+        return 0;
+    uint128 scan = value;
+    int top = 0;
+    while (scan >>= 1)
+        ++top;
+    int shift = top - precision;
+    uint64_t fraction;
+    if (shift > 0)
+    {
+        fraction = (uint64_t)(value >> shift);
+        uint128 half = (uint128)1 << (shift - 1);
+        uint128 tail = value & ((half << 1) - 1);
+        if (tail > half || (tail == half && (fraction & 1)))
+            ++fraction;
+        if (fraction >> (precision + 1))
+        {
+            fraction >>= 1;
+            ++top;
+        }
+    }
+    else
+        fraction = (uint64_t)value << -shift;
+    return ((uint64_t)(top + bias) << precision) + (fraction - ((uint64_t)1 << precision));
+}
+
+float __floatuntisf(uint128 value)
+{
+    union { uint32_t bits; float value; } cell;
+    cell.bits = (uint32_t)float128_bits(value, 23, 127);
+    return cell.value;
+}
+
+double __floatuntidf(uint128 value)
+{
+    union { uint64_t bits; double value; } cell;
+    cell.bits = float128_bits(value, 52, 1023);
+    return cell.value;
+}
+
+float __floattisf(__int128 value)
+{
+    float result = __floatuntisf(value < 0 ? -(uint128)value : (uint128)value);
+    return value < 0 ? -result : result;
+}
+
+double __floattidf(__int128 value)
+{
+    double result = __floatuntidf(value < 0 ? -(uint128)value : (uint128)value);
+    return value < 0 ? -result : result;
+}
+
+static uint128 fix128_bits(uint64_t bits, int precision, int bias, unsigned exponentMask)
+{
+    int exponent = (int)((bits >> precision) & exponentMask) - bias;
+    if (exponent < 0)
+        return 0;
+    uint128 significand = (bits & (((uint64_t)1 << precision) - 1)) | ((uint64_t)1 << precision);
+    uint128 result = exponent >= precision ? significand << (exponent - precision) : significand >> (precision - exponent);
+    return bits >> (precision + (bias == 127 ? 8 : 11)) ? -result : result;
+}
+
+uint128 __fixunssfti(float value)
+{
+    union { uint32_t bits; float value; } cell;
+    cell.value = value;
+    return fix128_bits(cell.bits, 23, 127, 255);
+}
+
+uint128 __fixunsdfti(double value)
+{
+    union { uint64_t bits; double value; } cell;
+    cell.value = value;
+    return fix128_bits(cell.bits, 52, 1023, 2047);
+}
+
+__int128 __fixsfti(float value)
+{
+    return (__int128)__fixunssfti(value);
+}
+
+__int128 __fixdfti(double value)
+{
+    return (__int128)__fixunsdfti(value);
+}

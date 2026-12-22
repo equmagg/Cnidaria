@@ -527,6 +527,29 @@ public sealed class GotoStatementSyntax : StatementSyntax
     }
 }
 
+///<summary>Represents a goto statement whose target is a label address computed at run time</summary>
+public sealed class IndirectGotoStatementSyntax : StatementSyntax
+{
+    public override SyntaxKind Kind => SyntaxKind.IndirectGotoStatement;
+
+    public SyntaxToken GotoKeyword { get; }
+    public SyntaxToken StarToken { get; }
+    public ExpressionSyntax Expression { get; }
+    public SyntaxToken SemicolonToken { get; }
+
+    public IndirectGotoStatementSyntax(
+        SyntaxToken gotoKeyword,
+        SyntaxToken starToken,
+        ExpressionSyntax expression,
+        SyntaxToken semicolonToken)
+    {
+        GotoKeyword = gotoKeyword;
+        StarToken = starToken;
+        Expression = expression;
+        SemicolonToken = semicolonToken;
+    }
+}
+
 ///<summary>Represents an identifier label followed by a statement</summary>
 public sealed class LabelStatementSyntax : StatementSyntax
 {
@@ -832,6 +855,23 @@ public sealed class UnaryExpressionSyntax : ExpressionSyntax
     {
         OperatorToken = operatorToken;
         Operand = operand;
+    }
+}
+
+///<summary>Represents the address of a label in the enclosing function, spelled '&&' followed by the label name</summary>
+public sealed class LabelAddressExpressionSyntax : ExpressionSyntax
+{
+    public override SyntaxKind Kind => SyntaxKind.LabelAddressExpression;
+
+    public SyntaxToken OperatorToken { get; }
+    public SyntaxToken IdentifierToken { get; }
+
+    public LabelAddressExpressionSyntax(
+        SyntaxToken operatorToken,
+        SyntaxToken identifierToken)
+    {
+        OperatorToken = operatorToken;
+        IdentifierToken = identifierToken;
     }
 }
 

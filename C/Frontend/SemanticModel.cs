@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 
 namespace Cnidaria.C;
 
@@ -546,6 +547,9 @@ public sealed class TargetInfo
     public bool IsX86 => Architecture is TargetArchitectureKind.I386 or TargetArchitectureKind.X86_64;
     public bool IsArm => Architecture is TargetArchitectureKind.Arm32 or TargetArchitectureKind.Arm64;
 
+    /// <summary>Whether a plain load or store of main memory may be misaligned, which the RVA profiles promise through Zicclsm</summary>
+    public bool SupportsMisalignedAccess => !IsRiscV || HasFeature(TargetArchitectureFeatures.RVA22);
+
     /// <summary>Tests whether every requested architecture feature is enabled</summary>
     public bool HasFeature(TargetArchitectureFeatures feature)
         => (ArchitectureFeatures & feature) == feature;
@@ -1015,6 +1019,9 @@ public sealed class TargetInfo
                 return DoubleLayout;
             case BuiltinTypeKind.LongDouble:
                 return LongDoubleLayout;
+            case BuiltinTypeKind.Int128:
+            case BuiltinTypeKind.UnsignedInt128:
+                return new PrimitiveLayout(16, 16);
             default:
                 return IntLayout;
         }
@@ -1064,11 +1071,13 @@ public enum BuiltinTypeKind : byte
     UnsignedLongLong,
     Float,
     Double,
-    LongDouble
+    LongDouble,
+    Int128,
+    UnsignedInt128
 }
 
 /// <summary>Pairs a semantic type with qualifiers applied at this occurrence</summary>
-public readonly struct QualifiedType
+public readonly struct QualifiedType : IEquatable<QualifiedType>
 {
     public CType Type { get; }
     public TypeQualifiers Qualifiers { get; }
@@ -1093,6 +1102,15 @@ public readonly struct QualifiedType
 
     public override string ToString()
         => ToDisplayString();
+
+    public bool Equals(QualifiedType other)
+        => ReferenceEquals(Type, other.Type) && Qualifiers == other.Qualifiers;
+
+    public override bool Equals(object? obj)
+        => obj is QualifiedType other && Equals(other);
+
+    public override int GetHashCode()
+        => HashCode.Combine(RuntimeHelpers.GetHashCode(Type), Qualifiers);
 }
 
 /// <summary>Base class for semantic types</summary>
@@ -1168,6 +1186,10 @@ public sealed class BuiltinType : CType
                 return "double";
             case BuiltinTypeKind.LongDouble:
                 return "long double";
+            case BuiltinTypeKind.Int128:
+                return "__int128";
+            case BuiltinTypeKind.UnsignedInt128:
+                return "unsigned __int128";
             default:
                 return "<builtin>";
         }
@@ -1534,6 +1556,8 @@ public sealed class TypeCatalog
     public BuiltinType Float { get; } = new BuiltinType(BuiltinTypeKind.Float);
     public BuiltinType Double { get; } = new BuiltinType(BuiltinTypeKind.Double);
     public BuiltinType LongDouble { get; } = new BuiltinType(BuiltinTypeKind.LongDouble);
+    public BuiltinType Int128 { get; } = new BuiltinType(BuiltinTypeKind.Int128);
+    public BuiltinType UnsignedInt128 { get; } = new BuiltinType(BuiltinTypeKind.UnsignedInt128);
 
     private TypeCatalog() { }
 
@@ -1598,6 +1622,10 @@ public sealed class TypeCatalog
                 return new QualifiedType(Double, qualifiers);
             case BuiltinTypeKind.LongDouble:
                 return new QualifiedType(LongDouble, qualifiers);
+            case BuiltinTypeKind.Int128:
+                return new QualifiedType(Int128, qualifiers);
+            case BuiltinTypeKind.UnsignedInt128:
+                return new QualifiedType(UnsignedInt128, qualifiers);
             default:
                 return new QualifiedType(CErrorType.Instance, qualifiers);
         }

@@ -8,7 +8,7 @@ using System.Text;
 namespace Cnidaria.Rust;
 
 internal enum FragmentKind : byte { Expression, Type, Pattern, PatternParameter, Identifier, Lifetime, Literal, TokenTree, Block, Statement, Item, Path, Visibility, Meta }
-internal enum BuiltinMacro : byte { None, Assert, Cfg, Column, CompileError, Concat, CorePanic, File, FormatArgs, Line, ModulePath, Stringify, Unreachable, Asm }
+internal enum BuiltinMacro : byte { None, Assert, Cfg, Column, CompileError, Concat, CorePanic, File, FormatArgs, FormatArgsNewline, Line, ModulePath, Stringify, Unreachable, Asm }
 
 internal abstract record MacroElement;
 internal sealed record MacroToken(SyntaxToken Token) : MacroElement;
@@ -75,7 +75,7 @@ internal sealed class MacroInput
     internal ImmutableArray<SyntaxToken> Slice(int start, int end) => ImmutableArray.Create(Tokens, start, end - start);
 }
 
-internal sealed record BuiltinContext(SyntaxTree Tree, TextSpan Span, int Mark, string ModulePath, int PointerWidth, TargetArchitectureKind? Architecture);
+internal sealed record BuiltinContext(SyntaxTree Tree, TextSpan Span, int Mark, string ModulePath, CompilationOptions Options);
 
 internal sealed class MacroExpander(RustEdition edition)
 {
@@ -86,7 +86,7 @@ internal sealed class MacroExpander(RustEdition edition)
     {
         ["asm"] = BuiltinMacro.Asm, ["assert"] = BuiltinMacro.Assert, ["cfg"] = BuiltinMacro.Cfg, ["column"] = BuiltinMacro.Column, ["compile_error"] = BuiltinMacro.CompileError,
         ["concat"] = BuiltinMacro.Concat, ["const_format_args"] = BuiltinMacro.FormatArgs, ["core_panic"] = BuiltinMacro.CorePanic, ["file"] = BuiltinMacro.File,
-        ["format_args"] = BuiltinMacro.FormatArgs, ["line"] = BuiltinMacro.Line, ["module_path"] = BuiltinMacro.ModulePath, ["stringify"] = BuiltinMacro.Stringify,
+        ["format_args"] = BuiltinMacro.FormatArgs, ["format_args_nl"] = BuiltinMacro.FormatArgsNewline, ["line"] = BuiltinMacro.Line, ["module_path"] = BuiltinMacro.ModulePath, ["stringify"] = BuiltinMacro.Stringify,
         ["unreachable"] = BuiltinMacro.Unreachable
     }.ToImmutableDictionary(StringComparer.Ordinal);
 
@@ -444,7 +444,7 @@ internal sealed class MacroExpander(RustEdition edition)
             case BuiltinMacro.CorePanic or BuiltinMacro.Unreachable:
                 Crate(); Text(builtin == BuiltinMacro.CorePanic ? "::panic::panic_2021!" : "::panic::unreachable_2021!"); Grouped(input.Tokens);
                 break;
-            case BuiltinMacro.FormatArgs: FormatArguments(input, output, context); break;
+            case BuiltinMacro.FormatArgs or BuiltinMacro.FormatArgsNewline: FormatArguments(input, output, context, builtin == BuiltinMacro.FormatArgsNewline); break;
             case BuiltinMacro.Stringify: output.Add(StringLiteral(Stringify(input.Tokens, context.Tree), context.Span, context.Mark)); break;
             case BuiltinMacro.Concat:
             {
@@ -490,46 +490,127 @@ internal sealed class MacroExpander(RustEdition edition)
     {
         if (input.Tokens.Length != count) throw new MacroException("This macro takes no arguments.");
     }
-    // Arguments are evaluated and borrowed like rustc's expansion; they are not formatted until core::fmt has its traits
-    private void FormatArguments(MacroInput input, ImmutableArray<SyntaxToken>.Builder output, BuiltinContext context)
+    // Each placeholder gets its own type-erased argument over the borrowed values, so default specifications need no placeholder table
+    private void FormatArguments(MacroInput input, ImmutableArray<SyntaxToken>.Builder output, BuiltinContext context, bool newline)
     {
         void Text(string text) => output.AddRange(Lex(text, context.Span, context.Mark));
         var arguments = Arguments(input);
-        if (arguments.Count == 0 || arguments[0] is not (null, [SyntaxToken { Kind: SyntaxKind.StringLiteralToken or SyntaxKind.RawStringLiteralToken, Value: string format } literal]))
+        if (arguments.Count == 0 || arguments[0].Name is not null || arguments[0].Value.Length != 1) throw new MacroException("The format string must be a string literal.");
+        SyntaxToken literal = arguments[0].Value[0];
+        if (literal.Kind is not (SyntaxKind.StringLiteralToken or SyntaxKind.RawStringLiteralToken) || literal.Value is not string format)
             throw new MacroException("The format string must be a string literal.");
         var positional = arguments.Skip(1).TakeWhile(a => a.Name is null).Select(a => a.Value).ToList();
         var named = arguments.Skip(1 + positional.Count).ToList();
-        if (named.Any(a => a.Name is null)) throw new MacroException("Positional arguments cannot follow named arguments.");
-        var used = new bool[positional.Count];
-        var usedNames = new HashSet<string>(StringComparer.Ordinal);
-        var captured = new List<ImmutableArray<SyntaxToken>>();
-        var pieces = new List<string>();
-        foreach (FormatArgument reference in FormatString.Parse(format, pieces))
+        var names = new List<string>();
+        var namedIndices = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach ((SyntaxToken? Name, ImmutableArray<SyntaxToken> Value) argument in named)
+        {
+            if (argument.Name is not SyntaxToken token) throw new MacroException("Positional arguments cannot follow named arguments.");
+            string name = Binder.Name(token);
+            if (!namedIndices.TryAdd(name, positional.Count + names.Count)) throw new MacroException($"Duplicate argument named '{name}'.");
+            names.Add(name);
+        }
+        List<ImmutableArray<SyntaxToken>> values = positional.Concat(named.Select(a => a.Value)).ToList();
+        var used = new bool[values.Count];
+        int Resolve(FormatReference reference)
         {
             if (reference.Name is null)
             {
                 if (reference.Position >= positional.Count)
                     throw new MacroException($"Invalid reference to positional argument {reference.Position}; there are {positional.Count} arguments.");
                 used[reference.Position] = true;
+                return reference.Position;
             }
-            else if (named.Any(a => Binder.Name(a.Name!.Value) == reference.Name)) usedNames.Add(reference.Name);
-            else if (usedNames.Add("\0" + reference.Name)) captured.Add(Lex(reference.Name, literal.Span, literal.Context));
+            if (namedIndices.TryGetValue(reference.Name, out int index))
+            {
+                if (index < used.Length) used[index] = true;
+                return index;
+            }
+            namedIndices.Add(reference.Name, values.Count);
+            values.Add(Lex(reference.Name, literal.Span, literal.Context));
+            return values.Count - 1;
         }
-        if (Array.IndexOf(used, false) is int unused and >= 0) throw new MacroException($"Format argument {unused} is never used.");
-        if (named.FirstOrDefault(a => !usedNames.Contains(Binder.Name(a.Name!.Value))) is { Name: SyntaxToken extra }) throw new MacroException($"Named argument '{Binder.Name(extra)}' is never used.");
-        var values = positional.Concat(named.Select(a => a.Value)).Concat(captured).ToList();
-        if (values.Count != 0)
+        var pieces = new List<string>();
+        List<FormatPlaceholder> placeholders = FormatString.Parse(format, pieces);
+        if (newline)
         {
-            Text("match (");
-            foreach (ImmutableArray<SyntaxToken> value in values) { Text("&("); output.AddRange(value); Text("),"); }
-            Text(") { args => ");
+            if (pieces.Count > placeholders.Count) pieces[^1] += "\n";
+            else pieces.Add("\n");
         }
+        var counts = new List<int>();
+        string Count(FormatCount count)
+        {
+            if (count.Parameter is FormatReference parameter)
+            {
+                int value = Resolve(parameter);
+                int slot = counts.IndexOf(value);
+                if (slot < 0)
+                {
+                    slot = counts.Count;
+                    counts.Add(value);
+                }
+                return $"Param({placeholders.Count + slot})";
+            }
+            return count.Value < 0 ? "Implied" : $"Is({count.Value})";
+        }
+        List<int> targets = placeholders.Select(p => Resolve(p.Argument)).ToList();
+        List<(string Width, string Precision)> specifications = placeholders.Select(p => (Width: Count(p.Width), Precision: Count(p.Precision))).ToList();
+        if (Array.IndexOf(used, false, 0, positional.Count) is int unused and >= 0) throw new MacroException($"Format argument {unused} is never used.");
+        for (int i = positional.Count; i < positional.Count + named.Count; i++)
+            if (!used[i]) throw new MacroException($"Named argument '{names[i - positional.Count]}' is never used.");
+        bool formatted = counts.Count != 0 || placeholders.Any(p => !p.IsDefault);
         output.Add(DollarCrate(context.Span, context.Mark));
-        Text("::fmt::Arguments::new_const(&[");
+        Text(placeholders.Count == 0 ? "::fmt::Arguments::new_const(&[" : formatted ? "::fmt::Arguments::new_v1_formatted(&[" : "::fmt::Arguments::new_v1(&[");
         foreach (string piece in pieces) { output.Add(StringLiteral(piece, context.Span, context.Mark)); Text(","); }
-        Text("])");
-        if (values.Count != 0) Text("}");
+        Text("]");
+        if (placeholders.Count != 0)
+        {
+            Text(", &match (");
+            foreach (ImmutableArray<SyntaxToken> value in values) { Text("&("); output.AddRange(value); Text("),"); }
+            Text(") { args => [");
+            for (int i = 0; i < placeholders.Count; i++)
+            {
+                output.Add(DollarCrate(context.Span, context.Mark));
+                Text($"::fmt::rt::Argument::{ArgumentConstructor(placeholders[i].Trait)}(args.{targets[i]}),");
+            }
+            foreach (int value in counts)
+            {
+                output.Add(DollarCrate(context.Span, context.Mark));
+                Text($"::fmt::rt::Argument::from_usize(args.{value}),");
+            }
+            Text("] }");
+        }
+        if (formatted)
+        {
+            Text(", &[");
+            for (int i = 0; i < placeholders.Count; i++)
+            {
+                FormatPlaceholder placeholder = placeholders[i];
+                output.Add(DollarCrate(context.Span, context.Mark));
+                Text($"::fmt::rt::Placeholder::new({i}, '\\u{{{(int)placeholder.Fill:x}}}', ");
+                output.Add(DollarCrate(context.Span, context.Mark));
+                Text($"::fmt::rt::Alignment::{placeholder.Align}, {placeholder.Flags}, ");
+                output.Add(DollarCrate(context.Span, context.Mark));
+                Text($"::fmt::rt::Count::{specifications[i].Precision}, ");
+                output.Add(DollarCrate(context.Span, context.Mark));
+                Text($"::fmt::rt::Count::{specifications[i].Width}),");
+            }
+            Text("]");
+        }
+        Text(")");
     }
+    private static string ArgumentConstructor(FormatTrait trait) => trait switch
+    {
+        FormatTrait.Debug => "new_debug",
+        FormatTrait.LowerHex => "new_lower_hex",
+        FormatTrait.UpperHex => "new_upper_hex",
+        FormatTrait.Octal => "new_octal",
+        FormatTrait.Binary => "new_binary",
+        FormatTrait.LowerExp => "new_lower_exp",
+        FormatTrait.UpperExp => "new_upper_exp",
+        FormatTrait.Pointer => "new_pointer",
+        _ => "new_display"
+    };
     private static string Stringify(ImmutableArray<SyntaxToken> tokens, SyntaxTree tree)
     {
         if (tokens.IsEmpty) return "";
@@ -561,11 +642,25 @@ internal sealed class MacroExpander(RustEdition edition)
         TargetArchitectureKind.RiscV32 => "riscv32",
         _ => null
     };
-    internal static bool Configuration(TokenTreeSyntax predicate, SyntaxTree tree, int pointerWidth, TargetArchitectureKind? architecture)
+    private static string OperatingSystemName(OperatingSystemKind system) => system switch
+    {
+        OperatingSystemKind.Windows => "windows",
+        OperatingSystemKind.Linux => "linux",
+        OperatingSystemKind.MacOs => "macos",
+        OperatingSystemKind.FreeBsd => "freebsd",
+        _ => "none"
+    };
+    private static string? FamilyName(OperatingSystemKind system) => system switch
+    {
+        OperatingSystemKind.Windows => "windows",
+        OperatingSystemKind.Linux or OperatingSystemKind.MacOs or OperatingSystemKind.FreeBsd or OperatingSystemKind.Unix => "unix",
+        _ => null
+    };
+    internal static bool Configuration(TokenTreeSyntax predicate, SyntaxTree tree, CompilationOptions options)
     {
         var input = new MacroInput(Tokens(predicate, tree.Text, false).ToImmutableArray());
         int position = 0;
-        bool value = Configuration(input, ref position, new BuiltinContext(tree, predicate.Span, 0, "", pointerWidth, architecture));
+        bool value = Configuration(input, ref position, new BuiltinContext(tree, predicate.Span, 0, "", options));
         if (position != input.Tokens.Length) throw new MacroException("Expected a single configuration predicate.");
         return value;
     }
@@ -593,24 +688,35 @@ internal sealed class MacroExpander(RustEdition edition)
             position += 2;
             return (name, value) switch
             {
-                ("target_pointer_width", _) => value == context.PointerWidth.ToString(CultureInfo.InvariantCulture),
-                ("target_arch", _) => value == ArchitectureName(context.Architecture),
+                ("target_pointer_width", _) => value == context.Options.PointerWidth.ToString(CultureInfo.InvariantCulture),
+                ("target_arch", _) => value == ArchitectureName(context.Options.TargetArchitecture),
+                ("target_os", _) => value == OperatingSystemName(context.Options.TargetOperatingSystem),
+                ("target_family", _) => value == FamilyName(context.Options.TargetOperatingSystem),
                 ("target_endian", "little") or ("panic", "abort") => true,
                 _ => false
             };
         }
-        return name == "debug_assertions";
+        return name == "debug_assertions" || name == FamilyName(context.Options.TargetOperatingSystem);
     }
 }
 
-internal readonly record struct FormatArgument(int Position, string? Name);
+internal enum FormatTrait : byte { Display, Debug, LowerHex, UpperHex, Octal, Binary, LowerExp, UpperExp, Pointer }
+internal readonly record struct FormatReference(int Position, string? Name);
+// Value is -1 for an implied count
+internal readonly record struct FormatCount(FormatReference? Parameter, int Value);
+internal sealed record FormatPlaceholder(FormatReference Argument, FormatTrait Trait, char Fill, string Align, int Flags, FormatCount Width, FormatCount Precision)
+{
+    public bool IsDefault => Fill == ' ' && Align == "Unknown" && Flags == 0 && Width.Parameter is null && Width.Value < 0 && Precision.Parameter is null && Precision.Value < 0;
+}
 
-///<summary>Validates format strings, splits their literal pieces and lists the arguments they reference</summary>
+///<summary>Validates format strings, splits their literal pieces and parses the placeholders between them</summary>
 internal static class FormatString
 {
-    internal static List<FormatArgument> Parse(string format, List<string> pieces)
+    private const int SignPlus = 1, SignMinus = 2, Alternate = 4, ZeroPad = 8, DebugLowerHex = 16, DebugUpperHex = 32;
+
+    internal static List<FormatPlaceholder> Parse(string format, List<string> pieces)
     {
-        var references = new List<FormatArgument>();
+        var placeholders = new List<FormatPlaceholder>();
         var piece = new StringBuilder();
         int next = 0;
         for (int i = 0; i < format.Length; i++)
@@ -629,26 +735,110 @@ internal static class FormatString
             if (close < 0) throw new MacroException("Invalid format string: expected '}'.");
             string content = format[(i + 1)..close];
             int colon = content.IndexOf(':');
-            string specification = colon < 0 ? "" : content[(colon + 1)..];
-            if (specification.Contains(".*", StringComparison.Ordinal)) references.Add(new FormatArgument(next++, null));
-            references.Add(Reference((colon < 0 ? content : content[..colon]).Trim(), ref next));
-            for (int dollar = specification.IndexOf('$'); dollar >= 0; dollar = specification.IndexOf('$', dollar + 1))
-            {
-                int start = dollar;
-                while (start > 0 && (char.IsLetterOrDigit(specification[start - 1]) || specification[start - 1] == '_')) start--;
-                if (start < dollar) references.Add(Reference(specification[start..dollar], ref next));
-            }
+            string argument = (colon < 0 ? content : content[..colon]).Trim();
+            placeholders.Add(Placeholder(argument, colon < 0 ? "" : content[(colon + 1)..], ref next));
             i = close;
         }
         if (piece.Length != 0) pieces.Add(piece.ToString());
-        return references;
+        return placeholders;
     }
-    private static FormatArgument Reference(string argument, ref int next)
+
+    private static FormatPlaceholder Placeholder(string argument, string specification, ref int next)
     {
-        if (argument.Length == 0) return new FormatArgument(next++, null);
-        if (argument.All(char.IsAsciiDigit)) return new FormatArgument(int.Parse(argument, CultureInfo.InvariantCulture), null);
+        int position = 0;
+        bool At(char c) => position < specification.Length && specification[position] == c;
+        static bool IsAlign(char c) => c is '<' or '^' or '>';
+        char fill = ' ';
+        string align = "Unknown";
+        if (specification.Length > 1 && IsAlign(specification[1]))
+        {
+            fill = specification[0];
+            position = 1;
+        }
+        if (position < specification.Length && IsAlign(specification[position]))
+        {
+            align = specification[position] switch { '<' => "Left", '^' => "Center", _ => "Right" };
+            position++;
+        }
+        int flags = 0;
+        if (At('+')) { flags |= SignPlus; position++; }
+        else if (At('-')) { flags |= SignMinus; position++; }
+        if (At('#')) { flags |= Alternate; position++; }
+        FormatCount width = new(null, -1);
+        if (At('0'))
+        {
+            if (position + 1 < specification.Length && specification[position + 1] == '$')
+            {
+                width = new FormatCount(new FormatReference(0, null), 0);
+                position += 2;
+            }
+            else
+            {
+                flags |= ZeroPad;
+                position++;
+            }
+        }
+        FormatCount precision = new(null, -1);
+        FormatReference? precisionArgument = null;
+        if (width.Parameter is null) width = Count(specification, ref position);
+        if (At('.'))
+        {
+            position++;
+            if (At('*'))
+            {
+                position++;
+                precisionArgument = new FormatReference(next++, null);
+            }
+            else
+            {
+                precision = Count(specification, ref position);
+                if (precision.Parameter is null && precision.Value < 0) throw new MacroException("Invalid format string: expected a precision after '.'.");
+            }
+        }
+        FormatTrait trait = specification[position..] switch
+        {
+            "" => FormatTrait.Display,
+            "?" => FormatTrait.Debug,
+            "x?" => FormatTrait.Debug,
+            "X?" => FormatTrait.Debug,
+            "x" => FormatTrait.LowerHex,
+            "X" => FormatTrait.UpperHex,
+            "o" => FormatTrait.Octal,
+            "b" => FormatTrait.Binary,
+            "e" => FormatTrait.LowerExp,
+            "E" => FormatTrait.UpperExp,
+            "p" => FormatTrait.Pointer,
+            string other => throw new MacroException($"Unknown format trait '{other}'.")
+        };
+        if (specification[position..] == "x?") flags |= DebugLowerHex;
+        if (specification[position..] == "X?") flags |= DebugUpperHex;
+        if (precisionArgument is FormatReference star) precision = new FormatCount(star, 0);
+        return new FormatPlaceholder(Reference(argument, ref next), trait, fill, align, flags, width, precision);
+    }
+
+    private static FormatCount Count(string specification, ref int position)
+    {
+        int start = position;
+        while (position < specification.Length && (char.IsLetterOrDigit(specification[position]) || specification[position] == '_')) position++;
+        string text = specification[start..position];
+        if (position < specification.Length && specification[position] == '$' && text.Length != 0)
+        {
+            position++;
+            int unused = 0;
+            return new FormatCount(Reference(text, ref unused), 0);
+        }
+        int digits = 0;
+        while (digits < text.Length && char.IsAsciiDigit(text[digits])) digits++;
+        position = start + digits;
+        return digits == 0 ? new FormatCount(null, -1) : new FormatCount(null, int.Parse(text[..digits], CultureInfo.InvariantCulture));
+    }
+
+    private static FormatReference Reference(string argument, ref int next)
+    {
+        if (argument.Length == 0) return new FormatReference(next++, null);
+        if (argument.All(char.IsAsciiDigit)) return new FormatReference(int.Parse(argument, CultureInfo.InvariantCulture), null);
         if (!(char.IsLetter(argument[0]) || argument[0] == '_') || !argument.All(c => char.IsLetterOrDigit(c) || c == '_'))
             throw new MacroException($"Invalid format string: invalid argument name '{argument}'.");
-        return new FormatArgument(-1, argument);
+        return new FormatReference(-1, argument);
     }
 }

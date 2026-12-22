@@ -250,7 +250,7 @@ public static class StaticLinker
         try
         {
             var program = X86ObjectComposer.Compose(selected[0].Object, selected.Skip(1).Select(static item => item.Object).ToArray());
-            return Success(program, selected, diagnostics);
+            return Success(HideSymbols(program, CompilerSupportSymbols(selected, GetX86Definitions)), selected, diagnostics);
         }
         catch (Exception exception)
         {
@@ -302,7 +302,7 @@ public static class StaticLinker
         try
         {
             var program = RiscVObjectComposer.Compose(selected[0].Object, selected.Skip(1).Select(static item => item.Object).ToArray());
-            return Success(program, selected, diagnostics);
+            return Success(HideSymbols(program, CompilerSupportSymbols(selected, GetRiscVDefinitions)), selected, diagnostics);
         }
         catch (Exception exception)
         {
@@ -354,7 +354,7 @@ public static class StaticLinker
         try
         {
             var program = ArmObjectComposer.Compose(selected[0].Object, selected.Skip(1).Select(static item => item.Object).ToArray());
-            return Success(program, selected, diagnostics);
+            return Success(HideSymbols(program, CompilerSupportSymbols(selected, GetArmDefinitions)), selected, diagnostics);
         }
         catch (Exception exception)
         {
@@ -382,19 +382,18 @@ public static class StaticLinker
 
         var userPrepared = GimplifyUnits(userSources, options, diagnostics);
         var librarySources = options.LibraryTranslationUnits.ToBuilder();
-        if (options.LinkStandardLibrary)
+        try
         {
-            try
-            {
+            if (options.LinkStandardLibrary)
                 librarySources.AddRange(StandardLibrarySources.CreateFiles());
-            }
-            catch (Exception exception)
-            {
-                diagnostics.Add(new LinkerDiagnostic(
-                    DiagnosticSeverity.Error,
-                    LinkerStage.Frontend,
-                    exception.Message));
-            }
+            librarySources.Add(StandardLibrarySources.CompilerSupport);
+        }
+        catch (Exception exception)
+        {
+            diagnostics.Add(new LinkerDiagnostic(
+                DiagnosticSeverity.Error,
+                LinkerStage.Frontend,
+                exception.Message));
         }
 
         var libraryPrepared = GimplifyUnits(librarySources.ToImmutable(), options, diagnostics);
@@ -1043,6 +1042,36 @@ public static class StaticLinker
         references.ExceptWith(definitions);
         return references.ToImmutable();
     }
+
+    private static ImmutableHashSet<string> CompilerSupportSymbols<TProgram>(
+        ImmutableArray<ObjectUnit<TProgram>> objects,
+        Func<TProgram, ImmutableHashSet<string>> getDefinitions)
+        where TProgram : class
+        => objects
+            .Where(static item => ReferenceEquals(item.Unit.Source, StandardLibrarySources.CompilerSupport))
+            .SelectMany(item => getDefinitions(item.Object))
+            .ToImmutableHashSet(StringComparer.Ordinal);
+
+    private static X86Program HideSymbols(X86Program program, ImmutableHashSet<string> hidden)
+        => hidden.IsEmpty ? program : new X86Program(program.Target, program.Text, program.DataSections,
+            program.Symbols.Select(symbol => symbol.Binding == X86ObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
+                ? new X86ObjectSymbol(symbol.Name, symbol.SectionName, symbol.Offset, symbol.Size, X86ObjectSymbolBinding.Local, symbol.Kind)
+                : symbol).ToImmutableArray(),
+            program.EntrySymbol, program.Imports);
+
+    private static RiscVProgram HideSymbols(RiscVProgram program, ImmutableHashSet<string> hidden)
+        => hidden.IsEmpty ? program : new RiscVProgram(program.Target, program.Text, program.DataSections,
+            program.Symbols.Select(symbol => symbol.Binding == RVObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
+                ? new RVObjectSymbol(symbol.Name, symbol.SectionName, symbol.Offset, symbol.Size, RVObjectSymbolBinding.Local, symbol.Kind)
+                : symbol).ToImmutableArray(),
+            program.EntrySymbol);
+
+    private static ArmProgram HideSymbols(ArmProgram program, ImmutableHashSet<string> hidden)
+        => hidden.IsEmpty ? program : new ArmProgram(program.Target, program.Text, program.DataSections,
+            program.Symbols.Select(symbol => symbol.Binding == ArmObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
+                ? new ArmObjectSymbol(symbol.Name, symbol.SectionName, symbol.Offset, symbol.Size, ArmObjectSymbolBinding.Local, symbol.Kind)
+                : symbol).ToImmutableArray(),
+            program.EntrySymbol, program.Imports);
 
     private static ImmutableHashSet<string> GetX86Definitions(X86Program program)
         => program.Symbols

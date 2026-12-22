@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 
 namespace Cnidaria.C;
 
@@ -8,42 +9,37 @@ internal static class IntegerConstantEvaluator
     public static bool TryEvaluate(BoundExpression expression, TargetInfo target, out long value)
     {
         value = 0;
-        if (!TryEvaluateExact(expression, target, out var exact))
+        if (!TryEvaluateOperand(expression, target, out BigInteger exact) || exact < long.MinValue || exact > ulong.MaxValue)
             return false;
-
-        var type = expression.Type;
-        if (!GimpleTypes.IsIntegerLike(type))
-        {
-            if (exact < long.MinValue || exact > ulong.MaxValue)
-                return false;
-            value = unchecked((long)(ulong)(exact & ulong.MaxValue));
-            return true;
-        }
-
-        if (type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
-        {
-            value = exact != 0 ? 1 : 0;
-            return true;
-        }
-
-        var bits = Math.Min(64, target.SizeOf(type) * 8);
-        var signed = GimpleTypes.IsSigned(type, target);
-        var low = (ulong)(exact & ulong.MaxValue);
-        if (bits < 64)
-        {
-            var mask = (1UL << bits) - 1;
-            low &= mask;
-            if (signed && (low >> (bits - 1)) != 0)
-                low |= ~mask;
-        }
-
-        value = unchecked((long)low);
+        value = unchecked((long)(ulong)(exact & ulong.MaxValue));
         return true;
     }
 
+    public static bool TryEvaluateConstant(BoundExpression expression, TargetInfo target, out object? value)
+    {
+        value = null;
+        if (!TryEvaluateOperand(expression, target, out BigInteger exact))
+            return false;
+        if (GimpleTypes.IsIntegerLike(expression.Type) && target.SizeOf(expression.Type) == 16)
+            value = GimpleTypes.IsSigned(expression.Type, target) ? (object)(Int128)exact : (UInt128)exact;
+        else if (exact >= long.MinValue && exact <= ulong.MaxValue)
+            value = unchecked((long)(ulong)(exact & ulong.MaxValue));
+        return value is not null;
+    }
+
+    internal static UInt128 Bits128(object? value)
+        => value switch
+        {
+            UInt128 number => number,
+            Int128 number => unchecked((UInt128)number),
+            ulong number => number,
+            null => 0,
+            _ => unchecked((UInt128)Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture)),
+        };
+
     public static bool? TryGetTruth(BoundExpression expression, TargetInfo target)
     {
-        if (TryEvaluate(expression, target, out var integer))
+        if (TryEvaluateOperand(expression, target, out BigInteger integer))
             return integer != 0;
 
         while (expression is BoundConversionExpression or BoundParenthesizedExpression or BoundCastExpression)
@@ -106,19 +102,19 @@ internal static class IntegerConstantEvaluator
         }
     }
 
-    private static bool TryEvaluateExact(BoundExpression expression, TargetInfo target, out Int128 value)
+    private static bool TryEvaluateExact(BoundExpression expression, TargetInfo target, out BigInteger value)
     {
         value = 0;
         switch (expression)
         {
             case BoundConversionExpression conversion:
-                return TryEvaluateOperand(conversion.Expression, target, out value);
+                return TryEvaluateConversion(conversion.Expression, conversion.Type, target, out value);
 
             case BoundParenthesizedExpression parenthesized:
                 return TryEvaluateOperand(parenthesized.Expression, target, out value);
 
             case BoundCastExpression cast:
-                return TryEvaluateOperand(cast.Expression, target, out value);
+                return TryEvaluateConversion(cast.Expression, cast.Type, target, out value);
 
             case BoundUnaryExpression unary:
                 return TryEvaluateUnary(unary, target, out value);
@@ -131,6 +127,16 @@ internal static class IntegerConstantEvaluator
                     TryEvaluateOperand(condition ? conditional.WhenTrue : conditional.WhenFalse, target, out value);
 
             default:
+                if (expression.ConstantValue is Int128 signedWide)
+                {
+                    value = (BigInteger)signedWide;
+                    return true;
+                }
+                if (expression.ConstantValue is UInt128 unsignedWide)
+                {
+                    value = (BigInteger)unsignedWide;
+                    return true;
+                }
                 if (expression.ConstantValue is ulong unsignedLong)
                 {
                     value = unsignedLong;
@@ -144,20 +150,47 @@ internal static class IntegerConstantEvaluator
         }
     }
 
-    private static bool TryEvaluateOperand(BoundExpression expression, TargetInfo target, out Int128 value)
+    private static bool TryEvaluateConversion(BoundExpression operand, QualifiedType destination, TargetInfo target, out BigInteger value)
     {
-        value = 0;
-        if (!TryEvaluate(expression, target, out var bits))
-            return false;
+        if (GimpleTypes.IsIntegerLike(destination) && target.SizeOf(destination) == 16 && GimpleTypes.IsFloating(operand.Type))
+        {
+            double? floating = operand.ConstantValue switch
+            {
+                float single => single,
+                double dbl => dbl,
+                _ => null,
+            };
+            if (floating is double number && double.IsFinite(number))
+            {
+                value = new BigInteger(number);
+                return value >= (GimpleTypes.IsSigned(destination, target) ? -(BigInteger.One << 127) : BigInteger.Zero) &&
+                    value < (BigInteger.One << (GimpleTypes.IsSigned(destination, target) ? 127 : 128));
+            }
+        }
+        return TryEvaluateOperand(operand, target, out value);
+    }
 
-        var type = expression.Type;
-        value = GimpleTypes.IsIntegerLike(type) && !GimpleTypes.IsSigned(type, target) && target.SizeOf(type) >= 8
-            ? unchecked((ulong)bits)
-            : bits;
+    private static bool TryEvaluateOperand(BoundExpression expression, TargetInfo target, out BigInteger value)
+    {
+        if (!TryEvaluateExact(expression, target, out value))
+            return false;
+        QualifiedType type = expression.Type;
+        if (!GimpleTypes.IsIntegerLike(type))
+            return false;
+        if (type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Bool)
+        {
+            value = value.IsZero ? BigInteger.Zero : BigInteger.One;
+            return true;
+        }
+        int bits = target.SizeOf(type) * 8;
+        BigInteger modulus = BigInteger.One << bits;
+        value &= modulus - 1;
+        if (GimpleTypes.IsSigned(type, target) && value >= (modulus >> 1))
+            value -= modulus;
         return true;
     }
 
-    private static bool TryEvaluateUnary(BoundUnaryExpression expression, TargetInfo target, out Int128 value)
+    private static bool TryEvaluateUnary(BoundUnaryExpression expression, TargetInfo target, out BigInteger value)
     {
         value = 0;
         if (!TryEvaluateOperand(expression.Operand, target, out var operand))
@@ -182,7 +215,7 @@ internal static class IntegerConstantEvaluator
         }
     }
 
-    private static bool TryEvaluateBinary(BoundBinaryExpression expression, TargetInfo target, out Int128 value)
+    private static bool TryEvaluateBinary(BoundBinaryExpression expression, TargetInfo target, out BigInteger value)
     {
         value = 0;
         var kind = expression.OperatorToken.Kind;
@@ -222,7 +255,7 @@ internal static class IntegerConstantEvaluator
                 return true;
             case SyntaxKind.LessThanLessThanToken:
             case SyntaxKind.GreaterThanGreaterThanToken:
-                if (right < 0 || right >= 64)
+                if (right < 0 || right >= target.SizeOf(expression.Left.Type) * 8)
                     return false;
                 value = kind == SyntaxKind.LessThanLessThanToken ? left << (int)right : left >> (int)right;
                 return true;

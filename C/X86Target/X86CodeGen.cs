@@ -43,6 +43,8 @@ public sealed partial class X86CodeGenerator
     private readonly ScratchNeeds _scratchNeeds;
     private readonly Dictionary<FunctionSymbol, string> _functionLabels = new Dictionary<FunctionSymbol, string>();
     private readonly Dictionary<string, string> _functionLabelsByName = new Dictionary<string, string>(StringComparer.Ordinal);
+    private readonly Dictionary<GimpleLabel, string> _labelAddressLabels = new Dictionary<GimpleLabel, string>();
+    private readonly Dictionary<LirBlock, List<string>> _labelAddressBlocks = new Dictionary<LirBlock, List<string>>();
     private readonly Dictionary<Symbol, string> _dataLabels = new Dictionary<Symbol, string>();
     private readonly Dictionary<string, string> _dataLabelsByName = new Dictionary<string, string>(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _stringLabels = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -254,6 +256,7 @@ public sealed partial class X86CodeGenerator
                 case LirInstructionKind.Return:
                     return needs | ReturnNeeds(instruction);
                 case LirInstructionKind.Switch:
+                case LirInstructionKind.IndirectJump:
                     return needs | ScratchClass.General;
                 case LirInstructionKind.InlineAssembly when instruction.SourceStatement is GimpleAsmStatement asmStatement &&
                                                             !InlineAsmConstraints.FormatsThroughScratch(asmStatement):
@@ -402,6 +405,8 @@ public sealed partial class X86CodeGenerator
                 case "%":
                     // A divide works in eax, ecx and edx, which on x64 are not scratch registers
                     return _is64Bit ? IntoRegister(left) | IntoRegister(right) : ScratchClass.General;
+                case "h*":
+                    return ScratchClass.General;
                 case "<<":
                 case ">>":
                 case "rotl":
@@ -1096,8 +1101,15 @@ public sealed partial class X86CodeGenerator
             return;
         }
 
+        // A narrower write leaves the rest of the register as it was
+        if (destination.Size < 4)
+        {
+            SetZeroExtendedBits(destination.Register, 0);
+            return;
+        }
+
         // movzx names the width it carried over, which is narrower than the register it cleared
-        if (instruction.Opcode == X86InstrKind.Movzx && destination.Size >= 4)
+        if (instruction.Opcode == X86InstrKind.Movzx)
         {
             var source = instruction.Operand1;
             var carried = Math.Max(1, source.Size) * 8;
@@ -1179,6 +1191,8 @@ public sealed partial class X86CodeGenerator
             var label = CreateUniqueGlobalLabel(symbol.Name);
             _functionLabels.Add(symbol, label);
             _functionLabelsByName.Add(symbol.Name, label);
+            foreach (LirLabelSymbol labelAddress in function.LabelAddresses)
+                _labelAddressLabels.Add(labelAddress.Label, CreateLocalLabel($"{label}_{labelAddress.Label.Name}"));
         }
     }
 
@@ -1424,6 +1438,12 @@ public sealed partial class X86CodeGenerator
 
     private int EmitConstantInitializer(DataSectionBuilder section, QualifiedType type, object? value, int availableSize)
     {
+        if (value is GimpleLabelAddress labelAddress)
+        {
+            EmitPointerRelocation(section, GetLabelAddressLabel(labelAddress.Label));
+            return Math.Min(availableSize, _target.PointerSize);
+        }
+
         if (value is string text)
         {
             if (type.Type is ArrayType)
@@ -1456,6 +1476,15 @@ public sealed partial class X86CodeGenerator
             return Math.Min(availableSize, 8);
         }
 
+        if (GimpleTypes.IsIntegerLike(type) && _target.SizeOf(type) == 16)
+        {
+            UInt128 bits = IntegerConstantEvaluator.Bits128(value);
+            int count = Math.Min(16, availableSize);
+            for (int i = 0; i < count; ++i)
+                section.EmitByte((byte)(bits >> ((_target.Endianness == TargetEndianness.Big ? 15 - i : i) * 8)));
+            return count;
+        }
+
         var size = Math.Min(Math.Max(1, _target.SizeOf(type)), availableSize);
         section.EmitInteger(ConvertIntegerConstant(value), size);
         return size;
@@ -1469,8 +1498,16 @@ public sealed partial class X86CodeGenerator
         _text.Reference(symbol);
     }
 
+    private string GetLabelAddressLabel(GimpleLabel label)
+        => _labelAddressLabels.TryGetValue(label, out string? text)
+            ? text
+            : throw new InvalidOperationException($"The address of label '{label.Name}' names a function that was not emitted.");
+
     private string GetSymbolLabel(Symbol symbol)
     {
+        if (symbol is LirLabelSymbol labelSymbol)
+            return GetLabelAddressLabel(labelSymbol.Label);
+
         if (symbol is FunctionSymbol function)
         {
             if (_functionLabels.TryGetValue(function, out var functionLabel))
@@ -1506,6 +1543,14 @@ public sealed partial class X86CodeGenerator
         var jumpOnlyBlocks = allocation.FindJumpOnlyBlocks();
         foreach (var pair in jumpOnlyBlocks)
             blockLabels[pair.Key] = blockLabels[pair.Value];
+        _labelAddressBlocks.Clear();
+        foreach (LirLabelSymbol labelSymbol in function.LabelAddresses)
+        {
+            LirBlock block = jumpOnlyBlocks.TryGetValue(labelSymbol.Block, out LirBlock? target) ? target : labelSymbol.Block;
+            if (!_labelAddressBlocks.TryGetValue(block, out List<string>? labels))
+                _labelAddressBlocks.Add(block, labels = new List<string>());
+            labels.Add(_labelAddressLabels[labelSymbol.Label]);
+        }
 
         var context = new FunctionEmissionContext(this, function, allocation, label, blockLabels, jumpOnlyBlocks);
         var startOffset = _text.ByteLength;
@@ -2287,6 +2332,9 @@ public sealed partial class X86CodeGenerator
                     break;
                 case LirInstructionKind.Switch:
                     EmitSwitch(instruction);
+                    break;
+                case LirInstructionKind.IndirectJump:
+                    Emit(X86Instruction.Branch(X86InstrKind.Jmp, Reg(LoadOperand(instruction.Operands[0], Scratch0, instruction, _wordSize), _wordSize)));
                     break;
                 case LirInstructionKind.Return:
                     EmitReturn(instruction);
@@ -4561,6 +4609,9 @@ public sealed partial class X86CodeGenerator
                 case "%":
                     EmitDivide(instruction, signed: IsSignedIntegerType(left.Type), wantRemainder: instruction.Operator == "%");
                     return;
+                case "h*":
+                    EmitWideningMultiply(instruction, signed: IsSignedIntegerType(left.Type), size);
+                    return;
                 case "<<":
                     EmitShift(instruction, X86InstrKind.Shl);
                     return;
@@ -4820,7 +4871,7 @@ public sealed partial class X86CodeGenerator
             Emit(X86Instruction.Ternary(X86InstrKind.Imul, Reg(Scratch1, size), source, Imm(scale)));
         }
 
-        // A quotient and a remainder over the same operands are one division, so the pair is emitted together
+        // A quotient and a remainder, or both halves of a product, over the same operands are one instruction
         private void FindDivRemPairs()
         {
             _divRemPartners.Clear();
@@ -4832,7 +4883,7 @@ public sealed partial class X86CodeGenerator
                 {
                     var first = instructions[i];
                     var second = instructions[i + 1];
-                    if (!LirStrengthReduction.IsDivideRemainderPair(first, second))
+                    if (!LirStrengthReduction.IsDivideRemainderPair(first, second) && !LirStrengthReduction.IsWideningMultiplyPair(first, second))
                         continue;
                     if (IsX86WideInteger(first.Result!.Type) || IsX86WideInteger(second.Result!.Type))
                         continue;
@@ -4882,7 +4933,16 @@ public sealed partial class X86CodeGenerator
                 size);
         }
 
-        // Either destination may be the register the other value sits in, so the order matters
+        private void EmitWideningMultiply(LirInstruction instruction, bool signed, int size)
+        {
+            _divRemPartners.TryGetValue(instruction, out LirInstruction? partner);
+            LoadOperandInto(instruction.Operands[0], X86Register.Rax, instruction, size);
+            X86Operand multiplier = LoadOperandForRead(instruction.Operands[1], Scratch1, instruction, size);
+            Emit(X86Instruction.Unary(signed ? X86InstrKind.Imul : X86InstrKind.Mul, multiplier));
+            StoreDivideResults(instruction, X86Register.Rdx, partner, X86Register.Rax, Scratch1, size);
+        }
+
+        // Either destination may be the register the other value sits in, so a spilled value is stored before the next move
         private void StoreDivideResults(
             LirInstruction first,
             X86Register firstSource,
@@ -4900,6 +4960,12 @@ public sealed partial class X86CodeGenerator
             }
 
             var secondDestination = GetWritableRegister(second.Result!, secondSource);
+            // The allocator gives both results one register only when the first is unused
+            if (firstDestination == secondDestination && !_allocation[first.Result!].IsSpilled && !_allocation[second.Result!].IsSpilled)
+            {
+                MoveRegister(secondDestination, secondSource, size);
+                return;
+            }
             if (firstDestination == secondSource && secondDestination == firstSource)
             {
                 MoveRegister(spare, firstSource, size);
@@ -4909,16 +4975,16 @@ public sealed partial class X86CodeGenerator
             else if (firstDestination == secondSource)
             {
                 MoveRegister(secondDestination, secondSource, size);
+                StoreWritableRegisterIfSpilled(second.Result!, secondDestination);
                 MoveRegister(firstDestination, firstSource, size);
             }
             else
             {
                 MoveRegister(firstDestination, firstSource, size);
+                StoreWritableRegisterIfSpilled(first.Result!, firstDestination);
                 MoveRegister(secondDestination, secondSource, size);
+                StoreWritableRegisterIfSpilled(second.Result!, secondDestination);
             }
-
-            StoreWritableRegisterIfSpilled(first.Result!, firstDestination);
-            StoreWritableRegisterIfSpilled(second.Result!, secondDestination);
         }
 
         // rax, rcx and rdx are reserved for every divide that is not a shift, so the sequence works in them
@@ -6471,6 +6537,11 @@ public sealed partial class X86CodeGenerator
             if (value.PassingKind == AbiPassingKind.Void || value.PassingKind == AbiPassingKind.Indirect)
                 return;
 
+            if (value.PassingKind == AbiPassingKind.Scalar && value.Size == 16 && GimpleTypes.IsIntegerLike(destination.Type))
+            {
+                Emit(X86Instruction.Binary(X86InstrKind.Movdqu, FrameStorage(destination).WithSize(16), Reg(X86Register.Xmm0, 16)));
+                return;
+            }
             if (value.PassingKind == AbiPassingKind.Scalar && destination.Type.Type is VectorType vector)
             {
                 X86Register vectorWritable = GetWritableRegister(destination, X86Register.Xmm0);
@@ -6563,7 +6634,7 @@ public sealed partial class X86CodeGenerator
 
         private void EmitVaArg(LirInstruction instruction)
         {
-            if (instruction.Operands.Length != 4)
+            if (instruction.Operands.Length is not (4 or 5))
                 throw Unsupported(instruction, "VaArg expects a va_list pointer, kind, size, and alignment.");
             if (instruction.Result is null)
                 return;
@@ -6583,11 +6654,14 @@ public sealed partial class X86CodeGenerator
             var apAddress = LoadOperand(instruction.Operands[0], Scratch0, instruction, _wordSize);
             EmitLoadFromMemory(Scratch1, RegMem(apAddress, _wordSize), false);
             AlignPointerRegister(Scratch1, align);
-            var slotSize = AlignUp(size, _wordSize);
+            bool indirect = TargetRegisterInfo.IsWindowsX64(_owner._target) && size > 8;
+            int slotSize = indirect ? _wordSize : AlignUp(size, _wordSize);
             var dst = GetWritableRegister(instruction.Result!, Scratch0);
             MoveRegister(dst, Scratch1, _wordSize);
             Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(Scratch1, _wordSize), Imm(slotSize)));
             Emit(X86Instruction.Binary(X86InstrKind.Mov, RegMem(apAddress, _wordSize), Reg(Scratch1, _wordSize)));
+            if (indirect)
+                EmitLoadFromMemory(dst, RegMem(dst, _wordSize), false);
             StoreWritableRegisterIfSpilled(instruction.Result!, dst);
         }
 
@@ -6597,7 +6671,12 @@ public sealed partial class X86CodeGenerator
             var overflowLabel = _owner.CreateLocalLabel(_functionLabel + "_va_overflow");
             var doneLabel = _owner.CreateLocalLabel(_functionLabel + "_va_done");
 
-            if (kind == 1 && size <= 8)
+            if (instruction.Operands.Length == 5 && instruction.Operands[4].Type.Type is PointerType pointer &&
+                CAbi.GathersVariadicAggregate(_owner._target, pointer.PointeeType, out AbiValue value))
+            {
+                EmitSysVX64GatheredVaArg(instruction, ap, value, overflowLabel);
+            }
+            else if (kind == 1 && size <= 8)
             {
                 EmitSysVX64RegisterVaArg(ap, offsetField: 4, registerSaveAreaLimit: SysVX64RegisterSaveAreaSize, needed: 16, overflowLabel);
             }
@@ -6630,6 +6709,32 @@ public sealed partial class X86CodeGenerator
             Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(Scratch1, 4), Imm(needed)));
             Emit(X86Instruction.Binary(X86InstrKind.Mov, Mem(ap, offsetField, 4), Reg(Scratch1, 4)));
             MoveRegister(Scratch1, Scratch0, _wordSize);
+        }
+
+        private void EmitSysVX64GatheredVaArg(LirInstruction instruction, X86Register ap, AbiValue value, string overflowLabel)
+        {
+            int vectors = value.Segments.Count(static segment => segment.RegisterClass == AbiRegisterClass.Vector);
+            int generals = value.Segments.Length - vectors;
+            if (generals != 0)
+            {
+                Emit(X86Instruction.Binary(X86InstrKind.Cmp, Mem(ap, 0, 4), Imm(SysVX64GpSaveAreaSize - generals * 8)));
+                Emit(X86Instruction.ConditionalBranch(X86Condition.A, X86Operand.SymbolOperand(overflowLabel, 4, X86ObjectRelocationKind.Relative32)));
+            }
+            Emit(X86Instruction.Binary(X86InstrKind.Cmp, Mem(ap, 4, 4), Imm(SysVX64RegisterSaveAreaSize - vectors * 16)));
+            Emit(X86Instruction.ConditionalBranch(X86Condition.A, X86Operand.SymbolOperand(overflowLabel, 4, X86ObjectRelocationKind.Relative32)));
+
+            foreach (AbiSegment segment in value.Segments)
+            {
+                bool vector = segment.RegisterClass == AbiRegisterClass.Vector;
+                X86InstrKind move = segment.Size == 4 ? X86InstrKind.Movss : X86InstrKind.Movsd;
+                EmitLoadFromMemory(Scratch1, Mem(ap, vector ? 4 : 0, 4), false);
+                Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(Scratch1, _wordSize), Mem(ap, 16, _wordSize)));
+                Emit(X86Instruction.Binary(move, Reg(FpScratch0, segment.Size), Mem(Scratch1, 0, segment.Size)));
+                Emit(X86Instruction.Binary(X86InstrKind.Add, Mem(ap, vector ? 4 : 0, 4), Imm(vector ? 16 : 8)));
+                X86Register gathered = LoadOperand(instruction.Operands[4], Scratch1, instruction, _wordSize);
+                Emit(X86Instruction.Binary(move, Mem(gathered, segment.Offset, segment.Size), Reg(FpScratch0, segment.Size)));
+            }
+            MoveRegister(Scratch1, LoadOperand(instruction.Operands[4], Scratch1, instruction, _wordSize), _wordSize);
         }
 
         private void EmitSysVX64OverflowVaArg(X86Register ap, int size, int align)
@@ -7040,6 +7145,11 @@ public sealed partial class X86CodeGenerator
             }
             if (value.PassingKind == AbiPassingKind.Void)
                 return;
+            if (value.PassingKind == AbiPassingKind.Scalar && value.Size == 16 && GimpleTypes.IsIntegerLike(operand.Type))
+            {
+                Emit(X86Instruction.Binary(X86InstrKind.Movdqu, Reg(X86Register.Xmm0, 16), FrameStorage(operand.Register!).WithSize(16)));
+                return;
+            }
             if (value.PassingKind == AbiPassingKind.Scalar && operand.Type.Type is VectorType returned)
             {
                 MoveVector(X86Register.Xmm0, LoadVector(operand, X86Register.Xmm0), returned.FixedSize);
@@ -7248,6 +7358,8 @@ public sealed partial class X86CodeGenerator
 
             var storeSize = Math.Min(RegisterSize(source.Type), size);
             var integerValue = LoadOperandForRead(source, Scratch1, instruction, storeSize);
+            if (integerValue.Kind == X86OperandKind.Memory && TryMoveWordThroughStack(integerValue, destination.WithSize(storeSize), Scratch1))
+                return;
             if (integerValue.Kind == X86OperandKind.Memory || storeSize == 8 && !CanStoreQwordDirectly(integerValue))
             {
                 Emit(X86Instruction.Binary(X86InstrKind.Mov, Reg(Scratch1, storeSize), integerValue));
@@ -7280,11 +7392,30 @@ public sealed partial class X86CodeGenerator
                 return;
             }
 
+            if (_allocation[destination].IsSpilled && SizeOfStorage(destination.Type) == _wordSize &&
+                TryMoveWordThroughStack(source.WithSize(_wordSize), FrameStorage(destination).WithSize(_wordSize), Scratch0))
+            {
+                return;
+            }
+
             {
                 var dst = GetWritableRegister(destination, PreferredScratch(destination.Type));
                 EmitLoadFromMemory(dst, source.WithSize(RegisterSize(destination.Type)), IsSignedIntegerType(destination.Type));
                 StoreWritableRegisterIfSpilled(destination, dst);
             }
+        }
+
+        // i386 has too few registers to always borrow one, and has no red zone a push could overwrite
+        private bool TryMoveWordThroughStack(X86Operand source, X86Operand destination, X86Register scratch)
+        {
+            if (_owner._machineTarget.Is64Bit || source.Size != _wordSize || destination.Size != _wordSize ||
+                !IsScratchPlaceholder(scratch, out int role) || _scratchRoles[role] != X86Register.Invalid || TryFindFreeScratch((ScratchRole)role, out _))
+            {
+                return false;
+            }
+            Emit(X86Instruction.Unary(X86InstrKind.Push, source));
+            Emit(X86Instruction.Unary(X86InstrKind.Pop, destination));
+            return true;
         }
 
         private X86Register MaterializeScalarStorageAddress(LirOperand operand, X86Register scratch, LirInstruction instruction, X86Register reservedScratch = X86Register.Invalid)
@@ -7805,7 +7936,7 @@ public sealed partial class X86CodeGenerator
                 return false;
             if (IsComparisonOperator(consumer.Operator))
                 return other.Kind is LirOperandKind.Register or LirOperandKind.Immediate && (!loadIsLeft || IsInPlaceSource(other, size));
-            if (consumer.Operator is "/" or "%" or "<<" or ">>" or "rotl" or "rotr")
+            if (consumer.Operator is "h*" or "/" or "%" or "<<" or ">>" or "rotl" or "rotr")
                 return false;
 
             // The destination is written from the left operand first, so a load there has to be swapped to the right
@@ -8351,6 +8482,11 @@ public sealed partial class X86CodeGenerator
         {
             if (_blockLabels.TryGetValue(block, out var label))
                 _owner.DefineLabel(label);
+            if (_owner._labelAddressBlocks.TryGetValue(block, out List<string>? addressLabels))
+            {
+                foreach (string addressLabel in addressLabels)
+                    _owner.DefineLabel(addressLabel);
+            }
         }
 
         private void Emit(X86Instruction instruction)
@@ -8560,21 +8696,24 @@ public sealed partial class X86CodeGenerator
         }
 
         private X86Register FindFreeScratch(ScratchRole role)
+            => TryFindFreeScratch(role, out X86Register free) ? free : BorrowScratch(role >= ScratchRole.Vector0);
+
+        private bool TryFindFreeScratch(ScratchRole role, out X86Register free)
         {
             var vector = role >= ScratchRole.Vector0;
-            var home = ScratchHome(role);
-            if (IsUnboundAndFree(home))
-                return home;
-            var spare = vector ? _spareVectorScratch : _spareGeneralScratch;
-            if (Array.IndexOf(_scratchRoles, spare) < 0)
-                return spare;
+            free = ScratchHome(role);
+            if (IsUnboundAndFree(free))
+                return true;
+            free = vector ? _spareVectorScratch : _spareGeneralScratch;
+            if (Array.IndexOf(_scratchRoles, free) < 0)
+                return true;
             foreach (var register in vector ? ManagedVectorRegisters(_owner._target) : ManagedGeneralRegisters(_owner._target))
             {
-                var candidate = ToX86Register(register, _owner._machineTarget);
-                if (IsUnboundAndFree(candidate))
-                    return candidate;
+                free = ToX86Register(register, _owner._machineTarget);
+                if (IsUnboundAndFree(free))
+                    return true;
             }
-            return BorrowScratch(vector);
+            return false;
         }
 
         private bool IsUnboundAndFree(X86Register register)

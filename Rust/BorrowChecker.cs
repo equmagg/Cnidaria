@@ -134,6 +134,7 @@ internal sealed class BorrowChecker
     private readonly Binder _binder;
     private readonly Dictionary<AggregateSymbol, (Variance[] Lifetimes, Variance[] Types)> _variances;
     private readonly FlowGraph _graph;
+    private readonly Func<TypeSymbol, bool> _needsDrop;
     private readonly SyntaxTree _tree;
     private readonly int[] _blockStart;
     private readonly int[] _pointBlock;
@@ -155,10 +156,11 @@ internal sealed class BorrowChecker
     private bool[,] _known = new bool[0, 0];
     private List<int>?[] _killAt = [];
     private List<Loan>?[] _activations = [];
+    private BitSet _liveDrops = new(0);
 
-    private BorrowChecker(Binder binder, FlowGraph graph, Dictionary<AggregateSymbol, (Variance[], Variance[])> variances)
+    private BorrowChecker(Binder binder, FlowGraph graph, Dictionary<AggregateSymbol, (Variance[], Variance[])> variances, Func<TypeSymbol, bool> needsDrop)
     {
-        _binder = binder; _graph = graph; _variances = variances;
+        _binder = binder; _graph = graph; _variances = variances; _needsDrop = needsDrop;
         _tree = graph.Function.SyntaxTree!;
         _blockStart = new int[graph.Blocks.Count];
         for (int b = 0; b < graph.Blocks.Count; b++) { _blockStart[b] = _pointCount; _pointCount += graph.Blocks[b].Statements.Count + 1; }
@@ -180,9 +182,10 @@ internal sealed class BorrowChecker
                 if (!copies.TryGetValue(key, out bool copy)) copies.Add(key, copy = binder.IsCopy(type, environment));
                 return copy;
             }
-            new BorrowChecker(binder, FlowGraphBuilder.Build(binder.Types, function, IsCopy), variances).Run();
+            bool NeedsDrop(TypeSymbol type) => binder.NeedsDrop(type, environment);
+            new BorrowChecker(binder, FlowGraphBuilder.Build(binder.Types, function, IsCopy, NeedsDrop), variances, NeedsDrop).Run();
             foreach (BoundClosureExpression closure in function.Body.Descendants().OfType<BoundClosureExpression>())
-                new BorrowChecker(binder, FlowGraphBuilder.Build(binder.Types, function.Symbol, closure, IsCopy), variances).Run();
+                new BorrowChecker(binder, FlowGraphBuilder.Build(binder.Types, function.Symbol, closure, IsCopy, NeedsDrop), variances, NeedsDrop).Run();
         }
     }
 
@@ -212,11 +215,12 @@ internal sealed class BorrowChecker
                 if (statements[i].Kind == StatementKind.Assign) Constraints(statements[i], _blockStart[b] + i);
         }
         _localRegions = _locals.Select(t => t.Regions()).ToArray();
+        BuildMovePaths();
+        _liveDrops = LiveDrops();
         Liveness();
         Solve();
         CheckUniversals();
         PrepareLoans();
-        BuildMovePaths();
         BitSet[] loans = Forward(_loans.Count, (point, statement, state) => { BeforeLoans(point, state); if (statement is not null) LoanEffect(point, statement, state); });
         BitSet[] moves = Forward(_paths.Count, (_, statement, state) => { if (statement is not null) MoveEffect(statement, state); });
         for (int b = 0; b < _graph.Blocks.Count; b++)
@@ -315,6 +319,8 @@ internal sealed class BorrowChecker
                 return new RegionType(type, -1, _binder.Types.CaptureTypes(closure).Select(e => Build(e, lifetime, parameter)).ToImmutableArray(), []);
             case SequenceTypeSymbol sequence:
                 return new RegionType(type, -1, [Build(sequence.ElementType, lifetime, parameter)], []);
+            case DynamicTypeSymbol dynamic:
+                return new RegionType(type, -1, dynamic.Components.Select(t => Build(t, lifetime, parameter)).ToImmutableArray(), [lifetime(dynamic.Lifetime)]);
             case NamedTypeSymbol named:
                 return new RegionType(type, -1, named.TypeArguments.Select(t => Build(t, lifetime, parameter)).ToImmutableArray(),
                     named.Definition.LifetimeParameters.Select((_, i) => lifetime(i < named.LifetimeArguments.Length ? named.LifetimeArguments[i] : null)).ToImmutableArray());
@@ -437,7 +443,27 @@ internal sealed class BorrowChecker
             case (TupleTypeSymbol, TupleTypeSymbol) or (SequenceTypeSymbol, SequenceTypeSymbol) or (ClosureTypeSymbol, ClosureTypeSymbol):
                 for (int i = 0; i < sub.Elements.Length && i < super.Elements.Length; i++) Relate(sub.Elements[i], super.Elements[i], variance, syntax, intoReturn);
                 break;
+            case (DynamicTypeSymbol, DynamicTypeSymbol):
+                Regions(sub.Lifetimes[0], super.Lifetimes[0], variance);
+                for (int i = 0; i < sub.Elements.Length && i < super.Elements.Length; i++) Relate(sub.Elements[i], super.Elements[i], Compose(variance, Variance.Invariant), syntax, intoReturn);
+                break;
+            case (_, DynamicTypeSymbol) when variance is Variance.Covariant or Variance.Invariant:
+                foreach (int region in sub.Regions()) Outlives(region, super.Lifetimes[0], syntax, intoReturn);
+                break;
         }
+    }
+    // An unsizing reborrow only needs the source to outlive the object lifetime, where subtyping behind &mut would equate them
+    private void Unsize(RegionType sub, RegionType super, SyntaxNode syntax, bool intoReturn)
+    {
+        Outlives(sub.Region, super.Region, syntax, intoReturn);
+        RegionType from = sub.Element(), to = super.Element();
+        if (from.Type is not DynamicTypeSymbol || to.Type is not DynamicTypeSymbol)
+        {
+            Relate(from, to, Variance.Invariant, syntax, intoReturn);
+            return;
+        }
+        Outlives(from.Lifetimes[0], to.Lifetimes[0], syntax, intoReturn);
+        for (int i = 0; i < from.Elements.Length && i < to.Elements.Length; i++) Relate(from.Elements[i], to.Elements[i], Variance.Invariant, syntax, intoReturn);
     }
     private void Annotate(TypeSymbol type, RegionType local, SyntaxNode syntax)
     {
@@ -454,6 +480,11 @@ internal sealed class BorrowChecker
                 break;
             case TupleTypeSymbol tuple: for (int i = 0; i < tuple.Elements.Length; i++) Annotate(tuple.Elements[i], local.Element(i), syntax); break;
             case SequenceTypeSymbol sequence: Annotate(sequence.ElementType, local.Element(), syntax); break;
+            case DynamicTypeSymbol dynamic:
+                Equate(dynamic.Lifetime, local.Lifetimes[0]);
+                ImmutableArray<TypeSymbol> components = dynamic.Components.ToImmutableArray();
+                for (int i = 0; i < components.Length; i++) Annotate(components[i], local.Element(i), syntax);
+                break;
             case NamedTypeSymbol named:
                 for (int i = 0; i < named.LifetimeArguments.Length && i < local.Lifetimes.Length; i++) Equate(named.LifetimeArguments[i], local.Lifetimes[i]);
                 for (int i = 0; i < named.TypeArguments.Length; i++) Annotate(named.TypeArguments[i], local.Element(i), syntax);
@@ -487,7 +518,9 @@ internal sealed class BorrowChecker
                         _loans.Add(loan); _loanAt.Add(point, loan);
                     }
                 }
-                Relate(new RegionType(value.Type.Resolve(), region, [TypeOf(value.Place)], []), target, Variance.Covariant, syntax, intoReturn);
+                var borrowed = new RegionType(value.Type.Resolve(), region, [TypeOf(value.Place)], []);
+                if (value.Conversion == ConversionKind.Unsize) Unsize(borrowed, target, syntax, intoReturn);
+                else Relate(borrowed, target, Variance.Covariant, syntax, intoReturn);
                 break;
             }
             case RvalueKind.Aggregate:
@@ -593,6 +626,7 @@ internal sealed class BorrowChecker
         for (int local = 0; local < locals; local++)
             relevant[local] = reservations.ContainsKey(local) || _localRegions[local].Any(r => r >= _universalNames.Count);
         var uses = new List<int>?[locals];
+        var drops = new List<int>?[locals];
         var defined = new int[_pointCount];
         Array.Fill(defined, -1);
         void Use(IEnumerable<int> used, int point) { foreach (int local in used) if (relevant[local]) (uses[local] ??= new()).Add(point); }
@@ -613,6 +647,10 @@ internal sealed class BorrowChecker
                         break;
                     case StatementKind.StorageDead: defined[point] = statement.Place.Local; break;
                     case StatementKind.FakeRead: Use(Uses(statement.Place), point); break;
+                    case StatementKind.Drop when _liveDrops[point]:
+                        if (relevant[statement.Place.Local]) (drops[statement.Place.Local] ??= new()).Add(point);
+                        Use(Uses(statement.Place, false), point);
+                        break;
                 }
             }
             int end = _blockStart[b] + block.Statements.Count;
@@ -623,6 +661,25 @@ internal sealed class BorrowChecker
         var visited = new int[_pointCount];
         var used = new int[_pointCount];
         var pending = new Stack<int>();
+        // A drop uses only the regions its destructors may reach, from the last definition before it
+        for (int local = 0; local < locals; local++)
+        {
+            if (drops[local] is not List<int> points) continue;
+            int mark = locals + local + 1;
+            var range = new IntervalSet();
+            foreach (int point in points) { used[point] = mark; pending.Push(point); }
+            while (pending.Count != 0)
+            {
+                int point = pending.Pop();
+                if (visited[point] == mark || defined[point] == local && used[point] != mark) continue;
+                visited[point] = mark;
+                range.Add(point, point);
+                int block = _pointBlock[point];
+                if (point > _blockStart[block]) pending.Push(point - 1);
+                else foreach (int predecessor in predecessors[block] ?? []) pending.Push(_blockStart[predecessor] + _graph.Blocks[predecessor].Statements.Count);
+            }
+            foreach (int region in DropRegions(_locals[local]).Distinct()) _values[region].UnionWith(range);
+        }
         for (int local = 0; local < locals; local++)
         {
             if (uses[local] is not List<int> points) continue;
@@ -642,6 +699,63 @@ internal sealed class BorrowChecker
             foreach (int region in _localRegions[local]) _values[region].UnionWith(range);
             if (reservations.TryGetValue(local, out Loan? loan)) loan.Reserved = range;
         }
+    }
+
+    private IEnumerable<int> DropRegions(RegionType value)
+    {
+        if (!_needsDrop(value.Type)) return [];
+        return value.Type switch
+        {
+            NamedTypeSymbol named when named.Definition.DropImpl is not null => value.Regions(),
+            DynamicTypeSymbol => value.Regions(),
+            IndirectTypeSymbol => [],
+            _ => value.Lifetimes.Concat(value.Elements.SelectMany(DropRegions))
+        };
+    }
+    private BitSet LiveDrops()
+    {
+        int[] parameters = Enumerable.Range(0, _graph.Locals.Count).Where(l => _graph.Locals[l].Kind == LocalKind.Parameter && _roots.ContainsKey(l)).Select(l => _roots[l]).ToArray();
+        void Effect(int point, FlowStatement? statement, BitSet state)
+        {
+            if (point == 0) foreach (int root in parameters) foreach (int path in _paths[root].Descendants) state.Add(path);
+            if (statement is null) return;
+            switch (statement.Kind)
+            {
+                case StatementKind.Assign:
+                    foreach (FlowOperand operand in statement.Value!.Operands)
+                        if (operand.Kind == OperandKind.Move && PathOf(operand.Place, false) is int moved and >= 0)
+                            foreach (int path in _paths[moved].Descendants) state.Remove(path);
+                    if (PathOf(statement.Place, false) is int assigned and >= 0)
+                        foreach (int path in _paths[assigned].Descendants) state.Add(path);
+                    break;
+                case StatementKind.StorageDead or StatementKind.Drop:
+                    if (PathOf(statement.Place, false) is int dropped and >= 0)
+                        foreach (int path in _paths[dropped].Descendants) state.Remove(path);
+                    break;
+            }
+        }
+        BitSet[] entry = Forward(_paths.Count, Effect);
+        var live = new BitSet(_pointCount);
+        for (int b = 0; b < _graph.Blocks.Count; b++)
+        {
+            BitSet state = entry[b].Clone();
+            List<FlowStatement> statements = _graph.Blocks[b].Statements;
+            for (int i = 0; i < statements.Count; i++)
+            {
+                int point = _blockStart[b] + i;
+                if (statements[i].Kind == StatementKind.Drop && MaybeOwned(statements[i].Place, state)) live.Add(point);
+                Effect(point, statements[i], state);
+            }
+        }
+        return live;
+    }
+    private bool MaybeOwned(FlowPlace place, BitSet state)
+    {
+        if (place.IsIndirect || place.Projections.Any(p => p.Kind == ProjectionKind.Index)) return true;
+        for (int length = place.Projections.Length; length >= 0; length--)
+            if (PathOf(place.Prefix(length), false) is int path and >= 0)
+                return length == place.Projections.Length ? _paths[path].Descendants.Any(d => state[d]) : state[path];
+        return true;
     }
 
     private void Solve()
@@ -824,13 +938,19 @@ internal sealed class BorrowChecker
         return true;
     }
 
+    private bool LeavesOwned(FlowPlace place, int index) => place.Projections[index].Kind switch
+    {
+        ProjectionKind.Index => true,
+        ProjectionKind.Deref => !_binder.IsBox(TypeOf(place, index).Type),
+        _ => false
+    };
     private static bool Outside(Projection subslice, Projection index) => index.FromEnd
         ? subslice.FromEnd && index.Value <= subslice.End
         : index.Value < subslice.Value || !subslice.FromEnd && index.Value >= subslice.End;
 
     private int PathOf(FlowPlace place, bool create)
     {
-        if (_graph.Locals[place.Local].Kind == LocalKind.Static || place.Projections.Any(p => p.Kind is ProjectionKind.Deref or ProjectionKind.Index)) return -1;
+        if (_graph.Locals[place.Local].Kind == LocalKind.Static || Enumerable.Range(0, place.Projections.Length).Any(i => LeavesOwned(place, i))) return -1;
         if (!_roots.TryGetValue(place.Local, out int path))
         {
             if (!create) return -1;
@@ -853,11 +973,14 @@ internal sealed class BorrowChecker
     {
         foreach (FlowStatement statement in _graph.Blocks.SelectMany(b => b.Statements))
         {
+            if (statement.Kind == StatementKind.Drop) PathOf(statement.Place, true);
             if (statement.Kind != StatementKind.Assign) continue;
             foreach (FlowOperand operand in statement.Value!.Operands)
                 if (operand.Kind == OperandKind.Move) PathOf(operand.Place, true);
             PathOf(statement.Place, true);
         }
+        for (int local = 0; local < _graph.Locals.Count; local++)
+            if (_graph.Locals[local].Kind == LocalKind.Parameter) PathOf(new FlowPlace(local), true);
         for (int i = _paths.Count - 1; i >= 0; i--)
             _paths[i].Descendants = _paths[i].Children.SelectMany(c => _paths[c].Descendants).Prepend(i).ToArray();
     }
@@ -914,6 +1037,7 @@ internal sealed class BorrowChecker
             }
             case StatementKind.FakeRead: Initialized(statement.Place, moved, syntax, "Use"); break;
             case StatementKind.StorageDead: Conflict(point, statement.Place, false, Access.StorageDead, syntax, loans); break;
+            case StatementKind.Drop when _liveDrops[point]: Conflict(point, statement.Place, true, Access.StorageDead, syntax, loans); break;
         }
     }
     private void CheckTerminator(int point, FlowTerminator terminator, BitSet loans, BitSet moved)
@@ -981,7 +1105,7 @@ internal sealed class BorrowChecker
                 if (_movesReported.Add(path)) Report(syntax, "RBCK0382", $"{action} of moved value '{Describe(_paths[path].Place)}'.");
                 return;
             }
-            if (depth == place.Projections.Length || place.Projections[depth].Kind is ProjectionKind.Deref or ProjectionKind.Index) break;
+            if (depth == place.Projections.Length || LeavesOwned(place, depth)) break;
             if (!_children.TryGetValue((path, place.Projections[depth]), out int child)) return;
             path = child; depth++;
         }
@@ -1021,10 +1145,15 @@ internal sealed class BorrowChecker
         {
             ProjectionKind kind = place.Projections[i].Kind;
             TypeSymbol container = TypeOf(place, i).Type;
-            if (kind == ProjectionKind.Deref)
+            if (kind == ProjectionKind.Deref && !_binder.IsBox(container))
             {
                 string behind = container is IndirectTypeSymbol { Kind: TypeKind.Pointer } ? "a raw pointer" : ((IndirectTypeSymbol)container).IsMutable ? "a mutable reference" : "a shared reference";
                 Report(syntax, "RBCK0507", $"Cannot move out of '{Describe(place)}', which is behind {behind}.");
+                return;
+            }
+            if (kind is ProjectionKind.Field or ProjectionKind.Downcast && container is NamedTypeSymbol owner && owner.Definition.DropImpl is not null)
+            {
+                Report(syntax, "RBCK0509", $"Cannot move out of type '{owner}', which implements the 'Drop' trait.");
                 return;
             }
             if (kind == ProjectionKind.Index || kind == ProjectionKind.ConstantIndex && container.Kind == TypeKind.Slice)

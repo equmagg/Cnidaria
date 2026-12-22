@@ -72,6 +72,18 @@ impl PartialEq for Ordering {
 
 impl Eq for Ordering {}
 
+impl PartialOrd for Ordering {
+    fn partial_cmp(&self, other: &Ordering) -> Option<Ordering> {
+        (*self as i8).partial_cmp(&(*other as i8))
+    }
+}
+
+impl Ord for Ordering {
+    fn cmp(&self, other: &Ordering) -> Ordering {
+        (*self as i8).cmp(&(*other as i8))
+    }
+}
+
 #[lang = "partial_ord"]
 pub trait PartialOrd<Rhs: ?Sized = Self>: PartialEq<Rhs> {
     fn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;
@@ -281,8 +293,65 @@ where
 
 impl<'a, A: ?Sized + Eq> Eq for &'a A {}
 
+macro_rules! tuple_impls {
+    ($(($($T:ident $i:tt),+))+) => {
+        $(
+            impl<$($T: PartialEq),+> PartialEq for ($($T,)+) {
+                fn eq(&self, other: &($($T,)+)) -> bool {
+                    $(self.$i == other.$i)&&+
+                }
+            }
+
+            impl<$($T: Eq),+> Eq for ($($T,)+) {}
+
+            impl<$($T: PartialOrd),+> PartialOrd for ($($T,)+) {
+                fn partial_cmp(&self, other: &($($T,)+)) -> Option<Ordering> {
+                    $(
+                        match self.$i.partial_cmp(&other.$i) {
+                            Some(Ordering::Equal) => {}
+                            ordering => return ordering,
+                        }
+                    )+
+                    Some(Ordering::Equal)
+                }
+            }
+
+            impl<$($T: Ord),+> Ord for ($($T,)+) {
+                fn cmp(&self, other: &($($T,)+)) -> Ordering {
+                    $(
+                        match self.$i.cmp(&other.$i) {
+                            Ordering::Equal => {}
+                            ordering => return ordering,
+                        }
+                    )+
+                    Ordering::Equal
+                }
+            }
+        )+
+    };
+}
+
+tuple_impls! {
+    (A 0)
+    (A 0, B 1)
+    (A 0, B 1, C 2)
+    (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+}
+
 impl<'a, A: ?Sized + Ord> Ord for &'a A {
     fn cmp(&self, other: &Self) -> Ordering {
         Ord::cmp(*self, *other)
+    }
+}
+
+impl crate::fmt::Debug for Ordering {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.write_str(match self {
+            Ordering::Less => "Less",
+            Ordering::Equal => "Equal",
+            Ordering::Greater => "Greater",
+        })
     }
 }

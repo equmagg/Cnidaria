@@ -40,7 +40,7 @@ internal sealed class TailCalls
             if (marker.FindTailCall(block, callerStackSize, callerHasStackAggregate) is not GimpleStatementAnnotations instruction)
                 continue;
             var call = (GimpleCallStatement)instruction.Statement;
-            var tailCall = new GimpleCallStatement(call.Lhs, call.Function, call.Arguments, call.FunctionType, call.Type, call.Syntax, isTailCall: true);
+            var tailCall = new GimpleCallStatement(call.Lhs, call.Function, call.Arguments, call.FunctionType, call.Type, call.Syntax, isTailCall: true, virtualTarget: call.Virtual);
             replacements.Add(instruction, SsaRewriting.Restate(instruction, tailCall, redefinitions));
         }
 
@@ -99,6 +99,11 @@ internal sealed class TailCalls
 
                     case GimpleSwitchStatement switchStatement:
                         if (!CollectFrameAddresses(switchStatement.Expression, addressed))
+                            return false;
+                        break;
+
+                    case GimpleIndirectGotoStatement indirectGoto:
+                        if (!CollectFrameAddresses(indirectGoto.Target, addressed))
                             return false;
                         break;
 

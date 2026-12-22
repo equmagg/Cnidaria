@@ -143,6 +143,10 @@ public static class GimpleVerifier
                 context.RequireValue(switchStatement.Expression, "switch");
                 break;
 
+            case GimpleIndirectGotoStatement indirectGoto:
+                context.RequireValue(indirectGoto.Target, "indirect goto");
+                break;
+
             case GimpleReturnStatement { Expression: not null } returnStatement:
                 context.RequireOperand(returnStatement.Expression, "return");
                 break;

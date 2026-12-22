@@ -29,6 +29,7 @@ public enum BoundNodeKind : ushort
     BreakStatement,
     ContinueStatement,
     GotoStatement,
+    IndirectGotoStatement,
     LabelStatement,
     CaseStatement,
     DefaultStatement,
@@ -41,6 +42,7 @@ public enum BoundNodeKind : ushort
     LiteralExpression,
     NameExpression,
     UnaryExpression,
+    LabelAddressExpression,
     BinaryExpression,
     AssignmentExpression,
     ConditionalExpression,
@@ -483,6 +485,20 @@ public sealed class BoundGotoStatement : BoundStatement
     }
 }
 
+/// <summary>Represents control transfer to the label whose address the expression yields</summary>
+public sealed class BoundIndirectGotoStatement : BoundStatement
+{
+    public override BoundNodeKind Kind => BoundNodeKind.IndirectGotoStatement;
+
+    public BoundExpression Expression { get; }
+
+    public BoundIndirectGotoStatement(IndirectGotoStatementSyntax syntax, BoundExpression expression)
+        : base(syntax)
+    {
+        Expression = expression ?? throw new ArgumentNullException(nameof(expression));
+    }
+}
+
 /// <summary>Associates a label symbol with its following statement</summary>
 public sealed class BoundLabelStatement : BoundStatement
 {
@@ -736,6 +752,20 @@ public sealed class BoundUnaryExpression : BoundExpression
     {
         OperatorToken = operatorToken;
         Operand = operand ?? throw new ArgumentNullException(nameof(operand));
+    }
+}
+
+/// <summary>Represents the address of a label in the enclosing function</summary>
+public sealed class BoundLabelAddressExpression : BoundExpression
+{
+    public override BoundNodeKind Kind => BoundNodeKind.LabelAddressExpression;
+
+    public LabelSymbol Label { get; }
+
+    public BoundLabelAddressExpression(ExpressionSyntax syntax, LabelSymbol label, QualifiedType type)
+        : base(syntax, type, BoundValueKind.RValue)
+    {
+        Label = label ?? throw new ArgumentNullException(nameof(label));
     }
 }
 

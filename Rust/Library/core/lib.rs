@@ -8,8 +8,11 @@ use prelude::rust_2024::*;
 #[macro_use]
 mod macros;
 
+pub mod alloc;
 pub mod clone;
 pub mod arch;
+pub mod array;
+pub mod borrow;
 pub mod char;
 pub mod cmp;
 pub mod convert;
@@ -17,6 +20,7 @@ pub mod default;
 pub mod fmt;
 pub mod hint;
 pub mod intrinsics;
+pub mod iter;
 pub mod marker;
 pub mod mem;
 pub mod num;
@@ -27,7 +31,7 @@ pub mod panicking;
 pub mod prelude;
 pub mod ptr;
 pub mod result;
-mod slice;
+pub mod slice;
 pub mod str;
 
 pub mod f32 {
