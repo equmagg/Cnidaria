@@ -333,6 +333,136 @@ double sqrt(double value)
 
 float fabsf(float value) { return (float)fabs(value); }
 long double fabsl(long double value) { return fabs(value); }
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__riscv_flen) && __riscv_flen >= 64
+// The call is one instruction on these targets
+double fma(double left, double right, double addend) { return fma(left, right, addend); }
+#else
+typedef struct
+{
+    uint64_t high;
+    uint64_t low;
+} wide;
+
+static wide shift_left(wide value, int count)
+{
+    if (count >= 64)
+        return (wide){ value.low << (count - 64), 0 };
+    if (count == 0)
+        return value;
+    return (wide){ value.high << count | value.low >> (64 - count), value.low << count };
+}
+
+// The lowest bit of the result tells whether any bit below it was set
+static wide shift_right(wide value, int count)
+{
+    if (count == 0)
+        return value;
+    if (count >= 128)
+        return (wide){ 0, (value.high | value.low) != 0 };
+    wide lost = shift_left(value, 128 - count);
+    wide result = count >= 64 ? (wide){ 0, count == 64 ? value.high : value.high >> (count - 64) }
+                              : (wide){ value.high >> count, value.high << (64 - count) | value.low >> count };
+    result.low |= (lost.high | lost.low) != 0;
+    return result;
+}
+
+static wide multiply(uint64_t left, uint64_t right)
+{
+    uint64_t low = (left & 0xffffffff) * (right & 0xffffffff);
+    uint64_t first = (left >> 32) * (right & 0xffffffff) + (low >> 32);
+    uint64_t second = (left & 0xffffffff) * (right >> 32) + (first & 0xffffffff);
+    return (wide){ (left >> 32) * (right >> 32) + (first >> 32) + (second >> 32), second << 32 | (low & 0xffffffff) };
+}
+
+double fma(double left, double right, double addend)
+{
+    if (!isfinite(left) || !isfinite(right) || left == 0 || right == 0)
+        return left * right + addend;
+    if (addend == 0)
+        return left * right;
+    if (!isfinite(addend))
+        return addend;
+
+    uint64_t sign = (bits_of(left) ^ bits_of(right)) & SIGN;
+    uint64_t addend_sign = bits_of(addend) & SIGN;
+    int exponent, right_exponent, addend_exponent;
+    uint64_t factor = significand(bits_of(left) & ~SIGN, &exponent);
+    wide sum = multiply(factor, significand(bits_of(right) & ~SIGN, &right_exponent));
+    wide other = { significand(bits_of(addend) & ~SIGN, &addend_exponent), 0 };
+
+    // Both leave the top bit free for a carry, and enough zeros below that losing bits means a distance the difference cannot cancel
+    sum = shift_left(sum, 20);
+    exponent += right_exponent - 2 * 1075 - 20;
+    other = shift_left(other, 9);
+    addend_exponent -= 1075 + 73;
+    if (exponent < addend_exponent)
+    {
+        sum = shift_right(sum, addend_exponent - exponent);
+        exponent = addend_exponent;
+    }
+    else
+        other = shift_right(other, exponent - addend_exponent);
+
+    if (sign == addend_sign)
+    {
+        sum.low += other.low;
+        sum.high += other.high + (sum.low < other.low);
+    }
+    else
+    {
+        if (sum.high < other.high || sum.high == other.high && sum.low < other.low)
+        {
+            wide larger = other;
+            other = sum;
+            sum = larger;
+            sign = addend_sign;
+        }
+        sum.high -= other.high + (sum.low < other.low);
+        sum.low -= other.low;
+        if ((sum.high | sum.low) == 0)
+            return 0;
+    }
+
+    while (sum.high >> 63 == 0)
+    {
+        int count = sum.high == 0 ? 64 : 1;
+        sum = shift_left(sum, count);
+        exponent -= count;
+    }
+
+    // The value lies between 2 to the power of this exponent and twice that
+    exponent += 127;
+    if (exponent > 1023)
+        return value_of(sign | INFINITY_BITS);
+    int dropped = exponent >= -1022 ? 75 : -947 - exponent;
+    wide rounded = shift_right(sum, dropped - 2);
+    uint64_t bits = rounded.low >> 2;
+    bits += (rounded.low & 3) + (bits & 1) > 2;
+    if (exponent >= -1022)
+        bits += (uint64_t)(exponent + 1022) << 52;
+    return value_of(sign | bits);
+}
+#endif
+
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__riscv_flen)
+float fmaf(float left, float right, float addend) { return fmaf(left, right, addend); }
+#else
+float fmaf(float left, float right, float addend)
+{
+    // The product is exact, and a sum rounded to odd does not change what the second rounding gives
+    double product = (double)left * right;
+    double sum = product + addend;
+    if (!isfinite(sum) || (bits_of(sum) & 1) != 0)
+        return (float)sum;
+    double part = sum - product;
+    double error = (product - (sum - part)) + (addend - part);
+    if (error != 0)
+        sum = value_of(bits_of(sum) + ((error > 0) == (sum > 0) ? 1 : -1));
+    return (float)sum;
+}
+#endif
+long double fmal(long double left, long double right, long double addend) { return fma(left, right, addend); }
+
 float ceilf(float value) { return (float)ceil(value); }
 long double ceill(long double value) { return ceil(value); }
 float floorf(float value) { return (float)floor(value); }

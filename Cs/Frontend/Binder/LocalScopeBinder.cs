@@ -587,6 +587,7 @@ namespace Cnidaria.Cs
         /// <summary>Dispatches statement syntax to the matching binder and records the result</summary>
         public override BoundStatement BindStatement(StatementSyntax node, BindingContext context, DiagnosticBag diagnostics)
         {
+            context.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             BoundStatement result;
             switch (node)
             {

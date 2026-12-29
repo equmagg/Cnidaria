@@ -1,0 +1,74 @@
+#pragma once
+
+#include <istream>
+#include <ostream>
+
+namespace std
+{
+struct __set_width { streamsize width; };
+struct __set_precision { streamsize precision; };
+struct __set_flags { ios_base::fmtflags flags; ios_base::fmtflags mask; };
+template<class C> struct __set_fill { C fill; };
+
+inline __set_width setw(int width) { return __set_width{width}; }
+inline __set_precision setprecision(int precision) { return __set_precision{precision}; }
+inline __set_flags setiosflags(ios_base::fmtflags flags) { return __set_flags{flags, flags}; }
+inline __set_flags resetiosflags(ios_base::fmtflags flags) { return __set_flags{0, flags}; }
+inline __set_flags setbase(int base) { return __set_flags{base == 8 ? ios_base::oct : base == 10 ? ios_base::dec : base == 16 ? ios_base::hex : 0, ios_base::basefield}; }
+template<class C> __set_fill<C> setfill(C fill) { return __set_fill<C>{fill}; }
+
+template<class C, class T> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, __set_width value) { stream.width(value.width); return stream; }
+template<class C, class T> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, __set_width value) { stream.width(value.width); return stream; }
+template<class C, class T> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, __set_precision value) { stream.precision(value.precision); return stream; }
+template<class C, class T> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, __set_precision value) { stream.precision(value.precision); return stream; }
+template<class C, class T> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, __set_flags value) { stream.setf(value.flags, value.mask); return stream; }
+template<class C, class T> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, __set_flags value) { stream.setf(value.flags, value.mask); return stream; }
+template<class C, class T> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, __set_fill<C> value) { stream.fill(value.fill); return stream; }
+
+template<class C, class T> struct __quoted_view { basic_string_view<C, T> text; C delimiter; C escape; };
+template<class C, class T, class A> struct __quoted_string { basic_string<C, T, A>& text; C delimiter; C escape; };
+
+template<class C> __quoted_view<C, char_traits<C>> quoted(const C* text, C delimiter = C('"'), C escape = C('\\')) { return {text, delimiter, escape}; }
+template<class C, class T> __quoted_view<C, T> quoted(basic_string_view<C, T> text, C delimiter = C('"'), C escape = C('\\')) { return {text, delimiter, escape}; }
+template<class C, class T, class A> __quoted_view<C, T> quoted(const basic_string<C, T, A>& text, C delimiter = C('"'), C escape = C('\\')) { return {text, delimiter, escape}; }
+template<class C, class T, class A> __quoted_string<C, T, A> quoted(basic_string<C, T, A>& text, C delimiter = C('"'), C escape = C('\\')) { return {text, delimiter, escape}; }
+
+template<class C, class T> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, const __quoted_view<C, T>& value)
+{
+    basic_string<C, T> text(1, value.delimiter);
+    for (C item : value.text)
+    {
+        if (item == value.delimiter || item == value.escape)
+            text.push_back(value.escape);
+        text.push_back(item);
+    }
+
+    text.push_back(value.delimiter);
+    return stream << text;
+}
+template<class C, class T, class A> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, const __quoted_string<C, T, A>& value)
+{
+    return stream << __quoted_view<C, T>{value.text, value.delimiter, value.escape};
+}
+template<class C, class T, class A> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, const __quoted_string<C, T, A>& value)
+{
+    C item{};
+    if (!(stream >> item))
+        return stream;
+    if (item != value.delimiter)
+    {
+        stream.unget();
+        return stream >> value.text;
+    }
+
+    value.text.clear();
+    while (stream.get(item) && item != value.delimiter)
+    {
+        if (item == value.escape && !stream.get(item))
+            break;
+        value.text.push_back(item);
+    }
+
+    return stream;
+}
+}

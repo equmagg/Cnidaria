@@ -1,0 +1,100 @@
+#pragma once
+
+#include <__file_buffer>
+#include <istream>
+#include <ostream>
+
+#if defined(__CNIDARIA_FILES)
+namespace std
+{
+class filebuf : public __file_buffer
+{
+public:
+    filebuf() noexcept : __file_buffer(nullptr) {}
+    filebuf(const filebuf&) = delete;
+    filebuf& operator=(const filebuf&) = delete;
+    ~filebuf() override { close(); }
+
+    bool is_open() const { return _file != nullptr; }
+    filebuf* open(const string& path, ios_base::openmode mode) { return open(path.c_str(), mode); }
+    filebuf* open(const char* path, ios_base::openmode mode)
+    {
+        const char* text = get_mode(mode & ~(ios_base::ate | ios_base::binary));
+        if (is_open() || text == nullptr)
+            return nullptr;
+
+        char full[4];
+        size_t size = 0;
+        while (text[size] != '\0')
+        {
+            full[size] = text[size];
+            ++size;
+        }
+
+        if ((mode & ios_base::binary) != 0)
+            full[size++] = 'b';
+        full[size] = '\0';
+        _file = fopen(path, full);
+        if (_file != nullptr && (mode & ios_base::ate) != 0 && fseek(_file, 0, SEEK_END) != 0)
+            close();
+        return is_open() ? this : nullptr;
+    }
+    filebuf* close()
+    {
+        FILE* file = std::exchange(_file, nullptr);
+        return file != nullptr && fclose(file) == 0 ? this : nullptr;
+    }
+
+private:
+    static const char* get_mode(ios_base::openmode mode)
+    {
+        switch (mode)
+        {
+            case ios_base::in: return "r";
+            case ios_base::out:
+            case ios_base::out | ios_base::trunc: return "w";
+            case ios_base::app:
+            case ios_base::out | ios_base::app: return "a";
+            case ios_base::in | ios_base::out: return "r+";
+            case ios_base::in | ios_base::out | ios_base::trunc: return "w+";
+            case ios_base::in | ios_base::app:
+            case ios_base::in | ios_base::out | ios_base::app: return "a+";
+            default: return nullptr;
+        }
+    }
+};
+
+/// <summary>Adds a file to a stream, which has to exist before the stream uses it</summary>
+template<class Stream, ios_base::openmode Default, ios_base::openmode Always>
+class __file_stream : public Stream
+{
+public:
+    __file_stream() : Stream(nullptr) { this->init(&_buffer); }
+    explicit __file_stream(const char* path, ios_base::openmode mode = Default) : __file_stream() { open(path, mode); }
+    explicit __file_stream(const string& path, ios_base::openmode mode = Default) : __file_stream() { open(path, mode); }
+
+    filebuf* rdbuf() const { return const_cast<filebuf*>(&_buffer); }
+    bool is_open() const { return _buffer.is_open(); }
+    void open(const string& path, ios_base::openmode mode = Default) { open(path.c_str(), mode); }
+    void open(const char* path, ios_base::openmode mode = Default)
+    {
+        if (_buffer.open(path, mode | Always) != nullptr)
+            this->clear();
+        else
+            this->setstate(ios_base::failbit);
+    }
+    void close()
+    {
+        if (_buffer.close() == nullptr)
+            this->setstate(ios_base::failbit);
+    }
+
+private:
+    filebuf _buffer;
+};
+
+using ifstream = __file_stream<istream, ios_base::in, ios_base::in>;
+using ofstream = __file_stream<ostream, ios_base::out, ios_base::out>;
+using fstream = __file_stream<iostream, ios_base::in | ios_base::out, 0>;
+}
+#endif

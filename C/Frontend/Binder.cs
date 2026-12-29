@@ -49,7 +49,10 @@ public sealed class Binder
         var members = ImmutableArray.CreateBuilder<BoundNode>();
 
         foreach (var member in syntax.Members)
+        {
+            _compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             members.Add(BindExternalMember(member));
+        }
 
         return new BoundTranslationUnit(syntax, members.ToImmutable());
     }
@@ -183,6 +186,8 @@ public sealed class Binder
             var initializer = declarator.Initializer is not null
                 ? BindInitializer(declarator.Initializer, type, lengthFromItems)
                 : null;
+            if (initializer is not null && (scope.Parent is null || specifiers.StorageClass is StorageClass.Static or StorageClass.ThreadLocal))
+                RequireConstantInitializer(initializer);
 
             ValidateExplicitRegisterDeclarator(declarator, symbol, specifiers.StorageClass, type, scope);
 
@@ -210,6 +215,48 @@ public sealed class Binder
             Report("An object with static storage duration or linkage cannot have a variably modified type.", span);
         else if (declarator.Initializer is not null && ArrayType.HasVariableSize(type))
             Report("A variable length array cannot be initialized.", span);
+    }
+
+    private void RequireConstantInitializer(BoundInitializer initializer)
+    {
+        if (initializer is BoundInitializerList list)
+        {
+            foreach (BoundInitializerListItem item in list.Items)
+                RequireConstantInitializer(item.Initializer);
+        }
+        else if (initializer is BoundExpressionInitializer single)
+        {
+            if (IntegerConstantEvaluator.TryGetCompoundLiteral(single.Expression, out BoundInitializer? literal))
+                RequireConstantInitializer(literal);
+            else if (!IsConstantInitializer(single.Expression))
+                Report("An initializer of an object with static storage duration has to be constant.", SpanOf(single.Syntax));
+        }
+    }
+
+    private bool IsConstantInitializer(BoundExpression expression)
+    {
+        TargetInfo target = _compilation.Options.Target;
+        if (expression.HasErrors || expression.ConstantValue is not null || IntegerConstantEvaluator.TryEvaluateConstant(expression, target, out _) ||
+            IntegerConstantEvaluator.TryEvaluateFloating(expression, target, out _))
+            return true;
+        if (StaticAddress.TryEvaluate(expression, target, out StaticAddress address))
+        {
+            if (address.Root is BoundLiteralExpression)
+                return address.TryGetText(target, out _);
+            return address.Root is not BoundNameExpression name || name.Symbol is not VariableSymbol variable || variable.StorageClass != StorageClass.None ||
+                ReferenceEquals(_compilation.GlobalScope.LookupOrdinary(variable.Name), variable);
+        }
+
+        while (expression is BoundParenthesizedExpression or BoundConversionExpression or BoundCastExpression)
+        {
+            expression = expression switch
+            {
+                BoundParenthesizedExpression parenthesized => parenthesized.Expression,
+                BoundConversionExpression conversion => conversion.Expression,
+                _ => ((BoundCastExpression)expression).Expression,
+            };
+        }
+        return expression is BoundLabelAddressExpression;
     }
 
     private void ValidateExplicitRegisterDeclarator(InitDeclaratorSyntax declarator, Symbol? symbol, StorageClass storageClass, QualifiedType type, Scope scope)
@@ -1655,15 +1702,17 @@ public sealed class Binder
         var type = BindTypeName(syntax.TypeNameTokens, scope);
         if (ArrayType.HasVariableSize(type))
             Report("A compound literal cannot have a variable length array type.", syntax.OpenParenToken.Span);
+        bool lengthFromItems = type.Type is ArrayType array && array.Length is null;
+        type = DeclarationCollector.CompleteArrayTypeFromInitializer(type, syntax.InitializerList, scope);
 
-        var initializerList = syntax.InitializerList is not null
-            ? (BoundInitializerList)BindInitializer(syntax.InitializerList, type, lengthFromItems: type.Type is ArrayType { Length: null })
+        BoundInitializer? initializer = syntax.InitializerList is not null
+            ? BindInitializer(syntax.InitializerList, type, lengthFromItems)
             : null;
 
         return new BoundCompoundLiteralExpression(
             syntax,
             type,
-            initializerList);
+            initializer);
     }
 
     private BoundExpression BindGenericSelectionExpression(GenericSelectionExpressionSyntax syntax)
@@ -1721,8 +1770,139 @@ public sealed class Binder
         return null;
     }
 
+    /// <summary>Binds a call to an <c>__atomic</c> builtin, whose types follow the object that the first argument points to</summary>
+    private BoundExpression BindAtomicCall(CallExpressionSyntax syntax, string name, AtomicOperation operation)
+    {
+        // Without the orders, which come last
+        int count = operation switch
+        {
+            AtomicOperation.ThreadFence or AtomicOperation.SignalFence => 0,
+            AtomicOperation.Load or AtomicOperation.TestAndSet or AtomicOperation.Clear => 1,
+            AtomicOperation.CompareExchange => 4,
+            _ => 2,
+        };
+        int orders = operation switch
+        {
+            AtomicOperation.IsLockFree => 0,
+            AtomicOperation.CompareExchange => 2,
+            _ => 1,
+        };
+        BoundExpression[] arguments = [.. syntax.Arguments.Select(argument => ApplyDefaultConversions(BindExpression(argument)))];
+        var error = new BoundErrorExpression(syntax);
+        if (arguments.Length != count + orders)
+        {
+            Report($"'{name}' expects {count + orders} argument(s), but {arguments.Length} were provided.", SpanOf(syntax));
+            return error;
+        }
+        if (arguments.Any(static argument => argument.Type.IsError))
+            return error;
+
+        QualifiedType voidType = _types.Builtin(BuiltinTypeKind.Void);
+        QualifiedType boolType = _types.Builtin(BuiltinTypeKind.Bool);
+        if (operation == AtomicOperation.IsLockFree)
+        {
+            arguments[0] = ConvertImplicitValue(arguments[0], SizeType());
+            return new BoundAtomicExpression(syntax, operation, voidType, MemoryOrder.Relaxed, [.. arguments], boolType);
+        }
+
+        QualifiedType type = voidType;
+        if (count > 0)
+        {
+            bool isFlag = operation is AtomicOperation.TestAndSet or AtomicOperation.Clear;
+            bool isObject = TryGetPointeeType(arguments[0].Type, out QualifiedType pointee) &&
+                pointee.Type is not (FunctionType or ArrayType) && (isFlag || !IsVoidType(pointee)) && (!TryGetTagSymbol(pointee, out TagSymbol? tag) || tag.IsComplete);
+            if (!isObject)
+            {
+                Report($"The first argument of '{name}' must point to an object.", SpanOf(syntax.Arguments[0]));
+                return error;
+            }
+            if (operation != AtomicOperation.Load && (pointee.Qualifiers & TypeQualifiers.Const) != 0)
+                Report($"'{name}' cannot change a const object.", SpanOf(syntax.Arguments[0]));
+            type = isFlag ? _types.Builtin(BuiltinTypeKind.UnsignedChar) : Unqualified(pointee);
+        }
+
+        bool isArithmetic = operation is AtomicOperation.Add or AtomicOperation.Subtract;
+        bool isUpdate = isArithmetic || operation is AtomicOperation.And or AtomicOperation.Or or AtomicOperation.Xor;
+        if (isUpdate && !(IsIntegerType(type) && !SameType(type, boolType) || isArithmetic && type.Type is PointerType))
+        {
+            Report($"'{name}' does not work on an object of type '{type.ToDisplayString()}'.", SpanOf(syntax.Arguments[0]));
+            return error;
+        }
+
+        MemoryOrder order = MemoryOrder.Relaxed;
+        var bound = ImmutableArray.CreateBuilder<BoundExpression>();
+        var ignored = new List<BoundExpression>();
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            BoundExpression argument = arguments[i];
+            if (i >= count)
+            {
+                // An order that is only known at run time gets the strongest one, and a weak exchange is as good as a strong one
+                bool isConstant = IntegerConstantEvaluator.TryEvaluate(argument, _compilation.Options.Target, out long value) && value is >= 0 and <= (long)MemoryOrder.SequentiallyConsistent;
+                order = Strongest(order, isConstant ? (MemoryOrder)value : MemoryOrder.SequentiallyConsistent);
+                if (!isConstant)
+                    ignored.Add(argument);
+                continue;
+            }
+            if (i == 3)
+            {
+                ignored.Add(argument);
+                continue;
+            }
+
+            bool isExpected = operation == AtomicOperation.CompareExchange && i == 1;
+            QualifiedType expected = i == 0 ? argument.Type
+                : isExpected ? new QualifiedType(_types.PointerTo(type))
+                : isUpdate && type.Type is PointerType ? PointerDifferenceType()
+                : type;
+            if (!CanConvert(argument.Type, expected))
+                Report($"Cannot convert argument {i + 1} from '{argument.Type.ToDisplayString()}' to '{expected.ToDisplayString()}'.", SpanOf(syntax.Arguments[i]));
+            bound.Add(ConvertImplicitValue(argument, expected));
+        }
+
+        bound.AddRange(ignored);
+        QualifiedType result = operation switch
+        {
+            AtomicOperation.Store or AtomicOperation.Clear or AtomicOperation.ThreadFence or AtomicOperation.SignalFence => voidType,
+            AtomicOperation.CompareExchange or AtomicOperation.TestAndSet => boolType,
+            _ => type,
+        };
+        return new BoundAtomicExpression(syntax, operation, type, order, bound.ToImmutable(), result);
+    }
+
+    private static MemoryOrder Strongest(MemoryOrder first, MemoryOrder second)
+        => first is MemoryOrder.Acquire or MemoryOrder.Consume && second == MemoryOrder.Release || first == MemoryOrder.Release && second is MemoryOrder.Acquire or MemoryOrder.Consume
+            ? MemoryOrder.AcquireRelease
+            : first > second ? first : second;
+
+    private static AtomicOperation? GetAtomicBuiltin(string name)
+        => name switch
+        {
+            "__atomic_load_n" => AtomicOperation.Load,
+            "__atomic_store_n" => AtomicOperation.Store,
+            "__atomic_exchange_n" => AtomicOperation.Exchange,
+            "__atomic_compare_exchange_n" => AtomicOperation.CompareExchange,
+            "__atomic_fetch_add" => AtomicOperation.Add,
+            "__atomic_fetch_sub" => AtomicOperation.Subtract,
+            "__atomic_fetch_and" => AtomicOperation.And,
+            "__atomic_fetch_or" => AtomicOperation.Or,
+            "__atomic_fetch_xor" => AtomicOperation.Xor,
+            "__atomic_test_and_set" => AtomicOperation.TestAndSet,
+            "__atomic_clear" => AtomicOperation.Clear,
+            "__atomic_thread_fence" => AtomicOperation.ThreadFence,
+            "__atomic_signal_fence" => AtomicOperation.SignalFence,
+            "__atomic_is_lock_free" => AtomicOperation.IsLockFree,
+            _ => null,
+        };
+
     private BoundExpression BindCallExpression(CallExpressionSyntax syntax)
     {
+        if (syntax.Expression is NameExpressionSyntax callee && GetAtomicBuiltin(callee.IdentifierToken.Text) is AtomicOperation atomic &&
+            ScopeOf(callee)?.LookupOrdinary(callee.IdentifierToken.Text) is null)
+        {
+            return BindAtomicCall(syntax, callee.IdentifierToken.Text, atomic);
+        }
+
         var expression = ApplyDefaultConversions(BindExpression(syntax.Expression));
         var arguments = ImmutableArray.CreateBuilder<BoundExpression>();
 

@@ -1,3 +1,11 @@
+use crate::fmt::Debug;
+
+#[cold]
+#[track_caller]
+fn unwrap_failed(message: &str, error: &dyn Debug) -> ! {
+    panic!("{message}: {error:?}")
+}
+
 #[lang = "Result"]
 pub enum Result<T, E> {
     Ok(T),
@@ -27,24 +35,36 @@ impl<T, E> Result<T, E> {
         }
     }
 
-    pub fn unwrap(self) -> T {
+    #[track_caller]
+    pub fn unwrap(self) -> T
+    where
+        E: Debug,
+    {
         match self {
             Ok(t) => t,
-            Err(_) => crate::panicking::panic("called `Result::unwrap()` on an `Err` value"),
+            Err(e) => unwrap_failed("called `Result::unwrap()` on an `Err` value", &e),
         }
     }
 
-    pub fn unwrap_err(self) -> E {
+    #[track_caller]
+    pub fn unwrap_err(self) -> E
+    where
+        T: Debug,
+    {
         match self {
-            Ok(_) => crate::panicking::panic("called `Result::unwrap_err()` on an `Ok` value"),
+            Ok(t) => unwrap_failed("called `Result::unwrap_err()` on an `Ok` value", &t),
             Err(e) => e,
         }
     }
 
-    pub fn expect(self, msg: &str) -> T {
+    #[track_caller]
+    pub fn expect(self, msg: &str) -> T
+    where
+        E: Debug,
+    {
         match self {
             Ok(t) => t,
-            Err(_) => panic!("{}", msg),
+            Err(e) => unwrap_failed(msg, &e),
         }
     }
 
@@ -170,9 +190,13 @@ impl<T, E> Result<T, E> {
         }
     }
 
-    pub fn expect_err(self, msg: &str) -> E {
+    #[track_caller]
+    pub fn expect_err(self, msg: &str) -> E
+    where
+        T: Debug,
+    {
         match self {
-            Ok(_) => panic!("{}", msg),
+            Ok(t) => unwrap_failed(msg, &t),
             Err(e) => e,
         }
     }

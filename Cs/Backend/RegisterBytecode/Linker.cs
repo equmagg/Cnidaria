@@ -44,7 +44,7 @@ public sealed class RegisterBytecodeLibrary
                 !image.MethodIndexByEntryPc.ContainsKey(checked((int)image.Code[pc].Imm)))
                 throw new InvalidDataException("Invalid RBC code-address relocation.");
         foreach (InstrDesc instruction in image.Code)
-            if (instruction.Op == Op.CallInternal && instruction.Imm is not (RegisterBytecodeLinker.CStringWriteMethodId or RegisterBytecodeLinker.CHeapMapMethodId) &&
+            if (instruction.Op == Op.CallInternal && instruction.Imm != RegisterBytecodeLinker.CStringWriteMethodId && !RegisterBytecodeLinker.IsMarshalCall(checked((int)instruction.Imm)) &&
                 !ids.Contains(checked((int)instruction.Imm)))
                 throw new InvalidDataException("An RBC external call has no import record.");
     }
@@ -107,6 +107,18 @@ internal static class RegisterBytecodeLinker
 {
     internal const int CStringWriteMethodId = 10_999_999;
     internal const int CHeapMapMethodId = 10_999_998;
+    internal const int CUnwindQueryMethodId = 10_999_997;
+    internal const int CUnwindLandMethodId = 10_999_996;
+
+    internal static ImmutableArray<(int MethodId, string Name, int ParameterCount)> MarshalCalls { get; } =
+    [
+        (CHeapMapMethodId, "_TryAllocHGlobal", 1),
+        (CUnwindQueryMethodId, "_QueryCallSite", 2),
+        (CUnwindLandMethodId, "_LandAtCallSite", 3),
+    ];
+
+    internal static bool IsMarshalCall(int methodId)
+        => methodId is CHeapMapMethodId or CUnwindQueryMethodId or CUnwindLandMethodId;
 
     internal static string AbiValue(int kind, int size, int alignment, IEnumerable<(int Class, int Offset, int Size)> segments)
         => FormattableString.Invariant($"{kind}:{size}:{alignment}[") + string.Join(",", segments.Select(s => FormattableString.Invariant($"{s.Class}:{s.Offset}:{s.Size}"))) + "]";
@@ -200,7 +212,10 @@ internal static class RegisterBytecodeLinker
                 methods.Add(new(-1, -1, checked(method.EntryPc + codeBase), method.FrameSize, method.OutgoingArgumentAreaOffset,
                     0, 0, 0, 0, checked(method.UnwindStartIndex + unwindBase), method.UnwindCount, method.Flags));
             foreach (var record in image.Unwind)
-                unwind.Add(new(checked(record.Pc + codeBase), (UnwindCodeKind)record.Kind, RegisterVmIsa.DecodeRegister(record.Register), record.StackOffset, record.Size));
+            {
+                int offset = (UnwindCodeKind)record.Kind == UnwindCodeKind.CallSite ? checked(record.StackOffset + blobBase) : record.StackOffset;
+                unwind.Add(new(checked(record.Pc + codeBase), (UnwindCodeKind)record.Kind, RegisterVmIsa.DecodeRegister(record.Register), offset, record.Size));
+            }
             foreach (var record in image.SwitchTable) switches.Add(new(record.Key, checked(record.TargetPc + codeBase)));
             blob.AddRange(image.Blob);
         }
@@ -219,10 +234,11 @@ internal static class RegisterBytecodeLinker
     internal static void RegisterRuntimeImports(CodeImage image, RuntimeTypeSystem types)
     {
         RuntimeType bytes = types.GetPointerType(types.GetRequiredNamedType("std", "System", "Byte"));
-        Register(CStringWriteMethodId, "System", "Console", "_Write", types.GetRequiredNamedType("std", "System", "Void"));
-        Register(CHeapMapMethodId, "System.Runtime.InteropServices", "Marshal", "_TryAllocHGlobal", bytes);
+        Register(CStringWriteMethodId, "System", "Console", "_Write", types.GetRequiredNamedType("std", "System", "Void"), 1);
+        foreach ((int methodId, string name, int parameterCount) in MarshalCalls)
+            Register(methodId, "System.Runtime.InteropServices", "Marshal", name, bytes, parameterCount);
 
-        void Register(int methodId, string ns, string typeName, string name, RuntimeType result)
+        void Register(int methodId, string ns, string typeName, string name, RuntimeType result, int parameterCount)
         {
             if (!image.Code.Any(i => i.Op == Op.CallInternal && i.Imm == methodId)) return;
             try
@@ -233,7 +249,7 @@ internal static class RegisterBytecodeLinker
                 return;
             }
             catch (MissingMethodException) { }
-            types.RegisterSyntheticStaticMethod(types.GetRequiredNamedType("std", ns, typeName), name, result, [bytes], 0x1000, methodId);
+            types.RegisterSyntheticStaticMethod(types.GetRequiredNamedType("std", ns, typeName), name, result, [.. Enumerable.Repeat(bytes, parameterCount)], 0x1000, methodId);
         }
     }
 }

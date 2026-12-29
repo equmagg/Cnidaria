@@ -239,6 +239,52 @@ internal sealed class ScalarEvolution
         => name.Definition is { } definition && !name.IsUndefined &&
            (definition.Kind == GimpleDefinitionKind.Entry || definition.Block is not null && !_loop.Blocks.Contains(definition.Block));
 
+    public bool IsLoopInvariant(GimpleValue value)
+        => value is GimpleConstantValue || value is GimpleName name && IsLoopInvariant(name) ||
+           value is GimpleSymbolValue symbol && symbol.Type.Type.Kind == TypeKind.Array ||
+           value is GimpleAddressOfExpression address && GimpleOperandRules.IsInvariantAddress(address);
+
+    /// <summary>Describes a pointer as a byte offset from an address the loop does not change</summary>
+    public bool TryDescribePointer(GimpleValue value, out GimpleValue root, out Scev offset)
+    {
+        root = value;
+        offset = Scev.Constant(0, _target.PointerSize * 8);
+        if (IsLoopInvariant(value))
+            return true;
+        if (value is not GimpleName name || !_definitions.TryGetValue(name, out GimpleStatementAnnotations? instruction) ||
+            instruction.Flags != GimpleStatementFlags.None || instruction.Statement is not GimpleAssignStatement assign)
+            return false;
+
+        switch (assign.Subcode)
+        {
+            case GimpleTreeCode.SsaName or GimpleTreeCode.NopExpr or GimpleTreeCode.ConvertExpr when assign.Operands.Length == 1 &&
+                    _target.SizeOf(name.Type) == _target.SizeOf(assign.Operands[0].Type):
+                return TryDescribePointer(assign.Operands[0], out root, out offset);
+
+            case GimpleTreeCode.PointerPlusExpr when assign.Operands.Length == 2 && assign.Operands[0].Type.Type is PointerType pointer:
+                return TryDescribePointer(assign.Operands[0], out root, out offset) &&
+                    TryAddElements(ref offset, assign.Operands[1], pointer.PointeeType);
+
+            case GimpleTreeCode.AddrExpr when assign.Operands is [GimpleAddressOfExpression address] &&
+                    address.Target is GimpleElementAccessExpression element && element.Index is GimpleValue index && element.Expression.Type.Type is PointerType:
+                return TryDescribePointer(element.Expression, out root, out offset) && TryAddElements(ref offset, index, element.Type);
+
+            default:
+                return false;
+        }
+    }
+
+    public bool TryAddElements(ref Scev offset, GimpleValue index, QualifiedType elementType)
+    {
+        int bits = _target.PointerSize * 8;
+        if (Analyze(index) is not Scev elements || Scev.Extend(elements, bits, GimpleTypes.IsSigned(index.Type, _target)) is not Scev widened ||
+            Scev.Multiply(widened, Scev.Constant(Math.Max(1, _target.SizeOf(elementType)), bits), false) is not Scev bytes ||
+            Scev.Add(offset, bytes, false) is not Scev sum)
+            return false;
+        offset = sum;
+        return true;
+    }
+
     public Scev? Analyze(GimpleValue value)
     {
         switch (value)

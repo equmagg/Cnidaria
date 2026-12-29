@@ -55,6 +55,7 @@ public enum BoundNodeKind : ushort
     GenericSelectionExpression,
     StatementExpression,
     CallExpression,
+    AtomicExpression,
     ElementAccessExpression,
     MemberAccessExpression,
     PostfixUnaryExpression,
@@ -957,15 +958,15 @@ public sealed class BoundCompoundLiteralExpression : BoundExpression
 {
     public override BoundNodeKind Kind => BoundNodeKind.CompoundLiteralExpression;
 
-    public BoundInitializerList? InitializerList { get; }
+    public BoundInitializer? Initializer { get; }
 
     public BoundCompoundLiteralExpression(
         CompoundLiteralExpressionSyntax syntax,
         QualifiedType type,
-        BoundInitializerList? initializerList)
+        BoundInitializer? initializer)
         : base(syntax, type, BoundValueKind.LValue)
     {
-        InitializerList = initializerList;
+        Initializer = initializer;
     }
 }
 
@@ -1034,6 +1035,28 @@ public sealed class BoundCallExpression : BoundExpression
         Expression = expression ?? throw new ArgumentNullException(nameof(expression));
         Arguments = arguments.IsDefault ? ImmutableArray<BoundExpression>.Empty : arguments;
         FunctionType = functionType;
+    }
+}
+
+/// <summary>Represents a call to one of the <c>__atomic</c> builtins</summary>
+public sealed class BoundAtomicExpression : BoundExpression
+{
+    public override BoundNodeKind Kind => BoundNodeKind.AtomicExpression;
+
+    public AtomicOperation Operation { get; }
+    /// <summary>Type of the object without qualifiers or void for a fence</summary>
+    public QualifiedType ObjectType { get; }
+    public MemoryOrder Order { get; }
+    /// <summary>The address, then the values, and last whatever is only there for its side effects</summary>
+    public ImmutableArray<BoundExpression> Arguments { get; }
+
+    public BoundAtomicExpression(CallExpressionSyntax syntax, AtomicOperation operation, QualifiedType objectType, MemoryOrder order, ImmutableArray<BoundExpression> arguments, QualifiedType type)
+        : base(syntax, type, BoundValueKind.RValue)
+    {
+        Operation = operation;
+        ObjectType = objectType;
+        Order = order;
+        Arguments = arguments;
     }
 }
 

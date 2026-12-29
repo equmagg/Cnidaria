@@ -10,6 +10,36 @@ pub struct ParseIntError {
     kind: IntErrorKind,
 }
 
+impl crate::fmt::Debug for IntErrorKind {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.write_str(match self {
+            IntErrorKind::Empty => "Empty",
+            IntErrorKind::InvalidDigit => "InvalidDigit",
+            IntErrorKind::PosOverflow => "PosOverflow",
+            IntErrorKind::NegOverflow => "NegOverflow",
+            IntErrorKind::Zero => "Zero",
+        })
+    }
+}
+
+impl crate::fmt::Debug for ParseIntError {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("ParseIntError").field("kind", &self.kind).finish()
+    }
+}
+
+impl crate::fmt::Display for ParseIntError {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.pad(match self.kind {
+            IntErrorKind::Empty => "cannot parse integer from empty string",
+            IntErrorKind::InvalidDigit => "invalid digit found in string",
+            IntErrorKind::PosOverflow => "number too large to fit in target type",
+            IntErrorKind::NegOverflow => "number too small to fit in target type",
+            IntErrorKind::Zero => "number would be zero for non-zero type",
+        })
+    }
+}
+
 impl Clone for IntErrorKind {
     fn clone(&self) -> IntErrorKind {
         match self {
@@ -366,14 +396,17 @@ macro_rules! uint_impl {
                     if self < other { other - self } else { self - other }
                 }
 
+                #[track_caller]
                 pub const fn div_euclid(self, rhs: $t) -> $t {
                     self / rhs
                 }
 
+                #[track_caller]
                 pub const fn rem_euclid(self, rhs: $t) -> $t {
                     self % rhs
                 }
 
+                #[track_caller]
                 pub const fn div_ceil(self, rhs: $t) -> $t {
                     let q = self / rhs;
                     if self % rhs != 0 { q + 1 } else { q }
@@ -755,11 +788,13 @@ macro_rules! int_impl {
                     if self < other { (other as $u) - (self as $u) } else { (self as $u) - (other as $u) }
                 }
 
+                #[track_caller]
                 pub const fn div_euclid(self, rhs: $t) -> $t {
                     let q = self / rhs;
                     if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }
                 }
 
+                #[track_caller]
                 pub const fn rem_euclid(self, rhs: $t) -> $t {
                     let r = self % rhs;
                     if r < 0 { r + rhs.wrapping_abs() } else { r }
@@ -901,7 +936,7 @@ impl f32 {
     }
 
     pub fn mul_add(self, a: f32, b: f32) -> f32 {
-        self * a + b
+        crate::intrinsics::fmaf32(self, a, b)
     }
 
     pub fn recip(self) -> f32 {
@@ -1076,7 +1111,7 @@ impl f64 {
     }
 
     pub fn mul_add(self, a: f64, b: f64) -> f64 {
-        self * a + b
+        crate::intrinsics::fmaf64(self, a, b)
     }
 
     pub fn recip(self) -> f64 {

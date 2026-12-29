@@ -338,10 +338,16 @@ internal static class AutoVectorization
             return true;
         }
 
-        public bool Invariant(GimpleValue value)
-            => value is GimpleConstantValue || value is GimpleName name && Evolution.IsLoopInvariant(name) ||
-                value is GimpleSymbolValue { Type.Type.Kind: TypeKind.Array } ||
-                value is GimpleAddressOfExpression address && GimpleOperandRules.IsInvariantAddress(address);
+        public bool Invariant(GimpleValue value) => Evolution.IsLoopInvariant(value);
+
+        // One lane value read ahead of the loop, which the overlap checks against every store keep true
+        public bool InvariantPlace(GimplePlace place)
+            => place switch
+            {
+                GimpleElementAccessExpression element => element.Index is GimpleValue index && Invariant(element.Expression) && Invariant(index),
+                GimpleIndirectExpression indirect => Invariant(indirect.Address),
+                _ => false,
+            };
 
         public bool Unconditional(ControlFlowBlock block) => Loops.Dominates(block, Latch);
 
@@ -385,7 +391,8 @@ internal static class AutoVectorization
                 return false;
             bool valid;
             if ((definition.Flags & GimpleStatementFlags.ReadsMemory) != 0)
-                valid = assign.Operands.Length == 1 && assign.Operands[0] is GimplePlace place && Access(place, false);
+                valid = assign.Operands.Length == 1 && assign.Operands[0] is GimplePlace place &&
+                    (!InvariantPlace(place) || Unconditional(definition.Block)) && Access(place, false);
             else if (assign.Subcode is GimpleTreeCode.SsaName or GimpleTreeCode.IntegerCst or GimpleTreeCode.RealCst or GimpleTreeCode.NopExpr or GimpleTreeCode.ConvertExpr)
                 valid = assign.Operands.Length == 1 &&
                     (SameRepresentation(assign.Lhs.Type, assign.Operands[0].Type) ||
@@ -406,13 +413,27 @@ internal static class AutoVectorization
                 return false;
             GimpleValue baseValue;
             Scev index;
-            if (place is GimpleElementAccessExpression { Index: not null } element)
+            if (InvariantPlace(place))
             {
-                if (!Invariant(element.Expression) || Evolution.Analyze(element.Index) is not Scev { Kind: ScevKind.AddRecurrence } recurrence ||
-                    !recurrence.Step.TryGetConstant(out long stride) || stride != 1 || !(recurrence.NoSignedWrap || recurrence.NoUnsignedWrap) || !Scalar(element.Index))
+                if (writes)
+                    return false;
+                index = Scev.Constant(0, Target.PointerSize * 8);
+                if (place is GimpleElementAccessExpression fixedElement)
+                {
+                    baseValue = fixedElement.Expression;
+                    if (!Evolution.TryAddElements(ref index, fixedElement.Index!, place.Type))
+                        return false;
+                }
+                else
+                    baseValue = ((GimpleIndirectExpression)place).Address;
+            }
+            else if (place is GimpleElementAccessExpression element && element.Index is GimpleValue elementIndex)
+            {
+                if (!Invariant(element.Expression) || Evolution.Analyze(elementIndex) is not Scev recurrence || recurrence.Kind != ScevKind.AddRecurrence ||
+                    !recurrence.Step.TryGetConstant(out long stride) || stride != 1 || !(recurrence.NoSignedWrap || recurrence.NoUnsignedWrap) || !Scalar(elementIndex))
                     return false;
                 baseValue = element.Expression;
-                Scev? extended = Scev.Extend(recurrence, Target.PointerSize * 8, GimpleTypes.IsSigned(element.Index.Type, Target));
+                Scev? extended = Scev.Extend(recurrence, Target.PointerSize * 8, GimpleTypes.IsSigned(elementIndex.Type, Target));
                 Scev? bytes = extended is null ? null : Scev.Multiply(extended, Scev.Constant(Target.SizeOf(place.Type), extended.Bits), false);
                 if (bytes is null)
                     return false;
@@ -421,38 +442,13 @@ internal static class AutoVectorization
             else if (place is GimpleIndirectExpression indirect)
             {
                 // A pointer-width byte recurrence is contiguous modulo the address space, valid object accesses cannot wrap it
-                if (!DescribeAddress(indirect.Address, out baseValue, out index) || index.Kind != ScevKind.AddRecurrence ||
+                if (!Evolution.TryDescribePointer(indirect.Address, out baseValue, out index) || index.Kind != ScevKind.AddRecurrence ||
                     !index.Step.TryGetConstant(out long stride) || stride != Target.SizeOf(place.Type) || index.Bits != Target.PointerSize * 8 || !Scalar(indirect.Address))
                     return false;
             }
             else
                 return false;
             Accesses.Add(new Access(place, baseValue, index, writes));
-
-            return true;
-        }
-
-        private bool DescribeAddress(GimpleValue value, out GimpleValue baseValue, out Scev offset)
-        {
-            baseValue = value;
-            offset = Scev.Constant(0, Target.PointerSize * 8);
-            if (!Loops.Spend())
-                return false;
-            if (Invariant(value))
-                return true;
-            if (value is not GimpleName name || !Definitions.TryGetValue(name, out GimpleStatementAnnotations? instruction) ||
-                instruction.Flags != GimpleStatementFlags.None || instruction.Statement is not GimpleAssignStatement assign)
-                return false;
-            if (assign.Operands.Length == 1 && assign.Subcode is GimpleTreeCode.SsaName or GimpleTreeCode.NopExpr or GimpleTreeCode.ConvertExpr &&
-                Target.SizeOf(assign.Lhs.Type) == Target.SizeOf(assign.Operands[0].Type))
-                return DescribeAddress(assign.Operands[0], out baseValue, out offset);
-            if (assign.Subcode != GimpleTreeCode.PointerPlusExpr || assign.Operands.Length != 2 ||
-                !DescribeAddress(assign.Operands[0], out baseValue, out Scev first) || Evolution.Analyze(assign.Operands[1]) is not Scev second)
-                return false;
-            Scev? sum = Scev.Add(first, second, second.NoSignedWrap);
-            if (sum is null)
-                return false;
-            offset = sum;
 
             return true;
         }
@@ -498,6 +494,7 @@ internal static class AutoVectorization
         private readonly QualifiedType _countType;
         private readonly Dictionary<GimpleValue, GimpleValue> _vectors = new();
         private readonly Dictionary<GimpleValue, GimpleValue> _scalars = new();
+        private readonly HashSet<GimpleValue> _uniform = new();
         private readonly Dictionary<GimpleName, SsaRewriting.GraphEditor.Phi> _reductionPhis = new();
         private readonly Dictionary<GimpleName, GimpleName> _reduced = new();
         private readonly Dictionary<QualifiedType, VectorType> _types = new();
@@ -514,6 +511,7 @@ internal static class AutoVectorization
         private GimpleValue _length = null!;
         private bool _singlePass;
         private GimpleName? _memory;
+        private GimpleName? _entryMemory;
 
         public Transform(Analysis plan, SsaRewriting.GraphEditor editor)
         {
@@ -592,12 +590,14 @@ internal static class AutoVectorization
             SsaRewriting.GraphEditor.Phi? vectorMemory = null;
             if (memoryPhi is not null)
             {
+                _entryMemory = Analysis.Input(memoryPhi, preheader) as GimpleName;
                 _memory = _editor.Memory();
                 if (_memory is not null)
                     vectorMemory = _editor.AddPhi(_header, _memory, (_init, Analysis.Input(memoryPhi, preheader)));
             }
             else
                 _memory = _plan.Body.Select(static instruction => instruction.MemoryInput).FirstOrDefault(static name => name is not null);
+            _entryMemory ??= _memory;
             if (_plan.Scalable)
             {
                 GimpleValue remaining = Remaining(_header, induction);
@@ -881,14 +881,23 @@ internal static class AutoVectorization
             return mask;
         }
 
+        private GimpleValue Broadcast(VectorType type, GimpleValue value)
+        {
+            if (_singlePass)
+                return Emit(_body, VectorOperation.Broadcast, type, new QualifiedType(type), GimpleTreeCode.None, value, _length);
+            GimpleName vector = Emit(_init, VectorOperation.Broadcast, type, new QualifiedType(type), GimpleTreeCode.None, value, _maximum);
+            _uniform.Add(vector);
+
+            return vector;
+        }
+
         private GimpleValue Vector(GimpleValue value)
         {
             if (_vectors.TryGetValue(value, out GimpleValue? vector))
                 return vector;
             VectorType type = Type(value.Type);
             if (_plan.Invariant(value))
-                vector = _singlePass ? Emit(_body, VectorOperation.Broadcast, type, new QualifiedType(type), GimpleTreeCode.None, value, _length)
-                    : Emit(_init, VectorOperation.Broadcast, type, new QualifiedType(type), GimpleTreeCode.None, value, _maximum);
+                vector = Broadcast(type, value);
             else if (_plan.Selections.TryGetValue((GimpleName)value, out GimplePhi? phi))
             {
                 vector = Vector(phi.Operands[0].Value);
@@ -906,7 +915,12 @@ internal static class AutoVectorization
                 var name = (GimpleName)value;
                 GimpleStatementAnnotations instruction = _plan.Definitions[name];
                 var assign = (GimpleAssignStatement)instruction.Statement;
-                if ((instruction.Flags & GimpleStatementFlags.ReadsMemory) != 0)
+                if ((instruction.Flags & GimpleStatementFlags.ReadsMemory) != 0 && _plan.InvariantPlace((GimplePlace)assign.Operands[0]))
+                {
+                    GimpleName loaded = _editor.Load(_init, (GimplePlace)assign.Operands[0], _entryMemory);
+                    vector = Broadcast(type, loaded);
+                }
+                else if ((instruction.Flags & GimpleStatementFlags.ReadsMemory) != 0)
                 {
                     GimpleValue? mask = BlockMask(instruction.Block);
                     GimpleValue address = Address(_body, (GimplePlace)assign.Operands[0]);
@@ -923,12 +937,15 @@ internal static class AutoVectorization
                 else
                 {
                     var operands = assign.Operands.Select(Vector).ToList();
-                    operands.Add(_length);
+                    bool uniform = operands.All(_uniform.Contains);
+                    operands.Add(uniform ? _maximum : _length);
                     Reduction? reduction = _plan.Reductions.FirstOrDefault(reduction => ReferenceEquals(reduction.Next, name));
                     if (reduction is not null && _plan.Scalable)
                         operands.Add(_vectors[reduction.Phi.Result]);
-                    vector = Emit(_body, assign.Operands.Length == 1 ? VectorOperation.Unary : VectorOperation.Binary,
+                    vector = Emit(uniform ? _init : _body, assign.Operands.Length == 1 ? VectorOperation.Unary : VectorOperation.Binary,
                         type, new QualifiedType(type), assign.Subcode, operands.ToArray());
+                    if (uniform)
+                        _uniform.Add(vector);
                 }
             }
             _vectors.Add(value, vector);

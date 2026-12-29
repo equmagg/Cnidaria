@@ -11,12 +11,26 @@ pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T]
     unsafe { crate::intrinsics::transmute::<(*mut T, usize), &'a mut [T]>((data, len)) }
 }
 
+#[cold]
+#[track_caller]
+fn index_failed(start: usize, end: usize, len: usize) -> ! {
+    if start > len {
+        panic!("range start index {start} out of range for slice of length {len}");
+    }
+    if end > len {
+        panic!("range end index {end} out of range for slice of length {len}");
+    }
+    panic!("slice index starts at {start} but ends at {end}")
+}
+
 pub trait SliceIndex<T: ?Sized> {
     type Output: ?Sized;
 
     fn get(self, slice: &T) -> Option<&Self::Output>;
     fn get_mut(self, slice: &mut T) -> Option<&mut Self::Output>;
+    #[track_caller]
     fn index(self, slice: &T) -> &Self::Output;
+    #[track_caller]
     fn index_mut(self, slice: &mut T) -> &mut Self::Output;
 }
 
@@ -71,6 +85,7 @@ impl<T> [T] {
         index.get_mut(self)
     }
 
+    #[track_caller]
     pub fn swap(&mut self, a: usize, b: usize) {
         let pa: *mut T = &mut self[a];
         let pb: *mut T = &mut self[b];
@@ -135,14 +150,16 @@ impl<T> [T] {
         true
     }
 
+    #[track_caller]
     pub fn split_at(&self, mid: usize) -> (&[T], &[T]) {
-        assert!(mid <= self.len());
+        assert!(mid <= self.len(), "mid > len");
         (&self[..mid], &self[mid..])
     }
 
+    #[track_caller]
     pub fn split_at_mut(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
         let len = self.len();
-        assert!(mid <= len);
+        assert!(mid <= len, "mid > len");
         let data = self.as_mut_ptr();
         unsafe { (from_raw_parts_mut(data, mid), from_raw_parts_mut(data.add(mid), len - mid)) }
     }
@@ -156,18 +173,21 @@ impl<T> [T] {
         if len == 0 { None } else { Some((&self[len - 1], &self[..len - 1])) }
     }
 
+    #[track_caller]
     pub fn windows(&self, size: usize) -> Windows<'_, T> {
-        assert!(size != 0);
+        assert!(size != 0, "window size must be non-zero");
         Windows { slice: self, size }
     }
 
+    #[track_caller]
     pub fn chunks(&self, chunk_size: usize) -> Chunks<'_, T> {
-        assert!(chunk_size != 0);
+        assert!(chunk_size != 0, "chunk size must be non-zero");
         Chunks { slice: self, size: chunk_size }
     }
 
+    #[track_caller]
     pub fn chunks_exact(&self, chunk_size: usize) -> ChunksExact<'_, T> {
-        assert!(chunk_size != 0);
+        assert!(chunk_size != 0, "chunk size must be non-zero");
         let rem = self.len() % chunk_size;
         let (fst, snd) = self.split_at(self.len() - rem);
         ChunksExact { slice: fst, rem: snd, size: chunk_size }
@@ -280,11 +300,13 @@ impl<T> [T] {
         self.sort_unstable_by(|a, b| f(a).cmp(&f(b)))
     }
 
+    #[track_caller]
     pub fn copy_from_slice(&mut self, src: &[T])
     where
         T: Copy,
     {
-        assert!(self.len() == src.len());
+        let (len, src_len) = (self.len(), src.len());
+        assert!(len == src_len, "copy_from_slice: source slice length ({src_len}) does not match destination slice length ({len})");
         let mut i = 0;
         while i < src.len() {
             self[i] = src[i];
@@ -292,11 +314,12 @@ impl<T> [T] {
         }
     }
 
+    #[track_caller]
     pub fn clone_from_slice(&mut self, src: &[T])
     where
         T: Clone,
     {
-        assert!(self.len() == src.len());
+        assert!(self.len() == src.len(), "destination and source slices have different lengths");
         let mut i = 0;
         while i < src.len() {
             self[i] = src[i].clone();
@@ -304,8 +327,9 @@ impl<T> [T] {
         }
     }
 
+    #[track_caller]
     pub fn swap_with_slice(&mut self, other: &mut [T]) {
-        assert!(self.len() == other.len());
+        assert!(self.len() == other.len(), "destination and source slices have different lengths");
         let mut i = 0;
         while i < self.len() {
             crate::mem::swap(&mut self[i], &mut other[i]);
@@ -313,6 +337,7 @@ impl<T> [T] {
         }
     }
 
+    #[track_caller]
     pub fn rotate_left(&mut self, mid: usize) {
         assert!(mid <= self.len());
         self[..mid].reverse();
@@ -320,6 +345,7 @@ impl<T> [T] {
         self.reverse();
     }
 
+    #[track_caller]
     pub fn rotate_right(&mut self, k: usize) {
         assert!(k <= self.len());
         let mid = self.len() - k;
@@ -539,21 +565,15 @@ impl<T> SliceIndex<[T]> for Range<usize> {
     }
 
     fn index(self, slice: &[T]) -> &[T] {
-        if self.start > self.end {
-            crate::panicking::panic("slice index starts after its end");
-        }
-        if self.end > slice.len() {
-            crate::panicking::panic("range end index out of range for slice");
+        if self.start > self.end || self.end > slice.len() {
+            index_failed(self.start, self.end, slice.len());
         }
         unsafe { from_raw_parts(slice.as_ptr().add(self.start), self.end - self.start) }
     }
 
     fn index_mut(self, slice: &mut [T]) -> &mut [T] {
-        if self.start > self.end {
-            crate::panicking::panic("slice index starts after its end");
-        }
-        if self.end > slice.len() {
-            crate::panicking::panic("range end index out of range for slice");
+        if self.start > self.end || self.end > slice.len() {
+            index_failed(self.start, self.end, slice.len());
         }
         unsafe { from_raw_parts_mut(slice.as_mut_ptr().add(self.start), self.end - self.start) }
     }
@@ -593,7 +613,7 @@ impl<T> SliceIndex<[T]> for RangeFrom<usize> {
 
     fn index(self, slice: &[T]) -> &[T] {
         if self.start > slice.len() {
-            crate::panicking::panic("range start index out of range for slice");
+            index_failed(self.start, slice.len(), slice.len());
         }
         (self.start..slice.len()).index(slice)
     }
@@ -601,7 +621,7 @@ impl<T> SliceIndex<[T]> for RangeFrom<usize> {
     fn index_mut(self, slice: &mut [T]) -> &mut [T] {
         let len = slice.len();
         if self.start > len {
-            crate::panicking::panic("range start index out of range for slice");
+            index_failed(self.start, slice.len(), slice.len());
         }
         (self.start..len).index_mut(slice)
     }
@@ -677,6 +697,12 @@ pub struct Iter<'a, T> {
     slice: &'a [T],
     front: usize,
     back: usize,
+}
+
+impl<T: crate::fmt::Debug> crate::fmt::Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_tuple("Iter").field(&self.as_slice()).finish()
+    }
 }
 
 impl<'a, T> Iter<'a, T> {

@@ -46,6 +46,9 @@ public enum TemplateArgumentKind : byte
     Template,
     Pack,
 
+    // The type of the parameter is still to choose from several functions
+    Overloads,
+
     // The rest only occurs in patterns that arguments are deduced from
     Parameter,
     Expansion,
@@ -72,6 +75,9 @@ public sealed class TemplateArgument : IEquatable<TemplateArgument>
     public Symbol? Symbol { get; }
     public ImmutableArray<TemplateArgument> Elements { get; }
 
+    /// <summary>Gets the functions to choose from</summary>
+    internal BoundOverloadGroup? Group { get; private init; }
+
     internal static TemplateArgument Unknown { get; } = new(TemplateArgumentKind.Unknown, TypeCatalog.Error);
 
     internal static TemplateArgument FromType(QualifiedType type) => new(TemplateArgumentKind.Type, type);
@@ -79,6 +85,8 @@ public sealed class TemplateArgument : IEquatable<TemplateArgument>
     internal static TemplateArgument FromValue(QualifiedType type, ConstantValue value) => new(TemplateArgumentKind.Value, type.Unqualified, value);
 
     internal static TemplateArgument FromAddress(TypedSymbol symbol, QualifiedType type) => new(TemplateArgumentKind.Address, type, symbol: symbol);
+
+    internal static TemplateArgument FromGroup(BoundOverloadGroup group) => new(TemplateArgumentKind.Overloads, default) { Group = group };
 
     internal static TemplateArgument FromTemplate(Symbol template) => new(TemplateArgumentKind.Template, default, symbol: template);
 
@@ -88,12 +96,15 @@ public sealed class TemplateArgument : IEquatable<TemplateArgument>
 
     internal static TemplateArgument Expand(TemplateArgument pattern) => new(TemplateArgumentKind.Expansion, default, elements: [pattern]);
 
+    /// <summary>Tests for a member whose address is a pointer to a member</summary>
+    internal static bool IsNonstaticMember(Symbol symbol) => symbol is FieldSymbol || (symbol is FunctionSymbol function && function.HasThis);
+
     /// <summary>Tells that the argument depends on the parameters of a template around it</summary>
     internal bool IsDependent => Kind switch
     {
         TemplateArgumentKind.Type => Type.Type.IsDependent,
         TemplateArgumentKind.Pack => Elements.Any(static element => element.IsDependent),
-        TemplateArgumentKind.Value or TemplateArgumentKind.Address or TemplateArgumentKind.Template => false,
+        TemplateArgumentKind.Value or TemplateArgumentKind.Address or TemplateArgumentKind.Template or TemplateArgumentKind.Overloads => false,
         _ => true,
     };
 
@@ -105,6 +116,7 @@ public sealed class TemplateArgument : IEquatable<TemplateArgument>
                 && Type == other.Type
                 && Value == other.Value
                 && ReferenceEquals(Symbol, other.Symbol)
+                && ReferenceEquals(Group, other.Group)
                 && Elements.AsSpan().SequenceEqual(other.Elements.AsSpan()));
 
     public override bool Equals(object? obj) => Equals(obj as TemplateArgument);
@@ -130,6 +142,7 @@ public sealed class TemplateArgument : IEquatable<TemplateArgument>
         TemplateArgumentKind.Address => $"&{Symbol!.QualifiedName}",
         TemplateArgumentKind.Template => Symbol!.QualifiedName,
         TemplateArgumentKind.Pack => string.Join(", ", Elements),
+        TemplateArgumentKind.Overloads => Group!.Name,
         TemplateArgumentKind.Expansion => $"{Elements[0]}...",
         _ => "?",
     };

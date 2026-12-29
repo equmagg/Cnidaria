@@ -1,5 +1,5 @@
 #![no_core]
-#![feature(no_core, rustc_attrs, intrinsics, prelude_import, lang_items)]
+#![feature(no_core, rustc_attrs, intrinsics, prelude_import, lang_items, auto_traits, negative_impls)]
 #![rustc_coherence_is_core]
 
 #[prelude_import]
@@ -9,6 +9,7 @@ use prelude::rust_2024::*;
 mod macros;
 
 pub mod alloc;
+pub mod any;
 pub mod clone;
 pub mod arch;
 pub mod array;

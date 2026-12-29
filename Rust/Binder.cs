@@ -231,6 +231,13 @@ internal sealed class Binder
         TypeSymbol self = goal.Self.Resolve();
         ambiguous = self is InferenceTypeSymbol { Constraint: InferenceKind.Any };
         if (ambiguous) return candidates;
+        if (goal.Trait.IsAuto)
+        {
+            Evaluation holds = EvaluateAuto(goal.Trait, self, env, 0, new());
+            ambiguous = holds == Evaluation.Ambiguous;
+            if (holds == Evaluation.Holds) candidates.Add(new BuiltinCandidate([]));
+            return candidates;
+        }
         env = WithSelfBounds(env, self);
         foreach (Predicate predicate in env.Predicates)
         {
@@ -248,6 +255,51 @@ internal sealed class Binder
         foreach (ImplSymbol impl in ImplCandidates(goal.Trait, TypeHead(self)))
             if (Probe(() => Unify(goal, Types.Substitute(impl.Trait!, Instantiate(impl, Probing))))) candidates.Add(new ImplCandidate(impl));
         return candidates;
+    }
+    // An auto trait holds for a type unless an impl for the type itself or one of its parts denies it; a type within itself adds nothing
+    private Evaluation EvaluateAuto(TraitSymbol trait, TypeSymbol type, ParamEnv env, int depth, HashSet<(TraitSymbol, string)> visited)
+    {
+        type = type.Resolve();
+        if (type is InferenceTypeSymbol variable) return variable.Constraint == InferenceKind.Any ? Evaluation.Ambiguous : Evaluation.Holds;
+        if (type.IsError || !visited.Add((trait, type.Name))) return Evaluation.Holds;
+        if (depth > ObligationDepthLimit) return Evaluation.Ambiguous;
+        if (WithSelfBounds(env, type).Predicates.OfType<TraitPredicate>().Any(p => ReferenceEquals(p.Trait.Trait, trait) && TypeSystem.Same(p.Trait.Self, type))) return Evaluation.Holds;
+        var goal = new TraitReference(trait, type, []);
+        foreach (ImplSymbol impl in ImplCandidates(trait, TypeHead(type)))
+        {
+            Evaluation? result = Probe<Evaluation?>(() =>
+            {
+                Dictionary<TypeParameterSymbol, TypeSymbol> substitution = Instantiate(impl, Probing);
+                if (!Unify(goal, Types.Substitute(impl.Trait!, substitution))) return null;
+                if (impl.IsNegative) return Evaluation.Fails;
+                return Weakest(ImplPredicates(impl, substitution).Select(p => p is TraitPredicate bound && bound.Trait.Trait.IsAuto
+                    ? EvaluateAuto(bound.Trait.Trait, bound.Trait.Self, env, depth + 1, visited) : EvaluateInner(p, env, depth + 1)));
+            });
+            if (result is Evaluation decided) return decided;
+        }
+        IEnumerable<TypeSymbol>? parts = type switch
+        {
+            PrimitiveTypeSymbol or FunctionTypeSymbol => [],
+            IndirectTypeSymbol indirect => [indirect.ElementType],
+            TupleTypeSymbol tuple => tuple.Elements,
+            SequenceTypeSymbol sequence => [sequence.ElementType],
+            NamedTypeSymbol named => named.Definition.Fields.Concat(named.Definition.Variants.SelectMany(v => v.Fields)).Select(f => NormalizeIn(Types.FieldType(f, named), env)),
+            ClosureTypeSymbol closure => Types.CaptureTypes(closure),
+            // The body that decides on the hidden type may not be bound yet
+            OpaqueTypeSymbol opaque => opaque.Opaque.Hidden is null ? [] : [Types.Hidden(opaque)],
+            _ => null
+        };
+        return parts is null ? Evaluation.Fails : Weakest(parts.Select(p => EvaluateAuto(trait, p, env, depth + 1, visited)));
+    }
+    private static Evaluation Weakest(IEnumerable<Evaluation> evaluations)
+    {
+        Evaluation result = Evaluation.Holds;
+        foreach (Evaluation evaluation in evaluations)
+        {
+            if (evaluation == Evaluation.Fails) return Evaluation.Fails;
+            if (evaluation == Evaluation.Ambiguous) result = Evaluation.Ambiguous;
+        }
+        return result;
     }
     private ParamEnv WithSelfBounds(ParamEnv env, TypeSymbol self) => self switch
     {
@@ -276,6 +328,7 @@ internal sealed class Binder
             if (traits.FirstOrDefault(t => ReferenceEquals(t.Trait, item.Trait)) is TraitReference owner)
                 bounds.Add(new ProjectionPredicate(new ProjectionTypeSymbol(item, dynamic, owner.Arguments), dynamic.BoundValues[i]));
         }
+        bounds.AddRange(dynamic.AutoTraits.Select(t => new TraitPredicate(new TraitReference(t, dynamic, []))));
         return Elaborate(bounds);
     }
     // Sized has no impls; Copy and Clone of tuples, arrays, function pointers and ! are structural as in rustc
@@ -355,6 +408,7 @@ internal sealed class Binder
     internal Evaluation Evaluate(Predicate predicate, ParamEnv env) => Probe(() => EvaluateInner(predicate, env, 0));
     private Evaluation EvaluateInner(Predicate predicate, ParamEnv env, int depth)
     {
+        _compilation.Options.CancellationToken.ThrowIfCancellationRequested();
         if (depth > ObligationDepthLimit) return Evaluation.Ambiguous;
         switch (predicate)
         {
@@ -380,17 +434,7 @@ internal sealed class Binder
     }
     private Evaluation EvaluateCandidate(Candidate candidate, TraitReference goal, ParamEnv env, int depth)
         => ConfirmCandidate(candidate, goal, Probing) is List<Predicate> nested ? EvaluateNested(nested, env, depth) : Evaluation.Fails;
-    private Evaluation EvaluateNested(List<Predicate> nested, ParamEnv env, int depth)
-    {
-        Evaluation result = Evaluation.Holds;
-        foreach (Predicate predicate in nested)
-        {
-            Evaluation evaluation = EvaluateInner(predicate, env, depth + 1);
-            if (evaluation == Evaluation.Fails) return Evaluation.Fails;
-            if (evaluation == Evaluation.Ambiguous) result = Evaluation.Ambiguous;
-        }
-        return result;
-    }
+    private Evaluation EvaluateNested(List<Predicate> nested, ParamEnv env, int depth) => Weakest(nested.Select(p => EvaluateInner(p, env, depth + 1)));
 
     // The value of a projection, or null while selecting its impl must wait for inference
     internal TypeSymbol? Project(ProjectionTypeSymbol projection, ParamEnv env, List<Predicate> nested, Func<TypeParameterSymbol, TypeSymbol> fresh, int depth = 0)
@@ -627,7 +671,8 @@ internal sealed class Binder
     internal void Error(SyntaxTree tree, SyntaxNode syntax, string message, string code = "RSEM0001")
     {
         SemanticData data = Data(tree);
-        data.Diagnostics.Add(new SemanticDiagnostic(code, message, tree, syntax.Span));
+        var diagnostic = new SemanticDiagnostic(code, message, tree, syntax.Span);
+        if (!data.Diagnostics.Contains(diagnostic)) data.Diagnostics.Add(diagnostic);
         data.ErrorNodes.Add(syntax);
     }
     internal void Unsupported(SyntaxTree tree, SyntaxNode syntax, string feature)
@@ -638,12 +683,12 @@ internal sealed class Binder
         {
             if (AttributeName(attribute) != "cfg") continue;
             if (attribute.Input is not TokenTreeSyntax predicate) { Error(tree, attribute, "The cfg attribute requires a predicate."); continue; }
-            try { if (!MacroExpander.Configuration(predicate, tree, _compilation.Options)) return false; }
+            try { if (!MacroExpander.Configuration(predicate, tree, _compilation.Options, _compilation.Unwinds)) return false; }
             catch (MacroException e) { Error(tree, attribute, e.Message); }
         }
         return true;
     }
-    private static string AttributeName(AttributeSyntax attribute) => attribute.Path?.Segments.FirstOrDefault()?.Identifier.ValueText ?? "";
+    internal static string AttributeName(AttributeSyntax attribute) => attribute.Path?.Segments.FirstOrDefault()?.Identifier.ValueText ?? "";
 
     internal MacroScope? MacrosFor(SyntaxNode? item) => item is null ? _macroScope : _itemMacros.TryGetValue(item, out MacroScope? scope) ? scope : _macroScope;
     internal MacroScope? DefineMacro(MacroDefinitionItemSyntax syntax, SyntaxTree tree, MacroScope? scope)
@@ -694,6 +739,7 @@ internal sealed class Binder
     private ModuleSymbol? CrateOfMark(int mark) => mark > 0 && mark <= _expansionCrates.Count ? _expansionCrates[mark - 1] : null;
     internal MacroExpansion? Expand(MacroExpressionSyntax invocation, MacroScope? scope, SyntaxTree tree, ModuleSymbol module)
     {
+        _compilation.Options.CancellationToken.ThrowIfCancellationRequested();
         MacroDefinition? definition = ResolveMacro(invocation, scope, tree, module);
         if (definition is null || invocation.Body is not TokenTreeSyntax body) return null;
         if (ExpansionDepth >= 128) { Error(tree, invocation, $"Recursion limit reached while expanding '{definition.Name}!'.", "RMAC0003"); return null; }
@@ -703,7 +749,7 @@ internal sealed class Binder
         try
         {
             if (definition.Builtin != BuiltinMacro.None)
-                return new MacroExpansion(definition, _expander.ExpandBuiltin(definition.Builtin, input, new BuiltinContext(tree, invocation.Span, mark, module.QualifiedName, _compilation.Options)));
+                return new MacroExpansion(definition, _expander.ExpandBuiltin(definition.Builtin, input, new BuiltinContext(tree, invocation.Span, mark, module.QualifiedName, _compilation.Options, _compilation.Unwinds)));
             var match = _expander.Match(definition, input);
             if (match is null) { Error(tree, invocation, $"No rules of macro '{definition.Name}!' match this invocation.", "RMAC0004"); return null; }
             return new MacroExpansion(definition, MacroExpander.Transcribe(match.Value.Rule, match.Value.Bindings, invocation.Span, mark));
@@ -849,7 +895,10 @@ internal sealed class Binder
         foreach (GlobalSymbol global in _declarations.OfType<GlobalSymbol>().ToArray()) BindGlobal(global);
         BindDiscriminants();
         foreach (FunctionSymbol function in _declarations.OfType<FunctionSymbol>().ToArray())
+        {
+            _compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             _functions.Add(new BodyBinder(this, function.Scope, function).BindFunction());
+        }
         // Integer and float variables fall back to their defaults only after the obligations had their chance to constrain them
         SelectWherePossible();
         foreach (InferenceTypeSymbol inference in _inferences)
@@ -883,7 +932,7 @@ internal sealed class Binder
                     if (data.BoundNodes.TryGetValue(current, out BoundNode? bound)) { bound.OwnErrors = true; break; }
             }
         }
-        BorrowChecker.Check(this, _functions);
+        BorrowChecker.Check(this, _functions, _compilation.Options.CancellationToken);
         foreach (SyntaxTree tree in _compilation.SyntaxTrees)
         {
             SemanticData data = Data(tree);
@@ -908,9 +957,12 @@ internal sealed class Binder
                 case TraitItemSyntax syntax:
                 {
                     if (Has(syntax, SyntaxKind.EqualsToken)) { Unsupported(tree, syntax, "Trait aliases"); break; }
-                    var trait = new TraitSymbol(name, module, syntax, tree) { IsUnsafe = Has(syntax, SyntaxKind.UnsafeKeyword) };
+                    var trait = new TraitSymbol(name, module, syntax, tree) { IsUnsafe = Has(syntax, SyntaxKind.UnsafeKeyword), IsAuto = Has(syntax, SyntaxKind.AutoKeyword) };
                     symbol = trait;
                     AddMember(module, trait, SymbolNamespace.Type);
+                    if (trait.IsAuto && !_features.Contains("auto_traits")) Error(tree, syntax, "Auto traits require #![feature(auto_traits)].", "RTRA0658");
+                    if (trait.IsAuto && (syntax.GenericParameters is not null || syntax.Bounds is not null || syntax.WhereClause is not null)) Error(tree, syntax, "Auto traits cannot have generics or super traits.", "RTRA0567");
+                    if (trait.IsAuto && syntax.Body?.Items.Any() == true) Error(tree, syntax, "Auto traits cannot have associated items.", "RTRA0380");
                     if (syntax.Attributes.FirstOrDefault(a => AttributeName(a) == "lang") is AttributeSyntax traitLang && LangItem(traitLang, tree) is string traitItem && !LangItems.TryAdd(traitItem, trait))
                         Error(tree, traitLang, $"Duplicate lang item '{traitItem}'.");
                     trait.TypeParameters = DeclareGenerics(syntax, trait, trait.Scope, tree, out ImmutableArray<LifetimeSymbol> traitLifetimes);
@@ -947,6 +999,8 @@ internal sealed class Binder
                     AddMember(module, symbol, SymbolNamespace.Value);
                     if (syntax.Attributes.FirstOrDefault(a => AttributeName(a) == "lang") is AttributeSyntax lang && LangItem(lang, tree) is string langItem && !LangItems.TryAdd(langItem, (FunctionSymbol)symbol))
                         Error(tree, lang, $"Duplicate lang item '{langItem}'.");
+                    if (syntax.Attributes.FirstOrDefault(a => AttributeName(a) == "panic_handler") is AttributeSyntax handler && (FindLangItem("panic_impl") is not null || !LangItems.TryAdd("panic_impl", (FunctionSymbol)symbol)))
+                        Error(tree, handler, "The program already has a panic handler.", "RTRA0152");
                     break;
                 case ExternCrateItemSyntax external:
                 {
@@ -1169,6 +1223,12 @@ internal sealed class Binder
                     Error(tree, attribute, $"Attribute '{name}' requires a nonempty string without NUL.");
                 continue;
             }
+            if (name is "track_caller" or "panic_handler")
+            {
+                if (!function) Error(tree, attribute, $"The {name} attribute applies only to functions.", "RTRA0739");
+                if (attribute.Input is not null || attribute.Value is not null) Error(tree, attribute, $"The {name} attribute takes no arguments.");
+                continue;
+            }
             if (GatedAttributes.TryGetValue(name, out string? feature))
             {
                 if (!_features.Contains(feature)) Error(tree, attribute, $"The '{name}' attribute requires #![feature({feature})].");
@@ -1185,7 +1245,7 @@ internal sealed class Binder
     {
         ["lang"] = "lang_items", ["prelude_import"] = "prelude_import", ["rustc_builtin_macro"] = "rustc_attrs", ["rustc_intrinsic"] = "intrinsics"
     }.ToImmutableDictionary(StringComparer.Ordinal);
-    private static readonly ImmutableHashSet<string> KnownFeatures = ImmutableHashSet.Create(StringComparer.Ordinal, "intrinsics", "lang_items", "no_core", "prelude_import", "rustc_attrs");
+    private static readonly ImmutableHashSet<string> KnownFeatures = ImmutableHashSet.Create(StringComparer.Ordinal, "auto_traits", "intrinsics", "lang_items", "negative_impls", "no_core", "prelude_import", "rustc_attrs");
     private void BindCrateAttributes(SyntaxTree tree)
     {
         AttributeSyntax[] attributes = tree.Root.Attributes.ToArray();
@@ -1747,6 +1807,7 @@ internal sealed class Binder
                     else if ((attribute.Value?.Value as LiteralExpressionSyntax)?.Literal.Value is string value)
                         function.ExternalName = value;
                 }
+                if (function.TracksCaller && function.Abi != "Rust") Error(tree, syntax, "The track_caller attribute requires the Rust ABI.", "RTRA0737");
                 if (function.ExternalName is not null && !function.AllTypeParameters.IsEmpty)
                     Error(tree, syntax, "A function with a fixed external name cannot have type parameters.");
                 ParamEnv environment = EnvironmentOf(function);
@@ -1833,9 +1894,10 @@ internal sealed class Binder
     // Headers and associated types of every impl are bound before signatures, so projections in signatures can normalize
     private void BindImplHeader(ImplItemSyntax syntax, ModuleSymbol module, SyntaxTree tree)
     {
-        if (Has(syntax, SyntaxKind.BangToken)) { Unsupported(tree, syntax, "Negative impls"); return; }
-        bool unsafeImpl = Has(syntax, SyntaxKind.UnsafeKeyword);
-        var impl = new ImplSymbol(_implOrdinal++, module, syntax, tree, Types.Error) { AccessibleWithin = module, IsPublic = true };
+        bool unsafeImpl = Has(syntax, SyntaxKind.UnsafeKeyword), negative = Has(syntax, SyntaxKind.BangToken);
+        if (negative && !_features.Contains("negative_impls")) Error(tree, syntax, "Negative impls require #![feature(negative_impls)].", "RTRA0658");
+        if (negative && syntax.Trait is null) Error(tree, syntax, "Inherent impls cannot be negative.");
+        var impl = new ImplSymbol(_implOrdinal++, module, syntax, tree, Types.Error) { AccessibleWithin = module, IsPublic = true, IsNegative = negative };
         Declare(impl, syntax, tree);
         impl.TypeParameters = DeclareGenerics(syntax, impl, impl.Scope, tree, out ImmutableArray<LifetimeSymbol> lifetimes);
         impl.LifetimeParameters = lifetimes;
@@ -1852,7 +1914,13 @@ internal sealed class Binder
             impl.Trait = BindTraitReference(path, impl.SelfType, impl.Scope, tree, projections);
             if (projections.Count != 0) Error(tree, traitSyntax, "Associated type bindings are not allowed in impl headers.");
             if (impl.Trait is not TraitReference reference) return;
-            if (reference.Trait.IsUnsafe && !unsafeImpl) Error(tree, syntax, $"The unsafe trait '{reference.Trait.Name}' requires an unsafe impl.", "RTRA0200");
+            if (negative)
+            {
+                if (!reference.Trait.IsAuto) Unsupported(tree, syntax, "A negative impl of a trait that is not an auto trait");
+                if (unsafeImpl) Error(tree, syntax, "Negative impls cannot be unsafe.", "RTRA0198");
+                if (items.Length != 0) Error(tree, syntax, "Negative impls cannot have any items.", "RTRA0749");
+            }
+            else if (reference.Trait.IsUnsafe && !unsafeImpl) Error(tree, syntax, $"The unsafe trait '{reference.Trait.Name}' requires an unsafe impl.", "RTRA0200");
             else if (!reference.Trait.IsUnsafe && unsafeImpl) Error(tree, syntax, $"Implementing the safe trait '{reference.Trait.Name}' is not unsafe.", "RTRA0199");
             foreach (TypeAliasItemSyntax alias in items.OfType<TypeAliasItemSyntax>())
             {
@@ -2212,6 +2280,7 @@ internal sealed class Binder
         if (syntax.Bounds is not TypeBoundListSyntax bounds) return Types.Error;
         var placeholder = new TypeParameterSymbol("Self", scope.Owner, null, tree, 0);
         TraitReference? principal = null;
+        var autoTraits = new List<TraitSymbol>();
         LifetimeSymbol? lifetime = null;
         bool written = false;
         var projections = new List<Predicate>();
@@ -2226,12 +2295,19 @@ internal sealed class Binder
             }
             else if (bound.Binder is not null) Unsupported(tree, bound, "Higher-ranked trait bounds");
             else if (bound.Path is not PathSyntax path || Has(bound, SyntaxKind.QuestionToken) || Has(bound, SyntaxKind.TildeToken)) Error(tree, bound, "Only a trait and a lifetime can bound a trait object.");
-            else if (principal is not null) Error(tree, bound, "Only auto traits can be used as additional traits in a trait object.", "RTRA0225");
             else
             {
                 written = true;
-                principal = BindTraitReference(path, placeholder.Type, scope, tree, projections);
+                if (BindTraitReference(path, placeholder.Type, scope, tree, projections) is not TraitReference reference) continue;
+                if (reference.Trait.IsAuto) autoTraits.Add(reference.Trait);
+                else if (principal is not null) Error(tree, bound, "Only auto traits can be used as additional traits in a trait object.", "RTRA0225");
+                else principal = reference;
             }
+        }
+        if (principal is null && autoTraits.Count != 0)
+        {
+            principal = new TraitReference(autoTraits[0], placeholder.Type, []);
+            autoTraits.RemoveAt(0);
         }
         if (principal is null)
         {
@@ -2249,7 +2325,8 @@ internal sealed class Binder
         for (int i = 1; i < bindings.Count; i++)
             if (ReferenceEquals(bindings[i].Projection.Item, bindings[i - 1].Projection.Item))
                 Error(tree, syntax, $"The value of the associated type '{bindings[i].Projection.Item.Name}' is already specified.", "RTRA0719");
-        var dynamic = new DynamicTypeSymbol(principal.Trait, principal.Arguments, bindings.Select(b => b.Projection.Item).ToImmutableArray(), bindings.Select(b => b.Type).ToImmutableArray(), lifetime);
+        var dynamic = new DynamicTypeSymbol(principal.Trait, principal.Arguments, bindings.Select(b => b.Projection.Item).ToImmutableArray(), bindings.Select(b => b.Type).ToImmutableArray(),
+            autoTraits.Distinct().OrderBy(t => t.QualifiedName, StringComparer.Ordinal).ToImmutableArray(), lifetime);
         CheckLater(() => CheckObjectType(dynamic, syntax, tree));
         return dynamic;
     }
@@ -2660,7 +2737,7 @@ internal sealed class Binder
             (ProjectionTypeSymbol a, ProjectionTypeSymbol b) => ReferenceEquals(a.Item, b.Item) && Unify(a.SelfType, b.SelfType) && UnifyList(a.TraitArguments, b.TraitArguments),
             (ClosureTypeSymbol a, ClosureTypeSymbol b) => ReferenceEquals(a.Closure, b.Closure) && UnifyList(a.TypeArguments, b.TypeArguments),
             (OpaqueTypeSymbol a, OpaqueTypeSymbol b) => ReferenceEquals(a.Opaque, b.Opaque) && UnifyList(a.TypeArguments, b.TypeArguments),
-            (DynamicTypeSymbol a, DynamicTypeSymbol b) => ReferenceEquals(a.Principal, b.Principal) && a.BoundItems.SequenceEqual(b.BoundItems) && UnifyList(a.Components.ToImmutableArray(), b.Components.ToImmutableArray()),
+            (DynamicTypeSymbol a, DynamicTypeSymbol b) => ReferenceEquals(a.Principal, b.Principal) && a.AutoTraits.SequenceEqual(b.AutoTraits) && a.BoundItems.SequenceEqual(b.BoundItems) && UnifyList(a.Components.ToImmutableArray(), b.Components.ToImmutableArray()),
             _ => false
         };
     }
@@ -3054,9 +3131,16 @@ internal sealed class BodyBinder
             return invalid;
         }
         if (kind == ConversionKind.Identity) return expression;
+        if (kind == ConversionKind.ReferenceToPointer) expression = Borrowed(expression, ((IndirectTypeSymbol)target).IsMutable);
         var converted = new BoundConversionExpression(syntax, target, kind, expression) { ConstantValue = expression.ConstantValue };
         Data.BoundNodes[syntax] = converted;
         return converted;
+    }
+    // A mutable reference in a place stays usable once a raw pointer is made from it
+    private static BoundExpression Borrowed(BoundExpression reference, bool mutable)
+    {
+        if (reference.ValueCategory == ValueCategory.Value || reference.Type.Resolve() is not IndirectTypeSymbol source || source.Kind != TypeKind.Reference || !source.IsMutable) return reference;
+        return AutoRef(new BoundUnaryExpression(reference.Syntax, source.ElementType, SyntaxKind.StarToken, reference, ValueCategory.MutablePlace), mutable);
     }
     private static BoundExpression Reborrow(BoundExpression reference, IndirectTypeSymbol outer, IndirectTypeSymbol inner, bool mutable)
     {
@@ -3627,6 +3711,7 @@ internal sealed class BodyBinder
     {
         BoundExpression operand = Expression(syntax.Expression);
         TypeSymbol type = Normalize(_binder.BindType(syntax.Type, _scope, _tree), syntax);
+        if (type is IndirectTypeSymbol raw && raw.Kind == TypeKind.Pointer) operand = Borrowed(operand, raw.IsMutable);
         bool unsizing = type is IndirectTypeSymbol pointer && pointer.Kind == TypeKind.Pointer && pointer.ElementType is DynamicTypeSymbol;
         if (unsizing && !TypeSystem.Same(operand.Type, type)) return Coerce(operand, type, syntax);
         ConversionKind kind = TypeSystem.Same(operand.Type, type) ? ConversionKind.Identity : type.Kind == TypeKind.Pointer ? ConversionKind.PointerCast : ConversionKind.NumericCast;
@@ -3640,7 +3725,7 @@ internal sealed class BodyBinder
                 source is IndirectTypeSymbol pointer && pointer.Kind == TypeKind.Pointer && (type is IndirectTypeSymbol destinationPointer && destinationPointer.Kind == TypeKind.Pointer && (_binder.IsSized(destinationPointer.ElementType, _environment) || !_binder.IsSized(pointer.ElementType, _environment)) || type.IsInteger && _binder.IsSized(pointer.ElementType, _environment)) ||
                 source.IsInteger && type is IndirectTypeSymbol { Kind: TypeKind.Pointer } fromInteger && _binder.IsSized(fromInteger.ElementType) ||
                 source.Kind == TypeKind.Function && (type.IsInteger || type is IndirectTypeSymbol { Kind: TypeKind.Pointer } fromFunction && _binder.IsSized(fromFunction.ElementType)) ||
-                source is IndirectTypeSymbol { Kind: TypeKind.Reference } reference && type is IndirectTypeSymbol { Kind: TypeKind.Pointer } raw && (reference.IsMutable || !raw.IsMutable) && TypeSystem.Same(reference.ElementType, raw.ElementType);
+                source is IndirectTypeSymbol { Kind: TypeKind.Reference } reference && type is IndirectTypeSymbol { Kind: TypeKind.Pointer } made && (reference.IsMutable || !made.IsMutable) && TypeSystem.Same(reference.ElementType, made.ElementType);
             if (!valid && !source.IsError && !type.IsError) { Error(syntax, $"Invalid cast from '{source}' to '{type}'."); cast.OwnErrors = true; }
         });
         if (type is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer && operand.ConstantValue.Value is BigInteger n)
@@ -3845,7 +3930,9 @@ internal sealed class BodyBinder
         if (source is InferenceTypeSymbol variable && variable.Constraint == InferenceKind.Any) return false;
         if (source is DynamicTypeSymbol from)
         {
-            if (ReferenceEquals(from.Principal, target.Principal) || !_binder.ObjectTraits(from).Any(t => ReferenceEquals(t.Trait, target.Principal))) return false;
+            // An object can give up auto traits without a change to its vtable
+            bool drops = !from.AutoTraits.SequenceEqual(target.AutoTraits) && target.AutoTraits.All(from.AutoTraits.Contains);
+            if (ReferenceEquals(from.Principal, target.Principal) ? !drops : !_binder.ObjectTraits(from).Any(t => ReferenceEquals(t.Trait, target.Principal))) return false;
         }
         else if (!_binder.IsSized(source, _environment)) return false;
         RequireObject(source, target, syntax);
@@ -3854,6 +3941,7 @@ internal sealed class BodyBinder
     private void RequireObject(TypeSymbol source, DynamicTypeSymbol target, SyntaxNode syntax)
     {
         Require(new TraitPredicate(new TraitReference(target.Principal, source, target.Arguments)), syntax);
+        foreach (TraitSymbol trait in target.AutoTraits) Require(new TraitPredicate(new TraitReference(trait, source, [])), syntax);
         TraitReference[] owners = _binder.ObjectTraits(target).ToArray();
         for (int i = 0; i < target.BoundItems.Length; i++)
         {

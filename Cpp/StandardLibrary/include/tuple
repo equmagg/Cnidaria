@@ -1,0 +1,240 @@
+#pragma once
+
+#include <utility>
+
+namespace std
+{
+template<size_t I, class T>
+struct __tuple_leaf
+{
+    [[no_unique_address]] T value;
+
+    constexpr __tuple_leaf() : value() {}
+    template<class U>
+    constexpr __tuple_leaf(in_place_t, U&& value) : value(std::forward<U>(value)) {}
+};
+
+template<class Indices, class... T> struct __tuple_storage;
+template<size_t... I, class... T>
+struct __tuple_storage<index_sequence<I...>, T...> : __tuple_leaf<I, T>...
+{
+    constexpr __tuple_storage() = default;
+    template<class... U>
+    constexpr __tuple_storage(in_place_t, U&&... values) : __tuple_leaf<I, T>(in_place, std::forward<U>(values))... {}
+};
+
+template<size_t I, class T> constexpr T& __get_leaf(__tuple_leaf<I, T>& leaf) noexcept { return leaf.value; }
+template<size_t I, class T> constexpr const T& __get_leaf(const __tuple_leaf<I, T>& leaf) noexcept { return leaf.value; }
+template<size_t I, class T> type_identity<T> __get_leaf_type(const __tuple_leaf<I, T>&);
+
+template<class T> struct __is_tuple : false_type {};
+template<class... T> struct __is_tuple<tuple<T...>> : true_type {};
+template<class T> concept __tuple_like = requires { tuple_size<remove_cvref_t<T>>::value; };
+
+template<class Tuple, class Other, class Indices> constexpr bool __constructs_tuple = false;
+template<class... T, class Other, size_t... I>
+constexpr bool __constructs_tuple<tuple<T...>, Other, index_sequence<I...>> = (is_constructible_v<T, decltype(std::get<I>(declval<Other>()))> && ...);
+template<class Tuple, class Other, class Indices> constexpr bool __converts_to_tuple = false;
+template<class... T, class Other, size_t... I>
+constexpr bool __converts_to_tuple<tuple<T...>, Other, index_sequence<I...>> = (is_convertible_v<decltype(std::get<I>(declval<Other>())), T> && ...);
+
+// Whether a tuple of one element takes the whole other tuple as the value of that element
+template<class Other, class... T> constexpr bool __takes_whole = false;
+template<class Other, class T> constexpr bool __takes_whole<Other, T> =
+    is_convertible_v<Other, T> || is_constructible_v<T, Other> || (__is_tuple<remove_cvref_t<Other>>::value && is_same_v<remove_cvref_t<Other>, tuple<T>>);
+
+template<class... T>
+class tuple : public __tuple_storage<index_sequence_for<T...>, T...>
+{
+    using Indices = index_sequence_for<T...>;
+    using Storage = __tuple_storage<Indices, T...>;
+
+    template<class Other, size_t... I>
+    constexpr tuple(in_place_t, Other&& other, index_sequence<I...>) : Storage(in_place, std::get<I>(std::forward<Other>(other))...) {}
+
+    template<class Other, size_t... I>
+    constexpr void assign(Other&& other, index_sequence<I...>) { ((std::get<I>(*this) = std::get<I>(std::forward<Other>(other))), ...); }
+
+    template<class... U>
+    static consteval bool takes()
+    {
+        if constexpr (sizeof...(U) != sizeof...(T) || sizeof...(T) == 0)
+            return false;
+        else if constexpr (sizeof...(T) == 1)
+            return (!is_same_v<remove_cvref_t<U>, tuple> && ...) && (is_constructible_v<T, U> && ...);
+        else
+            return (is_constructible_v<T, U> && ...);
+    }
+
+    template<class... U>
+    static consteval bool converts()
+    {
+        return (is_convertible_v<U, T> && ...);
+    }
+
+    template<class Other>
+    static consteval bool takes_tuple()
+    {
+        if constexpr (!__tuple_like<Other> || is_same_v<remove_cvref_t<Other>, tuple>)
+            return false;
+        else if constexpr (tuple_size_v<remove_cvref_t<Other>> != sizeof...(T) || __takes_whole<Other, T...>)
+            return false;
+        else
+            return __constructs_tuple<tuple, Other, Indices>;
+    }
+
+public:
+    constexpr explicit(!(is_convertible_v<const T&, T> && ...)) tuple() requires (is_default_constructible_v<T> && ...) : Storage() {}
+    constexpr explicit(!(is_convertible_v<const T&, T> && ...)) tuple(const T&... values) requires (sizeof...(T) != 0 && (is_copy_constructible_v<T> && ...))
+        : Storage(in_place, values...) {}
+    template<class... U> requires (takes<U...>())
+    constexpr explicit(!converts<U...>()) tuple(U&&... values) : Storage(in_place, std::forward<U>(values)...) {}
+    template<class Other> requires (takes_tuple<Other>())
+    constexpr explicit(!__converts_to_tuple<tuple, Other, Indices>) tuple(Other&& other) : tuple(in_place, std::forward<Other>(other), Indices()) {}
+
+    tuple(const tuple&) = default;
+    tuple(tuple&&) = default;
+
+    constexpr tuple& operator=(const tuple& other) requires (is_copy_assignable_v<T> && ...)
+    {
+        assign(other, Indices());
+        return *this;
+    }
+
+    constexpr tuple& operator=(tuple&& other) noexcept((is_nothrow_move_assignable_v<T> && ...)) requires (is_move_assignable_v<T> && ...)
+    {
+        assign(std::move(other), Indices());
+        return *this;
+    }
+
+    template<class Other> requires (__tuple_like<Other> && !is_same_v<remove_cvref_t<Other>, tuple>)
+    constexpr tuple& operator=(Other&& other)
+    {
+        static_assert(tuple_size_v<remove_cvref_t<Other>> == sizeof...(T));
+        assign(std::forward<Other>(other), Indices());
+        return *this;
+    }
+
+    constexpr void swap(tuple& other) noexcept((is_nothrow_swappable_v<T> && ...))
+    {
+        [&]<size_t... I>(index_sequence<I...>)
+        {
+            using std::swap;
+            (swap(std::get<I>(*this), std::get<I>(other)), ...);
+        }(Indices());
+    }
+};
+
+template<class... T> tuple(T...) -> tuple<T...>;
+template<class T, class U> tuple(pair<T, U>) -> tuple<T, U>;
+
+template<class... T> struct tuple_size<tuple<T...>> : integral_constant<size_t, sizeof...(T)> {};
+template<size_t I, class... T> struct tuple_element<I, tuple<T...>>
+{
+    static_assert(I < sizeof...(T), "The tuple has no such element.");
+    using type = typename decltype(std::__get_leaf_type<I>(declval<const tuple<T...>&>()))::type;
+};
+
+template<size_t I, class... T> constexpr tuple_element_t<I, tuple<T...>>& get(tuple<T...>& value) noexcept { return std::__get_leaf<I>(value); }
+template<size_t I, class... T> constexpr const tuple_element_t<I, tuple<T...>>& get(const tuple<T...>& value) noexcept { return std::__get_leaf<I>(value); }
+template<size_t I, class... T> constexpr tuple_element_t<I, tuple<T...>>&& get(tuple<T...>&& value) noexcept
+{
+    return static_cast<tuple_element_t<I, tuple<T...>>&&>(std::__get_leaf<I>(value));
+}
+template<size_t I, class... T> constexpr const tuple_element_t<I, tuple<T...>>&& get(const tuple<T...>&& value) noexcept
+{
+    return static_cast<const tuple_element_t<I, tuple<T...>>&&>(std::__get_leaf<I>(value));
+}
+
+template<class T, class... U>
+consteval size_t __find_type()
+{
+    static_assert((size_t(is_same_v<T, U>) + ... + 0) == 1, "The type has to occur exactly once.");
+    size_t index = 0;
+    (void)((is_same_v<T, U> || (++index, false)) || ...);
+    return index;
+}
+
+template<class T, class... U> constexpr T& get(tuple<U...>& value) noexcept { return std::get<__find_type<T, U...>()>(value); }
+template<class T, class... U> constexpr const T& get(const tuple<U...>& value) noexcept { return std::get<__find_type<T, U...>()>(value); }
+template<class T, class... U> constexpr T&& get(tuple<U...>&& value) noexcept { return std::get<__find_type<T, U...>()>(std::move(value)); }
+
+template<class... T, class... U> requires (sizeof...(T) == sizeof...(U))
+constexpr bool operator==(const tuple<T...>& left, const tuple<U...>& right)
+{
+    return [&]<size_t... I>(index_sequence<I...>) { return (bool(std::get<I>(left) == std::get<I>(right)) && ...); }(index_sequence_for<T...>());
+}
+
+template<class... T, class... U> requires (sizeof...(T) == sizeof...(U))
+constexpr common_comparison_category_t<__synth_three_way_result<T, U>...> operator<=>(const tuple<T...>& left, const tuple<U...>& right)
+{
+    common_comparison_category_t<__synth_three_way_result<T, U>...> order = strong_ordering::equal;
+    [&]<size_t... I>(index_sequence<I...>)
+    {
+        (void)(((order = __synth_three_way::compare(std::get<I>(left), std::get<I>(right))) == 0) && ...);
+    }(index_sequence_for<T...>());
+    return order;
+}
+
+template<class... T> requires (is_swappable_v<T> && ...)
+constexpr void swap(tuple<T...>& left, tuple<T...>& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
+
+template<class... T> constexpr tuple<__unwrap_decay_t<T>...> make_tuple(T&&... values) { return tuple<__unwrap_decay_t<T>...>(std::forward<T>(values)...); }
+template<class... T> constexpr tuple<T&&...> forward_as_tuple(T&&... values) noexcept { return tuple<T&&...>(std::forward<T>(values)...); }
+template<class... T> constexpr tuple<T&...> tie(T&... values) noexcept { return tuple<T&...>(values...); }
+
+struct __ignore
+{
+    template<class T> constexpr const __ignore& operator=(const T&) const noexcept { return *this; }
+};
+inline constexpr __ignore ignore{};
+
+template<class F, class Tuple>
+constexpr decltype(auto) apply(F&& function, Tuple&& arguments)
+{
+    return [&]<size_t... I>(index_sequence<I...>) -> decltype(auto)
+    {
+        return std::invoke(std::forward<F>(function), std::get<I>(std::forward<Tuple>(arguments))...);
+    }(make_index_sequence<tuple_size_v<remove_reference_t<Tuple>>>());
+}
+
+template<class T, class Tuple>
+constexpr T make_from_tuple(Tuple&& arguments)
+{
+    return [&]<size_t... I>(index_sequence<I...>)
+    {
+        return T(std::get<I>(std::forward<Tuple>(arguments))...);
+    }(make_index_sequence<tuple_size_v<remove_reference_t<Tuple>>>());
+}
+
+template<class Tuple, size_t... I>
+constexpr auto __copy_types(index_sequence<I...>) -> type_identity<tuple<tuple_element_t<I, remove_cvref_t<Tuple>>...>>;
+template<class... T> struct __concatenate;
+template<> struct __concatenate<> { using type = tuple<>; };
+template<class... T> struct __concatenate<tuple<T...>> { using type = tuple<T...>; };
+template<class... T, class... U, class... Rest> struct __concatenate<tuple<T...>, tuple<U...>, Rest...> : __concatenate<tuple<T..., U...>, Rest...> {};
+
+template<class Result, class... Done>
+constexpr Result __tuple_cat(tuple<Done...>&& done)
+{
+    return std::apply([](auto&&... values) { return Result(std::forward<decltype(values)>(values)...); }, std::move(done));
+}
+
+template<class Result, class... Done, class Tuple, class... Rest>
+constexpr Result __tuple_cat(tuple<Done...>&& done, Tuple&& next, Rest&&... rest)
+{
+    return [&]<size_t... I, size_t... J>(index_sequence<I...>, index_sequence<J...>)
+    {
+        return std::__tuple_cat<Result>(
+            std::forward_as_tuple(std::get<I>(std::move(done))..., std::get<J>(std::forward<Tuple>(next))...),
+            std::forward<Rest>(rest)...);
+    }(index_sequence_for<Done...>(), make_index_sequence<tuple_size_v<remove_reference_t<Tuple>>>());
+}
+
+template<class... Tuples>
+constexpr auto tuple_cat(Tuples&&... tuples)
+{
+    using Result = typename __concatenate<typename decltype(std::__copy_types<Tuples>(make_index_sequence<tuple_size_v<remove_cvref_t<Tuples>>>()))::type...>::type;
+    return std::__tuple_cat<Result>(tuple<>(), std::forward<Tuples>(tuples)...);
+}
+}

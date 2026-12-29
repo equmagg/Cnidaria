@@ -39,6 +39,7 @@ pub trait Iterator {
         self.next()
     }
 
+    #[track_caller]
     fn step_by(self, step: usize) -> StepBy<Self>
     where
         Self: Sized,

@@ -1876,7 +1876,8 @@ public sealed class LambdaExpressionSyntax(
     SyntaxToken? arrowToken,
     TypeIdSyntax? returnType,
     RequiresClauseSyntax? requiresClause,
-    CompoundStatementSyntax body) : ExpressionSyntax
+    CompoundStatementSyntax body,
+    ImmutableArray<string> bodyNames) : ExpressionSyntax
 {
     public override SyntaxKind Kind => SyntaxKind.LambdaExpression;
 
@@ -1895,6 +1896,9 @@ public sealed class LambdaExpressionSyntax(
     public TypeIdSyntax? ReturnType { get; } = returnType;
     public RequiresClauseSyntax? RequiresClause { get; } = requiresClause;
     public CompoundStatementSyntax Body { get; } = body;
+
+    ///<summary>Gets every identifier in the body once, and 'this' if it occurs</summary>
+    public ImmutableArray<string> BodyNames { get; } = bodyNames;
 }
 
 ///<summary>Represents one captured entity, 'this' included</summary>

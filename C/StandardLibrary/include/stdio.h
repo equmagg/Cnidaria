@@ -95,10 +95,13 @@ int remove(const char* path);
 int rename(const char* from, const char* to);
 void perror(const char* text);
 
-#endif
+#else
 
-#if defined(__linux__)
-void shutdown(void);
+int getchar(void);
+
+// Reads from the host for stream 0 or writes to it for 1 and 2, giving the bytes moved. A program can define its own
+long __host_io(int stream, void* data, size_t size);
+
 #endif
 
 #if defined(__cplusplus)

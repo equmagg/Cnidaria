@@ -1,0 +1,24 @@
+#pragma once
+
+#include <type_traits>
+
+namespace std
+{
+using ::max_align_t;
+
+enum class byte : unsigned char {};
+
+template<class T> requires is_integral_v<T> constexpr byte operator<<(byte value, T count) noexcept { return byte(static_cast<unsigned char>(static_cast<unsigned>(value) << count)); }
+template<class T> requires is_integral_v<T> constexpr byte operator>>(byte value, T count) noexcept { return byte(static_cast<unsigned char>(static_cast<unsigned>(value) >> count)); }
+template<class T> requires is_integral_v<T> constexpr byte& operator<<=(byte& value, T count) noexcept { return value = value << count; }
+template<class T> requires is_integral_v<T> constexpr byte& operator>>=(byte& value, T count) noexcept { return value = value >> count; }
+template<class T> requires is_integral_v<T> constexpr T to_integer(byte value) noexcept { return T(value); }
+
+constexpr byte operator|(byte left, byte right) noexcept { return byte(static_cast<unsigned char>(static_cast<unsigned>(left) | static_cast<unsigned>(right))); }
+constexpr byte operator&(byte left, byte right) noexcept { return byte(static_cast<unsigned char>(static_cast<unsigned>(left) & static_cast<unsigned>(right))); }
+constexpr byte operator^(byte left, byte right) noexcept { return byte(static_cast<unsigned char>(static_cast<unsigned>(left) ^ static_cast<unsigned>(right))); }
+constexpr byte operator~(byte value) noexcept { return byte(static_cast<unsigned char>(~static_cast<unsigned>(value))); }
+constexpr byte& operator|=(byte& left, byte right) noexcept { return left = left | right; }
+constexpr byte& operator&=(byte& left, byte right) noexcept { return left = left & right; }
+constexpr byte& operator^=(byte& left, byte right) noexcept { return left = left ^ right; }
+}

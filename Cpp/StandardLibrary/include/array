@@ -1,0 +1,97 @@
+#pragma once
+
+#include <__algorithm_base>
+#include <utility>
+
+namespace std
+{
+// Without elements there is still something to initialize with braces
+template<class T, size_t N>
+struct __array_items { using type = T[N]; };
+template<class T>
+struct __array_items<T, 0> { struct type { constexpr operator T*() const noexcept { return nullptr; } }; };
+
+template<class T, size_t N>
+struct array
+{
+    using value_type = T;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T&;
+    using const_reference = const T&;
+    using pointer = T*;
+    using const_pointer = const T*;
+    using iterator = T*;
+    using const_iterator = const T*;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    constexpr void fill(const T& value) { std::fill(begin(), end(), value); }
+    constexpr void swap(array& other) noexcept(is_nothrow_swappable_v<T>) { std::swap_ranges(begin(), end(), other.begin()); }
+
+    constexpr T* begin() noexcept { return data(); }
+    constexpr const T* begin() const noexcept { return data(); }
+    constexpr T* end() noexcept { return data() + N; }
+    constexpr const T* end() const noexcept { return data() + N; }
+    constexpr const T* cbegin() const noexcept { return begin(); }
+    constexpr const T* cend() const noexcept { return end(); }
+    constexpr reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    constexpr reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    constexpr const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+    constexpr const_reverse_iterator crend() const noexcept { return rend(); }
+
+    constexpr size_t size() const noexcept { return N; }
+    constexpr size_t max_size() const noexcept { return N; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return N == 0; }
+    constexpr T* data() noexcept { return _items; }
+    constexpr const T* data() const noexcept { return _items; }
+    constexpr T& operator[](size_t index) { return data()[index]; }
+    constexpr const T& operator[](size_t index) const { return data()[index]; }
+    constexpr T& at(size_t index)
+    {
+        if (index >= N)
+            __throw_out_of_range("array::at");
+        return data()[index];
+    }
+    constexpr const T& at(size_t index) const
+    {
+        if (index >= N)
+            __throw_out_of_range("array::at");
+        return data()[index];
+    }
+    constexpr T& front() { return data()[0]; }
+    constexpr const T& front() const { return data()[0]; }
+    constexpr T& back() { return data()[N - 1]; }
+    constexpr const T& back() const { return data()[N - 1]; }
+
+    typename __array_items<T, N>::type _items;
+};
+
+template<class T, class... U> array(T, U...) -> array<T, 1 + sizeof...(U)>;
+
+template<class T, size_t N> constexpr bool operator==(const array<T, N>& left, const array<T, N>& right) { return std::equal(left.begin(), left.end(), right.begin()); }
+template<class T, size_t N> constexpr __synth_three_way_result<T> operator<=>(const array<T, N>& left, const array<T, N>& right)
+{
+    return std::lexicographical_compare_three_way(left.begin(), left.end(), right.begin(), right.end(), __synth_three_way());
+}
+template<class T, size_t N> constexpr void swap(array<T, N>& left, array<T, N>& right) noexcept(is_nothrow_swappable_v<T>) { left.swap(right); }
+
+template<class T, size_t N> struct tuple_size<array<T, N>> : integral_constant<size_t, N> {};
+template<size_t I, class T, size_t N> struct tuple_element<I, array<T, N>> { using type = T; };
+template<size_t I, class T, size_t N> constexpr T& get(array<T, N>& items) noexcept { return items[I]; }
+template<size_t I, class T, size_t N> constexpr const T& get(const array<T, N>& items) noexcept { return items[I]; }
+template<size_t I, class T, size_t N> constexpr T&& get(array<T, N>&& items) noexcept { return std::move(items[I]); }
+
+template<class T, size_t N>
+constexpr array<remove_cv_t<T>, N> to_array(T (&items)[N])
+{
+    return [&]<size_t... I>(index_sequence<I...>) { return array<remove_cv_t<T>, N>{{items[I]...}}; }(make_index_sequence<N>());
+}
+template<class T, size_t N>
+constexpr array<remove_cv_t<T>, N> to_array(T (&&items)[N])
+{
+    return [&]<size_t... I>(index_sequence<I...>) { return array<remove_cv_t<T>, N>{{std::move(items[I])...}}; }(make_index_sequence<N>());
+}
+}

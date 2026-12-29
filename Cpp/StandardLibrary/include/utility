@@ -1,0 +1,219 @@
+#pragma once
+
+#include <__move>
+#include <compare>
+#include <initializer_list>
+
+namespace std
+{
+// Sequences of numbers
+template<class T, T... I>
+struct integer_sequence
+{
+    using value_type = T;
+    static constexpr size_t size() noexcept { return sizeof...(I); }
+};
+template<size_t... I> using index_sequence = integer_sequence<size_t, I...>;
+
+template<class Sequence, size_t Rest> struct __extend_sequence;
+template<class T, T... I> struct __extend_sequence<integer_sequence<T, I...>, 0> { using type = integer_sequence<T, I..., (T(sizeof...(I)) + I)...>; };
+template<class T, T... I> struct __extend_sequence<integer_sequence<T, I...>, 1> { using type = integer_sequence<T, I..., (T(sizeof...(I)) + I)..., T(2 * sizeof...(I))>; };
+
+template<class T, size_t N> struct __make_sequence : __extend_sequence<typename __make_sequence<T, N / 2>::type, N % 2> {};
+template<class T> struct __make_sequence<T, 0> { using type = integer_sequence<T>; };
+
+template<class T, T N> using make_integer_sequence = typename __make_sequence<T, size_t(N)>::type;
+template<size_t N> using make_index_sequence = make_integer_sequence<size_t, N>;
+template<class... T> using index_sequence_for = make_index_sequence<sizeof...(T)>;
+
+// Comparisons that do not turn negative numbers into large ones
+template<class T, class U>
+constexpr bool cmp_equal(T left, U right) noexcept
+{
+    if constexpr (is_signed_v<T> == is_signed_v<U>)
+        return left == right;
+    else if constexpr (is_signed_v<T>)
+        return left >= 0 && make_unsigned_t<T>(left) == right;
+    else
+        return right >= 0 && left == make_unsigned_t<U>(right);
+}
+
+template<class T, class U>
+constexpr bool cmp_less(T left, U right) noexcept
+{
+    if constexpr (is_signed_v<T> == is_signed_v<U>)
+        return left < right;
+    else if constexpr (is_signed_v<T>)
+        return left < 0 || make_unsigned_t<T>(left) < right;
+    else
+        return right >= 0 && left < make_unsigned_t<U>(right);
+}
+
+template<class T, class U> constexpr bool cmp_not_equal(T left, U right) noexcept { return !std::cmp_equal(left, right); }
+template<class T, class U> constexpr bool cmp_greater(T left, U right) noexcept { return std::cmp_less(right, left); }
+template<class T, class U> constexpr bool cmp_less_equal(T left, U right) noexcept { return !std::cmp_less(right, left); }
+template<class T, class U> constexpr bool cmp_greater_equal(T left, U right) noexcept { return !std::cmp_less(left, right); }
+
+template<class R, class T>
+constexpr bool in_range(T value) noexcept
+{
+    return std::cmp_equal(static_cast<R>(value), value);
+}
+
+template<class T>
+[[nodiscard]] constexpr underlying_type_t<T> to_underlying(T value) noexcept { return static_cast<underlying_type_t<T>>(value); }
+
+// The tuple protocol
+template<class T> struct tuple_size;
+template<class T> requires requires { tuple_size<T>::value; } struct tuple_size<const T> : integral_constant<size_t, tuple_size<T>::value> {};
+template<class T> constexpr size_t tuple_size_v = tuple_size<T>::value;
+template<size_t I, class T> struct tuple_element;
+template<size_t I, class T> struct tuple_element<I, const T> { using type = const typename tuple_element<I, T>::type; };
+template<size_t I, class T> using tuple_element_t = typename tuple_element<I, T>::type;
+
+template<class...> class tuple;
+template<size_t I, class... T> constexpr tuple_element_t<I, tuple<T...>>& get(tuple<T...>& value) noexcept;
+template<size_t I, class... T> constexpr const tuple_element_t<I, tuple<T...>>& get(const tuple<T...>& value) noexcept;
+template<size_t I, class... T> constexpr tuple_element_t<I, tuple<T...>>&& get(tuple<T...>&& value) noexcept;
+template<size_t I, class... T> constexpr const tuple_element_t<I, tuple<T...>>&& get(const tuple<T...>&& value) noexcept;
+
+template<class T, class U>
+struct pair
+{
+    using first_type = T;
+    using second_type = U;
+
+    T first;
+    U second;
+
+    constexpr explicit(!is_convertible_v<const T&, T> || !is_convertible_v<const U&, U>) pair() requires (is_default_constructible_v<T> && is_default_constructible_v<U>)
+        : first(), second() {}
+    constexpr explicit(!is_convertible_v<const T&, T> || !is_convertible_v<const U&, U>) pair(const T& first, const U& second)
+        requires (is_copy_constructible_v<T> && is_copy_constructible_v<U>)
+        : first(first), second(second) {}
+    template<class T2 = T, class U2 = U> requires (is_constructible_v<T, T2> && is_constructible_v<U, U2>)
+    constexpr explicit(!is_convertible_v<T2, T> || !is_convertible_v<U2, U>) pair(T2&& first, U2&& second)
+        : first(std::forward<T2>(first)), second(std::forward<U2>(second)) {}
+    template<class T2, class U2> requires (is_constructible_v<T, T2&> && is_constructible_v<U, U2&>)
+    constexpr explicit(!is_convertible_v<T2&, T> || !is_convertible_v<U2&, U>) pair(pair<T2, U2>& other)
+        : first(other.first), second(other.second) {}
+    template<class T2, class U2> requires (is_constructible_v<T, const T2&> && is_constructible_v<U, const U2&>)
+    constexpr explicit(!is_convertible_v<const T2&, T> || !is_convertible_v<const U2&, U>) pair(const pair<T2, U2>& other)
+        : first(other.first), second(other.second) {}
+    template<class T2, class U2> requires (is_constructible_v<T, T2> && is_constructible_v<U, U2>)
+    constexpr explicit(!is_convertible_v<T2, T> || !is_convertible_v<U2, U>) pair(pair<T2, U2>&& other)
+        : first(std::forward<T2>(other.first)), second(std::forward<U2>(other.second)) {}
+    template<class... Args1, class... Args2>
+    constexpr pair(piecewise_construct_t, tuple<Args1...> first, tuple<Args2...> second)
+        : pair(first, second, index_sequence_for<Args1...>(), index_sequence_for<Args2...>()) {}
+
+    pair(const pair&) = default;
+    pair(pair&&) = default;
+
+    constexpr pair& operator=(const pair& other) requires (is_copy_assignable_v<T> && is_copy_assignable_v<U>)
+    {
+        first = other.first;
+        second = other.second;
+        return *this;
+    }
+
+    constexpr pair& operator=(pair&& other) noexcept(is_nothrow_move_assignable_v<T> && is_nothrow_move_assignable_v<U>)
+        requires (is_move_assignable_v<T> && is_move_assignable_v<U>)
+    {
+        first = std::forward<T>(other.first);
+        second = std::forward<U>(other.second);
+        return *this;
+    }
+
+    template<class T2, class U2> requires (is_assignable_v<T&, const T2&> && is_assignable_v<U&, const U2&>)
+    constexpr pair& operator=(const pair<T2, U2>& other)
+    {
+        first = other.first;
+        second = other.second;
+        return *this;
+    }
+
+    template<class T2, class U2> requires (is_assignable_v<T&, T2> && is_assignable_v<U&, U2>)
+    constexpr pair& operator=(pair<T2, U2>&& other)
+    {
+        first = std::forward<T2>(other.first);
+        second = std::forward<U2>(other.second);
+        return *this;
+    }
+
+    constexpr void swap(pair& other) noexcept(is_nothrow_swappable_v<T> && is_nothrow_swappable_v<U>)
+    {
+        using std::swap;
+        swap(first, other.first);
+        swap(second, other.second);
+    }
+
+private:
+    template<class... Args1, class... Args2, size_t... I1, size_t... I2>
+    constexpr pair(tuple<Args1...>& first, tuple<Args2...>& second, index_sequence<I1...>, index_sequence<I2...>)
+        : first(std::forward<Args1>(std::get<I1>(first))...), second(std::forward<Args2>(std::get<I2>(second))...) {}
+};
+
+template<class T, class U> pair(T, U) -> pair<T, U>;
+
+template<class T, class U>
+constexpr pair<__unwrap_decay_t<T>, __unwrap_decay_t<U>> make_pair(T&& first, U&& second)
+{
+    return pair<__unwrap_decay_t<T>, __unwrap_decay_t<U>>(std::forward<T>(first), std::forward<U>(second));
+}
+
+template<class T, class U, class T2, class U2>
+constexpr bool operator==(const pair<T, U>& left, const pair<T2, U2>& right) { return left.first == right.first && left.second == right.second; }
+
+template<class T, class U, class T2, class U2>
+constexpr common_comparison_category_t<__synth_three_way_result<T, T2>, __synth_three_way_result<U, U2>> operator<=>(const pair<T, U>& left, const pair<T2, U2>& right)
+{
+    if (auto order = __synth_three_way::compare(left.first, right.first); order != 0)
+        return order;
+    return __synth_three_way::compare(left.second, right.second);
+}
+
+template<class T, class U> requires (is_swappable_v<T> && is_swappable_v<U>)
+constexpr void swap(pair<T, U>& left, pair<T, U>& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
+
+template<class T, class U> struct tuple_size<pair<T, U>> : integral_constant<size_t, 2> {};
+template<class T, class U> struct tuple_element<0, pair<T, U>> { using type = T; };
+template<class T, class U> struct tuple_element<1, pair<T, U>> { using type = U; };
+
+template<size_t I, class T, class U>
+constexpr tuple_element_t<I, pair<T, U>>& get(pair<T, U>& value) noexcept
+{
+    if constexpr (I == 0)
+        return value.first;
+    else
+        return value.second;
+}
+
+template<size_t I, class T, class U>
+constexpr const tuple_element_t<I, pair<T, U>>& get(const pair<T, U>& value) noexcept
+{
+    if constexpr (I == 0)
+        return value.first;
+    else
+        return value.second;
+}
+
+template<size_t I, class T, class U>
+constexpr tuple_element_t<I, pair<T, U>>&& get(pair<T, U>&& value) noexcept
+{
+    return static_cast<tuple_element_t<I, pair<T, U>>&&>(std::get<I>(value));
+}
+
+template<size_t I, class T, class U>
+constexpr const tuple_element_t<I, pair<T, U>>&& get(const pair<T, U>&& value) noexcept
+{
+    return static_cast<const tuple_element_t<I, pair<T, U>>&&>(std::get<I>(value));
+}
+
+template<class T, class U> constexpr T& get(pair<T, U>& value) noexcept { return value.first; }
+template<class T, class U> constexpr const T& get(const pair<T, U>& value) noexcept { return value.first; }
+template<class T, class U> constexpr T&& get(pair<T, U>&& value) noexcept { return std::forward<T>(value.first); }
+template<class T, class U> constexpr T& get(pair<U, T>& value) noexcept { return value.second; }
+template<class T, class U> constexpr const T& get(const pair<U, T>& value) noexcept { return value.second; }
+template<class T, class U> constexpr T&& get(pair<U, T>&& value) noexcept { return std::forward<T>(value.second); }
+}

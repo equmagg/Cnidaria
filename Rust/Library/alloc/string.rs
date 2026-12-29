@@ -122,12 +122,14 @@ impl String {
         self.vec.clear();
     }
 
+    #[track_caller]
     pub fn insert(&mut self, index: usize, ch: char) {
         let mut buffer = [0; 4];
         let encoded = ch.encode_utf8(&mut buffer);
         self.insert_str(index, encoded);
     }
 
+    #[track_caller]
     pub fn insert_str(&mut self, index: usize, string: &str) {
         assert!(self.as_str().is_char_boundary(index), "insertion index does not lie on a char boundary");
         let tail = self.vec.split_off(index);
@@ -135,6 +137,7 @@ impl String {
         self.vec.extend_from_slice(tail.as_slice());
     }
 
+    #[track_caller]
     pub fn remove(&mut self, index: usize) -> char {
         let Some(ch) = self.as_str()[index..].chars().next() else {
             panic!("cannot remove a char from the end of a string")

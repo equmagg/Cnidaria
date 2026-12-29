@@ -1,0 +1,1030 @@
+#pragma once
+
+#include <__algorithm_base>
+#include <__functional_base>
+#include <__memory_base>
+#include <utility>
+
+namespace std
+{
+template<class T> [[nodiscard]] constexpr pair<const T&, const T&> minmax(const T& left, const T& right)
+{
+    return right < left ? pair<const T&, const T&>(right, left) : pair<const T&, const T&>(left, right);
+}
+template<class T, class Less> [[nodiscard]] constexpr pair<const T&, const T&> minmax(const T& left, const T& right, Less less)
+{
+    return less(right, left) ? pair<const T&, const T&>(right, left) : pair<const T&, const T&>(left, right);
+}
+
+template<class It, class Less = less<>>
+constexpr It min_element(It first, It last, Less less = {})
+{
+    It result = first;
+    if (first == last)
+        return result;
+    while (++first != last)
+    {
+        if (less(*first, *result))
+            result = first;
+    }
+
+    return result;
+}
+
+template<class It, class Less = less<>>
+constexpr It max_element(It first, It last, Less less = {})
+{
+    It result = first;
+    if (first == last)
+        return result;
+    while (++first != last)
+    {
+        if (less(*result, *first))
+            result = first;
+    }
+
+    return result;
+}
+
+template<class It, class Less = less<>>
+constexpr pair<It, It> minmax_element(It first, It last, Less less = {})
+{
+    pair<It, It> result(first, first);
+    if (first == last)
+        return result;
+    while (++first != last)
+    {
+        if (less(*first, *result.first))
+            result.first = first;
+        else if (!less(*first, *result.second))
+            result.second = first;
+    }
+
+    return result;
+}
+
+template<class T, class Less = less<>> [[nodiscard]] constexpr T min(initializer_list<T> list, Less less = {}) { return *std::min_element(list.begin(), list.end(), less); }
+template<class T, class Less = less<>> [[nodiscard]] constexpr T max(initializer_list<T> list, Less less = {}) { return *std::max_element(list.begin(), list.end(), less); }
+template<class T, class Less = less<>> [[nodiscard]] constexpr pair<T, T> minmax(initializer_list<T> list, Less less = {})
+{
+    pair<const T*, const T*> result = std::minmax_element(list.begin(), list.end(), less);
+    return pair<T, T>(*result.first, *result.second);
+}
+
+template<class T> [[nodiscard]] constexpr const T& clamp(const T& value, const T& low, const T& high) { return value < low ? low : high < value ? high : value; }
+template<class T, class Less> [[nodiscard]] constexpr const T& clamp(const T& value, const T& low, const T& high, Less less) { return less(value, low) ? low : less(high, value) ? high : value; }
+
+// Searches
+template<class It, class Predicate> constexpr It find_if_not(It first, It last, Predicate predicate)
+{
+    while (first != last && predicate(*first))
+        ++first;
+    return first;
+}
+template<class It, class Predicate> constexpr bool all_of(It first, It last, Predicate predicate) { return std::find_if_not(first, last, predicate) == last; }
+template<class It, class Predicate> constexpr bool any_of(It first, It last, Predicate predicate) { return std::find_if(first, last, predicate) != last; }
+template<class It, class Predicate> constexpr bool none_of(It first, It last, Predicate predicate) { return std::find_if(first, last, predicate) == last; }
+
+template<class It, class F>
+constexpr F for_each(It first, It last, F function)
+{
+    for (; first != last; ++first)
+        function(*first);
+    return function;
+}
+
+template<class It, class Size, class F>
+constexpr It for_each_n(It first, Size count, F function)
+{
+    for (; count > 0; --count, (void)++first)
+        function(*first);
+    return first;
+}
+
+template<class It, class T>
+constexpr typename iterator_traits<It>::difference_type count(It first, It last, const T& value)
+{
+    typename iterator_traits<It>::difference_type result = 0;
+    for (; first != last; ++first)
+        result += *first == value ? 1 : 0;
+    return result;
+}
+
+template<class It, class Predicate>
+constexpr typename iterator_traits<It>::difference_type count_if(It first, It last, Predicate predicate)
+{
+    typename iterator_traits<It>::difference_type result = 0;
+    for (; first != last; ++first)
+        result += predicate(*first) ? 1 : 0;
+    return result;
+}
+
+template<class It, class Other, class Equal = equal_to<>>
+constexpr It find_first_of(It first, It last, Other other, Other other_last, Equal equal = {})
+{
+    return std::find_if(first, last, [&](const auto& item) { return std::any_of(other, other_last, [&](const auto& candidate) { return equal(item, candidate); }); });
+}
+
+template<class It, class Equal = equal_to<>>
+constexpr It adjacent_find(It first, It last, Equal equal = {})
+{
+    if (first == last)
+        return last;
+    for (It next = first; ++next != last; first = next)
+    {
+        if (equal(*first, *next))
+            return first;
+    }
+
+    return last;
+}
+
+template<class It, class Other, class Equal> requires (!is_same_v<Equal, Other>)
+constexpr pair<It, Other> mismatch(It first, It last, Other other, Equal equal)
+{
+    for (; first != last && equal(*first, *other); ++first)
+        ++other;
+    return pair<It, Other>(first, other);
+}
+template<class It, class Other> constexpr pair<It, Other> mismatch(It first, It last, Other other) { return std::mismatch(first, last, other, equal_to<>()); }
+
+template<class It, class Other, class Equal = equal_to<>>
+constexpr pair<It, Other> mismatch(It first, It last, Other other, Other other_last, Equal equal = {})
+{
+    for (; first != last && other != other_last && equal(*first, *other); ++first)
+        ++other;
+    return pair<It, Other>(first, other);
+}
+
+template<class It, class Other, class Equal = equal_to<>>
+constexpr It search(It first, It last, Other other, Other other_last, Equal equal = {})
+{
+    for (;; ++first)
+    {
+        It current = first;
+        for (Other item = other;; ++current, (void)++item)
+        {
+            if (item == other_last)
+                return first;
+            if (current == last)
+                return last;
+            if (!equal(*current, *item))
+                break;
+        }
+    }
+}
+
+template<class It, class Size, class T, class Equal = equal_to<>>
+constexpr It search_n(It first, It last, Size count, const T& value, Equal equal = {})
+{
+    if (count <= 0)
+        return first;
+    for (; first != last; ++first)
+    {
+        It start = first;
+        for (Size found = 0; first != last && equal(*first, value); ++first)
+        {
+            if (++found == count)
+                return start;
+        }
+
+        if (first == last)
+            break;
+    }
+
+    return last;
+}
+
+template<class It, class Other, class Equal = equal_to<>>
+constexpr It find_end(It first, It last, Other other, Other other_last, Equal equal = {})
+{
+    if (other == other_last)
+        return last;
+    It result = last;
+    for (It current = std::search(first, last, other, other_last, equal); current != last; current = std::search(++current, last, other, other_last, equal))
+        result = current;
+    return result;
+}
+
+template<class It, class Other, class Equal = equal_to<>>
+constexpr bool is_permutation(It first, It last, Other other, Other other_last, Equal equal = {})
+{
+    if (std::distance(first, last) != std::distance(other, other_last))
+        return false;
+    for (It current = first; current != last; ++current)
+    {
+        const auto matches = [&](const auto& item) { return equal(*current, item); };
+        if (std::find_if(first, current, matches) == current && std::count_if(current, last, matches) != std::count_if(other, other_last, matches))
+            return false;
+    }
+
+    return true;
+}
+template<class It, class Other> constexpr bool is_permutation(It first, It last, Other other) { return std::is_permutation(first, last, other, std::next(other, std::distance(first, last))); }
+
+// Changes to every element
+template<class It, class Out, class Predicate>
+constexpr Out copy_if(It first, It last, Out target, Predicate predicate)
+{
+    for (; first != last; ++first)
+    {
+        if (predicate(*first))
+        {
+            *target = *first;
+            ++target;
+        }
+    }
+
+    return target;
+}
+
+template<class It, class Out, class F>
+constexpr Out transform(It first, It last, Out target, F function)
+{
+    for (; first != last; ++first, (void)++target)
+        *target = function(*first);
+    return target;
+}
+
+template<class It, class Other, class Out, class F>
+constexpr Out transform(It first, It last, Other other, Out target, F function)
+{
+    for (; first != last; ++first, ++other, (void)++target)
+        *target = function(*first, *other);
+    return target;
+}
+
+template<class It, class F>
+constexpr void generate(It first, It last, F function)
+{
+    for (; first != last; ++first)
+        *first = function();
+}
+
+template<class It, class Size, class F>
+constexpr It generate_n(It first, Size count, F function)
+{
+    for (; count > 0; --count, (void)++first)
+        *first = function();
+    return first;
+}
+
+template<class It, class Predicate, class T>
+constexpr void replace_if(It first, It last, Predicate predicate, const T& value)
+{
+    for (; first != last; ++first)
+    {
+        if (predicate(*first))
+            *first = value;
+    }
+}
+
+template<class It, class T>
+constexpr void replace(It first, It last, const T& old, const T& value)
+{
+    for (; first != last; ++first)
+    {
+        if (*first == old)
+            *first = value;
+    }
+}
+
+template<class It, class Out, class Predicate, class T>
+constexpr Out replace_copy_if(It first, It last, Out target, Predicate predicate, const T& value)
+{
+    for (; first != last; ++first, (void)++target)
+    {
+        if (predicate(*first))
+            *target = value;
+        else
+            *target = *first;
+    }
+
+    return target;
+}
+template<class It, class Out, class T>
+constexpr Out replace_copy(It first, It last, Out target, const T& old, const T& value) { return std::replace_copy_if(first, last, target, [&](const auto& item) { return item == old; }, value); }
+
+template<class It, class Predicate> [[nodiscard]] constexpr It remove_if(It first, It last, Predicate predicate) { return std::__remove_if(first, last, predicate); }
+template<class It, class T> [[nodiscard]] constexpr It remove(It first, It last, const T& value) { return std::__remove_if(first, last, [&](const auto& item) { return item == value; }); }
+template<class It, class Out, class Predicate>
+constexpr Out remove_copy_if(It first, It last, Out target, Predicate predicate) { return std::copy_if(first, last, target, [&](const auto& item) { return !predicate(item); }); }
+template<class It, class Out, class T>
+constexpr Out remove_copy(It first, It last, Out target, const T& value) { return std::copy_if(first, last, target, [&](const auto& item) { return !(item == value); }); }
+
+template<class It, class Equal = equal_to<>>
+[[nodiscard]] constexpr It unique(It first, It last, Equal equal = {})
+{
+    first = std::adjacent_find(first, last, equal);
+    if (first == last)
+        return last;
+
+    It target = first;
+    for (++first; ++first != last;)
+    {
+        if (!equal(*target, *first))
+            *++target = std::move(*first);
+    }
+
+    return ++target;
+}
+
+template<class It, class Out, class Equal = equal_to<>>
+constexpr Out unique_copy(It first, It last, Out target, Equal equal = {})
+{
+    if (first == last)
+        return target;
+
+    __value_of<It> previous = *first;
+    *target = previous;
+    ++target;
+    while (++first != last)
+    {
+        if (!equal(previous, *first))
+        {
+            previous = *first;
+            *target = previous;
+            ++target;
+        }
+    }
+
+    return target;
+}
+
+template<class It, class Out>
+constexpr Out reverse_copy(It first, It last, Out target)
+{
+    for (; first != last; ++target)
+        *target = *--last;
+    return target;
+}
+
+template<class It, class Out> constexpr Out rotate_copy(It first, It middle, It last, Out target) { return std::copy(first, middle, std::copy(middle, last, target)); }
+
+template<class It>
+constexpr It shift_left(It first, It last, typename iterator_traits<It>::difference_type count)
+{
+    if (count <= 0)
+        return last;
+    It source = first;
+    for (; count > 0 && source != last; --count)
+        ++source;
+    return std::move(source, last, first);
+}
+
+template<class It> requires __is_bidirectional<It>
+constexpr It shift_right(It first, It last, typename iterator_traits<It>::difference_type count)
+{
+    if (count <= 0)
+        return first;
+    It source = last;
+    for (; count > 0 && source != first; --count)
+        --source;
+    return std::move_backward(first, source, last);
+}
+
+// Partitions
+template<class It, class Predicate>
+constexpr bool is_partitioned(It first, It last, Predicate predicate) { return std::none_of(std::find_if_not(first, last, predicate), last, predicate); }
+
+template<class It, class Predicate>
+constexpr It partition(It first, It last, Predicate predicate)
+{
+    first = std::find_if_not(first, last, predicate);
+    if (first == last)
+        return first;
+    for (It current = std::next(first); current != last; ++current)
+    {
+        if (predicate(*current))
+        {
+            std::iter_swap(current, first);
+            ++first;
+        }
+    }
+
+    return first;
+}
+
+template<class It, class Predicate>
+constexpr It __stable_partition(It first, It last, Predicate& predicate, typename iterator_traits<It>::difference_type count)
+{
+    if (count == 0)
+        return first;
+    if (count == 1)
+        return predicate(*first) ? last : first;
+
+    It middle = std::next(first, count / 2);
+    It left = std::__stable_partition(first, middle, predicate, count / 2);
+    It right = std::__stable_partition(middle, last, predicate, count - count / 2);
+    return std::rotate(left, middle, right);
+}
+template<class It, class Predicate>
+constexpr It stable_partition(It first, It last, Predicate predicate) { return std::__stable_partition(first, last, predicate, std::distance(first, last)); }
+
+template<class It, class OutTrue, class OutFalse, class Predicate>
+constexpr pair<OutTrue, OutFalse> partition_copy(It first, It last, OutTrue whenTrue, OutFalse whenFalse, Predicate predicate)
+{
+    for (; first != last; ++first)
+    {
+        if (predicate(*first))
+        {
+            *whenTrue = *first;
+            ++whenTrue;
+        }
+        else
+        {
+            *whenFalse = *first;
+            ++whenFalse;
+        }
+    }
+
+    return pair<OutTrue, OutFalse>(whenTrue, whenFalse);
+}
+
+template<class It, class Predicate>
+constexpr It partition_point(It first, It last, Predicate predicate)
+{
+    for (auto count = std::distance(first, last); count > 0;)
+    {
+        const auto half = count / 2;
+        It middle = std::next(first, half);
+        if (predicate(*middle))
+        {
+            first = ++middle;
+            count -= half + 1;
+        }
+        else
+        {
+            count = half;
+        }
+    }
+
+    return first;
+}
+
+// Searches in sorted ranges
+template<class It, class T, class Less = less<>>
+constexpr It lower_bound(It first, It last, const T& value, Less less = {}) { return std::partition_point(first, last, [&](const auto& item) { return less(item, value); }); }
+template<class It, class T, class Less = less<>>
+constexpr It upper_bound(It first, It last, const T& value, Less less = {}) { return std::partition_point(first, last, [&](const auto& item) { return !less(value, item); }); }
+template<class It, class T, class Less = less<>>
+constexpr pair<It, It> equal_range(It first, It last, const T& value, Less less = {})
+{
+    first = std::lower_bound(first, last, value, less);
+    return pair<It, It>(first, std::upper_bound(first, last, value, less));
+}
+template<class It, class T, class Less = less<>>
+constexpr bool binary_search(It first, It last, const T& value, Less less = {})
+{
+    first = std::lower_bound(first, last, value, less);
+    return first != last && !less(value, *first);
+}
+
+// Heaps
+template<class It, class Distance, class T, class Less>
+constexpr void __sift_up(It first, Distance hole, Distance top, T value, Less& less)
+{
+    while (hole > top)
+    {
+        const Distance parent = (hole - 1) / 2;
+        if (!less(first[parent], value))
+            break;
+        first[hole] = std::move(first[parent]);
+        hole = parent;
+    }
+
+    first[hole] = std::move(value);
+}
+
+// Moves the hole to the bottom first, as the value to place usually belongs there
+template<class It, class Distance, class T, class Less>
+constexpr void __sift_down(It first, Distance hole, Distance count, T value, Less& less)
+{
+    const Distance top = hole;
+    for (Distance child = 2 * hole + 2; child <= count; child = 2 * child + 2)
+    {
+        if (child == count || less(first[child], first[child - 1]))
+            --child;
+        first[hole] = std::move(first[child]);
+        hole = child;
+    }
+
+    std::__sift_up(first, hole, top, std::move(value), less);
+}
+
+template<class It, class Less = less<>>
+constexpr void push_heap(It first, It last, Less less = {})
+{
+    const auto count = last - first;
+    if (count > 1)
+        std::__sift_up(first, count - 1, count - count, __value_of<It>(std::move(first[count - 1])), less);
+}
+
+template<class It, class Less = less<>>
+constexpr void pop_heap(It first, It last, Less less = {})
+{
+    const auto count = last - first;
+    if (count < 2)
+        return;
+    __value_of<It> value = std::move(first[count - 1]);
+    first[count - 1] = std::move(*first);
+    std::__sift_down(first, count - count, count - 1, std::move(value), less);
+}
+
+template<class It, class Less = less<>>
+constexpr void make_heap(It first, It last, Less less = {})
+{
+    const auto count = last - first;
+    for (auto parent = count / 2; parent-- > 0;)
+        std::__sift_down(first, parent, count, __value_of<It>(std::move(first[parent])), less);
+}
+
+template<class It, class Less = less<>>
+constexpr void sort_heap(It first, It last, Less less = {})
+{
+    for (; last - first > 1; --last)
+        std::pop_heap(first, last, less);
+}
+
+template<class It, class Less = less<>>
+constexpr It is_heap_until(It first, It last, Less less = {})
+{
+    const auto count = last - first;
+    for (auto child = count - count + 1; child < count; ++child)
+    {
+        if (less(first[(child - 1) / 2], first[child]))
+            return first + child;
+    }
+
+    return last;
+}
+template<class It, class Less = less<>> constexpr bool is_heap(It first, It last, Less less = {}) { return std::is_heap_until(first, last, less) == last; }
+
+// Sorting
+template<class It, class Less = less<>>
+constexpr It is_sorted_until(It first, It last, Less less = {})
+{
+    if (first == last)
+        return last;
+    for (It next = first; ++next != last; first = next)
+    {
+        if (less(*next, *first))
+            return next;
+    }
+
+    return last;
+}
+template<class It, class Less = less<>> constexpr bool is_sorted(It first, It last, Less less = {}) { return std::is_sorted_until(first, last, less) == last; }
+
+template<class It, class Less>
+constexpr void __insertion_sort(It first, It last, Less& less)
+{
+    if (first == last)
+        return;
+    for (It current = first + 1; current != last; ++current)
+    {
+        if (!less(*current, *(current - 1)))
+            continue;
+
+        __value_of<It> value = std::move(*current);
+        It hole = current;
+        do
+        {
+            *hole = std::move(*(hole - 1));
+            --hole;
+        }
+        while (hole != first && less(value, *(hole - 1)));
+        *hole = std::move(value);
+    }
+}
+
+/// <summary>Moves elements that are not above the median of three to the front, and gives the end of that part</summary>
+template<class It, class Less>
+constexpr It __split(It first, It last, Less& less)
+{
+    It middle = first + (last - first) / 2;
+    It end = last - 1;
+    if (less(*middle, *first))
+        std::iter_swap(middle, first);
+    if (less(*end, *middle))
+    {
+        std::iter_swap(end, middle);
+        if (less(*middle, *first))
+            std::iter_swap(middle, first);
+    }
+
+    // The outer elements stop both scans, and the pivot waits next to the last
+    It pivot = end - 1;
+    std::iter_swap(middle, pivot);
+    It left = first;
+    It right = pivot;
+    for (;;)
+    {
+        while (less(*++left, *pivot))
+            ;
+        while (less(*pivot, *--right))
+            ;
+        if (left >= right)
+            break;
+        std::iter_swap(left, right);
+    }
+
+    std::iter_swap(left, pivot);
+    return left;
+}
+
+template<class It, class Less>
+constexpr void __sort(It first, It last, Less& less, int depth)
+{
+    while (last - first > 16)
+    {
+        // Too many bad splits would take quadratic time
+        if (depth-- == 0)
+        {
+            std::make_heap(first, last, std::ref(less));
+            std::sort_heap(first, last, std::ref(less));
+            return;
+        }
+
+        It middle = std::__split(first, last, less);
+        if (middle - first < last - middle)
+        {
+            std::__sort(first, middle, less, depth);
+            first = middle + 1;
+        }
+        else
+        {
+            std::__sort(middle + 1, last, less, depth);
+            last = middle;
+        }
+    }
+
+    std::__insertion_sort(first, last, less);
+}
+
+template<class It, class Less = less<>>
+constexpr void sort(It first, It last, Less less = {})
+{
+    std::__sort(first, last, less, 2 * std::bit_width(static_cast<size_t>(last - first)));
+}
+
+template<class It, class Less = less<>>
+constexpr void nth_element(It first, It nth, It last, Less less = {})
+{
+    if (nth == last)
+        return;
+    for (int depth = 2 * std::bit_width(static_cast<size_t>(last - first)); last - first > 16;)
+    {
+        if (depth-- == 0)
+        {
+            std::make_heap(first, last, std::ref(less));
+            std::sort_heap(first, last, std::ref(less));
+            return;
+        }
+
+        It middle = std::__split(first, last, less);
+        if (middle == nth)
+            return;
+        if (nth < middle)
+            last = middle;
+        else
+            first = middle + 1;
+    }
+
+    std::__insertion_sort(first, last, less);
+}
+
+template<class It, class Less = less<>>
+constexpr void partial_sort(It first, It middle, It last, Less less = {})
+{
+    if (first == middle)
+        return;
+    std::make_heap(first, middle, std::ref(less));
+    for (It current = middle; current != last; ++current)
+    {
+        if (less(*current, *first))
+        {
+            __value_of<It> value = std::move(*current);
+            *current = std::move(*first);
+            std::__sift_down(first, middle - middle, middle - first, std::move(value), less);
+        }
+    }
+
+    std::sort_heap(first, middle, std::ref(less));
+}
+
+template<class It, class Out, class Less = less<>>
+constexpr Out partial_sort_copy(It first, It last, Out target, Out target_last, Less less = {})
+{
+    if (target == target_last)
+        return target;
+
+    Out end = target;
+    for (; first != last && end != target_last; ++first, (void)++end)
+        *end = *first;
+    std::make_heap(target, end, std::ref(less));
+    for (; first != last; ++first)
+    {
+        if (less(*first, *target))
+            std::__sift_down(target, end - end, end - target, __value_of<Out>(*first), less);
+    }
+
+    std::sort_heap(target, end, std::ref(less));
+    return end;
+}
+
+template<class It, class Other, class Out, class Less = less<>>
+constexpr Out merge(It first, It last, Other other, Other other_last, Out target, Less less = {})
+{
+    for (; first != last && other != other_last; ++target)
+    {
+        if (less(*other, *first))
+        {
+            *target = *other;
+            ++other;
+        }
+        else
+        {
+            *target = *first;
+            ++first;
+        }
+    }
+
+    return std::copy(other, other_last, std::copy(first, last, target));
+}
+
+template<class T>
+struct __sort_buffer
+{
+    explicit __sort_buffer(size_t size) : memory(allocator<T>().allocate(size)), size(size) {}
+    ~__sort_buffer() { allocator<T>().deallocate(memory, size); }
+
+    T* memory;
+    size_t size;
+};
+
+// Ends the elements in a buffer even if comparing them throws
+template<class T>
+struct __buffered_items
+{
+    ~__buffered_items() { std::destroy(first, last); }
+
+    T* first;
+    T* last;
+};
+
+/// <summary>Merges two neighbours with the smaller of them moved to a buffer of enough room</summary>
+template<class It, class T, class Less>
+void __merge_with_buffer(It first, It middle, It last, T* buffer, Less& less)
+{
+    if (first == middle || middle == last || !less(*middle, *(middle - 1)))
+        return;
+
+    if (middle - first <= last - middle)
+    {
+        const __buffered_items<T> items{buffer, std::uninitialized_move(first, middle, buffer)};
+        T* left = buffer;
+        for (; left != items.last && middle != last; ++first)
+        {
+            if (less(*middle, *left))
+                *first = std::move(*middle++);
+            else
+                *first = std::move(*left++);
+        }
+
+        std::move(left, items.last, first);
+    }
+    else
+    {
+        const __buffered_items<T> items{buffer, std::uninitialized_move(middle, last, buffer)};
+        T* right = items.last;
+        while (right != buffer && first != middle)
+        {
+            if (less(*(right - 1), *(middle - 1)))
+                *--last = std::move(*--middle);
+            else
+                *--last = std::move(*--right);
+        }
+
+        std::move_backward(buffer, right, last);
+    }
+}
+
+template<class It, class T, class Less>
+void __stable_sort(It first, It last, T* buffer, Less& less)
+{
+    if (last - first <= 16)
+    {
+        std::__insertion_sort(first, last, less);
+        return;
+    }
+
+    It middle = first + (last - first) / 2;
+    std::__stable_sort(first, middle, buffer, less);
+    std::__stable_sort(middle, last, buffer, less);
+    std::__merge_with_buffer(first, middle, last, buffer, less);
+}
+
+template<class It, class Less = less<>>
+void stable_sort(It first, It last, Less less = {})
+{
+    const size_t count = static_cast<size_t>(last - first);
+    if (count <= 16)
+    {
+        std::__insertion_sort(first, last, less);
+        return;
+    }
+
+    const __sort_buffer<__value_of<It>> buffer(count / 2 + 1);
+    std::__stable_sort(first, last, buffer.memory, less);
+}
+
+template<class It, class Less = less<>>
+void inplace_merge(It first, It middle, It last, Less less = {})
+{
+    if constexpr (__is_random_access<It>)
+    {
+        const size_t count = static_cast<size_t>(std::min(middle - first, last - middle));
+        if (count == 0)
+            return;
+        const __sort_buffer<__value_of<It>> buffer(count);
+        std::__merge_with_buffer(first, middle, last, buffer.memory, less);
+    }
+    else
+    {
+        while (first != middle && middle != last)
+        {
+            first = std::upper_bound(first, middle, *middle, less);
+            if (first == middle)
+                break;
+            It end = std::lower_bound(middle, last, *first, less);
+            first = std::rotate(first, middle, end);
+            middle = end;
+        }
+    }
+}
+
+// Sets in sorted ranges
+template<class It, class Other, class Less = less<>>
+constexpr bool includes(It first, It last, Other other, Other other_last, Less less = {})
+{
+    for (; other != other_last; ++first)
+    {
+        if (first == last || less(*other, *first))
+            return false;
+        if (!less(*first, *other))
+            ++other;
+    }
+
+    return true;
+}
+
+template<class It, class Other, class Out, class Less = less<>>
+constexpr Out set_union(It first, It last, Other other, Other other_last, Out target, Less less = {})
+{
+    for (; first != last && other != other_last; ++target)
+    {
+        if (less(*other, *first))
+        {
+            *target = *other;
+            ++other;
+            continue;
+        }
+
+        *target = *first;
+        if (!less(*first, *other))
+            ++other;
+        ++first;
+    }
+
+    return std::copy(other, other_last, std::copy(first, last, target));
+}
+
+template<class It, class Other, class Out, class Less = less<>>
+constexpr Out set_intersection(It first, It last, Other other, Other other_last, Out target, Less less = {})
+{
+    while (first != last && other != other_last)
+    {
+        if (less(*first, *other))
+        {
+            ++first;
+        }
+        else if (less(*other, *first))
+        {
+            ++other;
+        }
+        else
+        {
+            *target = *first;
+            ++target;
+            ++first;
+            ++other;
+        }
+    }
+
+    return target;
+}
+
+template<class It, class Other, class Out, class Less = less<>>
+constexpr Out set_difference(It first, It last, Other other, Other other_last, Out target, Less less = {})
+{
+    while (first != last && other != other_last)
+    {
+        if (less(*first, *other))
+        {
+            *target = *first;
+            ++target;
+            ++first;
+        }
+        else
+        {
+            if (!less(*other, *first))
+                ++first;
+            ++other;
+        }
+    }
+
+    return std::copy(first, last, target);
+}
+
+template<class It, class Other, class Out, class Less = less<>>
+constexpr Out set_symmetric_difference(It first, It last, Other other, Other other_last, Out target, Less less = {})
+{
+    while (first != last && other != other_last)
+    {
+        if (less(*first, *other))
+        {
+            *target = *first;
+            ++target;
+            ++first;
+        }
+        else if (less(*other, *first))
+        {
+            *target = *other;
+            ++target;
+            ++other;
+        }
+        else
+        {
+            ++first;
+            ++other;
+        }
+    }
+
+    return std::copy(other, other_last, std::copy(first, last, target));
+}
+
+template<class It, class Less = less<>>
+constexpr bool next_permutation(It first, It last, Less less = {})
+{
+    if (first == last)
+        return false;
+    for (It current = std::prev(last); current != first;)
+    {
+        It next = current;
+        if (less(*--current, *next))
+        {
+            It other = last;
+            while (!less(*current, *--other))
+                ;
+            std::iter_swap(current, other);
+            std::reverse(next, last);
+            return true;
+        }
+    }
+
+    std::reverse(first, last);
+    return false;
+}
+
+template<class It, class Less = less<>>
+constexpr bool prev_permutation(It first, It last, Less less = {})
+{
+    return std::next_permutation(first, last, [&](const auto& left, const auto& right) { return less(right, left); });
+}
+
+/// <summary>Gets a number below the limit from a generator of evenly distributed bits</summary>
+template<class Generator>
+unsigned long long __random_below(Generator& generator, unsigned long long limit)
+{
+    using Result = remove_cvref_t<Generator>;
+    constexpr unsigned long long range = static_cast<unsigned long long>(Result::max()) - static_cast<unsigned long long>(Result::min());
+    if (limit - 1 > range)
+        return std::__random_below(generator, limit / (range + 1) + 1) * (range + 1) + (generator() - Result::min());
+
+    // The last numbers would favour some results
+    const unsigned long long excess = (range % limit + 1) % limit;
+    unsigned long long value;
+    do
+        value = static_cast<unsigned long long>(generator()) - static_cast<unsigned long long>(Result::min());
+    while (value > range - excess);
+    return value % limit;
+}
+
+template<class It, class Generator>
+void shuffle(It first, It last, Generator&& generator)
+{
+    for (auto count = last - first; count > 1; --count)
+        std::iter_swap(first + (count - 1), first + static_cast<typename iterator_traits<It>::difference_type>(std::__random_below(generator, static_cast<unsigned long long>(count))));
+}
+}

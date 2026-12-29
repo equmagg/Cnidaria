@@ -383,7 +383,7 @@ internal static partial class SsaOptimizer
             if (instruction.Statement is GimpleDeclarationStatement or GimpleNopStatement)
                 return true;
 
-            if (instruction.Definitions.Length == 0)
+            if (instruction.Definitions.Length == 0 || instruction.Statement is GimpleLandingPadStatement)
                 return false;
 
             if (instruction.MemoryInput is not null || instruction.MemoryOutput is not null)
@@ -586,6 +586,8 @@ internal static partial class SsaOptimizer
                 flags |= GimpleStatementFlags.WritesMemory;
             if ((instruction.Flags & GimpleStatementFlags.ContainsCall) != 0)
                 flags |= GimpleStatementFlags.ContainsCall;
+            if (newStatement is GimpleCallStatement)
+                flags |= instruction.Flags & GimpleStatementFlags.ReadsMemory;
             if (newStatement is GimpleVectorStatement vector)
                 flags |= vector.Operation is VectorOperation.Load or VectorOperation.MaskedLoad ? GimpleStatementFlags.ReadsMemory
                     : vector.Operation == VectorOperation.Store ? GimpleStatementFlags.WritesMemory : GimpleStatementFlags.None;
@@ -748,6 +750,11 @@ internal static partial class SsaOptimizer
 
                         return indirectGoto.WithTarget(targetValue);
                     }
+                    break;
+
+                case GimpleResumeStatement resume:
+                    if (expressions.Length >= 1 && TryMaterializeValue(expressions[0], out GimpleValue exception))
+                        return resume.WithException(exception);
                     break;
 
                 case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:

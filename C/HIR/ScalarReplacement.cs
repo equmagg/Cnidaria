@@ -281,13 +281,26 @@ public static class ScalarReplacement
             var blocks = ImmutableArray.CreateBuilder<GimpleBasicBlock>(_function.Blocks.Length);
             foreach (var block in _function.Blocks)
             {
-                var statements = ImmutableArray.CreateBuilder<GimpleStatement>();
+                ImmutableArray<GimpleStatement>.Builder statements = ImmutableArray.CreateBuilder<GimpleStatement>();
                 if (ReferenceEquals(block.Label, _function.EntryLabel))
                     foreach (var candidate in _candidates.Values)
                         if (candidate.Selected && candidate.Root is GimpleSymbolValue { Symbol: ParameterSymbol })
                             Synchronize(new Access(candidate, candidate.Layout, 0), statements, writeBack: false);
                 foreach (var statement in block.Statements) Rewrite(statement, statements);
-                blocks.Add(new GimpleBasicBlock(block.Label, statements.ToImmutable()));
+                GimpleLabel label = block.Label;
+                // The fields of a result are read back where the call returned, not where its exception lands
+                if (statements.Count != 0 && statements[^1] is GimpleCallStatement call && call.Unwind.Normal is GimpleLabel normal &&
+                    _statements.TryGetValue(block.Statements[^1], out StatementAccesses? accesses) && accesses.Writes.Exists(static write => write.Candidate.Selected))
+                {
+                    var reload = new GimpleLabel(label.Name + "_reload", syntax: label.Syntax);
+                    statements[^1] = call.WithUnwind(GimpleUnwind.To(call.Unwind.LandingPad!, reload));
+                    blocks.Add(new GimpleBasicBlock(label, statements.ToImmutable()));
+                    label = reload;
+                    statements = ImmutableArray.CreateBuilder<GimpleStatement>();
+                    foreach (Access write in accesses.Writes) Synchronize(write, statements, writeBack: false);
+                    statements.Add(new GimpleGotoStatement(normal));
+                }
+                blocks.Add(new GimpleBasicBlock(label, statements.ToImmutable()));
             }
             temporaries.AddRange(_addressTemporaries);
             return new GimpleFunctionDefinition(_function.Syntax, _function.Symbol, temporaries.ToImmutable(), blocks.ToImmutable(), _function.EntryLabel,
@@ -414,6 +427,10 @@ public static class ScalarReplacement
                     {
                         case GimpleAssignStatement assign: Define(assign.Lhs, assign, b, s); break;
                         case GimpleCallStatement call: Define(call.Lhs, call, b, s); break;
+                        case GimpleLandingPadStatement landingPad:
+                            Define(landingPad.Exception, landingPad, b, s);
+                            Define(landingPad.Selector, landingPad, b, s);
+                            break;
                         case GimpleAsmStatement asm:
                             foreach (var output in asm.Outputs) Define(output.Target, asm, b, s);
                             break;
@@ -462,6 +479,7 @@ public static class ScalarReplacement
                             Edge(i, item.Target);
                         }
                         break;
+                    case GimpleCallStatement call when call.Unwind.Normal is GimpleLabel normal: Edge(i, normal); break;
                     case GimpleIndirectGotoStatement indirect:
                         foreach (GimpleLabel target in indirect.Targets)
                         {
@@ -538,6 +556,7 @@ public static class ScalarReplacement
                         case GimpleSwitchStatement sw: Count(sw.Expression, weights[b], 0); break;
                         case GimpleIndirectGotoStatement indirect: Count(indirect.Target, weights[b], 0); break;
                         case GimpleReturnStatement ret: Count(ret.Expression, weights[b], 0); break;
+                        case GimpleResumeStatement resume: Count(resume.Exception, weights[b], 0); break;
                     }
                     if (_exhausted) return;
                 }
@@ -578,6 +597,7 @@ public static class ScalarReplacement
                     break;
                 case GimpleSwitchStatement sw: Visit(sw.Expression, AccessKind.Read, accesses, weight); break;
                 case GimpleIndirectGotoStatement indirect: Visit(indirect.Target, AccessKind.Read, accesses, weight); break;
+                case GimpleResumeStatement resume: Visit(resume.Exception, AccessKind.Read, accesses, weight); break;
                 case GimpleReturnStatement ret:
                     // Lowering returns the fields stored just before the return without a trip through memory
                     if (ret.Expression is not null) Visit(ret.Expression, AccessKind.Read, accesses, weight, copy: true);
@@ -890,6 +910,7 @@ public static class ScalarReplacement
                 GimpleSwitchStatement sw => new GimpleSwitchStatement(Map(sw.Expression), sw.Cases, sw.DefaultLabel, sw.Syntax),
                 GimpleIndirectGotoStatement indirect => indirect.WithTarget(Map(indirect.Target)),
                 GimpleReturnStatement ret => new GimpleReturnStatement(ret.Function, ret.Expression is null ? null : Map(ret.Expression), ret.Syntax),
+                GimpleResumeStatement resume => resume.WithException(Map(resume.Exception)),
                 _ => statement,
             });
             if (accesses is not null && !statement.IsTerminator)

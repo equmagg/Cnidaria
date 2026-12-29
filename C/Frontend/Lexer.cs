@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Cnidaria.X86;
 
 namespace Cnidaria.C;
@@ -294,6 +295,12 @@ public sealed class PreprocessorEnvironment
 
         macros["__SIZEOF_POINTER__"] = target.PointerSize.ToString();
         macros["__CHAR_BIT__"] = "8";
+        macros["__ATOMIC_RELAXED"] = "0";
+        macros["__ATOMIC_CONSUME"] = "1";
+        macros["__ATOMIC_ACQUIRE"] = "2";
+        macros["__ATOMIC_RELEASE"] = "3";
+        macros["__ATOMIC_ACQ_REL"] = "4";
+        macros["__ATOMIC_SEQ_CST"] = "5";
         macros["__SIZEOF_SHORT__"] = target.ShortLayout.Size.ToString();
         macros["__SIZEOF_INT__"] = target.IntLayout.Size.ToString();
         macros["__SIZEOF_LONG__"] = target.LongLayout.Size.ToString();
@@ -875,7 +882,19 @@ public sealed class InMemoryIncludeResolver : IIncludeResolver
         while (normalized.Contains("//", StringComparison.Ordinal))
             normalized = normalized.Replace("//", "/", StringComparison.Ordinal);
 
-        return normalized;
+        if (!normalized.Contains("/.", StringComparison.Ordinal))
+            return normalized;
+
+        var parts = new List<string>();
+        foreach (string part in normalized.Split('/'))
+        {
+            if (part == ".." && parts.Count > 0 && parts[^1] is not ("" or ".."))
+                parts.RemoveAt(parts.Count - 1);
+            else if (part != ".")
+                parts.Add(part);
+        }
+
+        return string.Join('/', parts);
     }
 }
 
@@ -897,6 +916,7 @@ public sealed class PreprocessorOptions
 
     /// <summary>Whether tokens carry their whitespace, comments and directives, which parsing does not need</summary>
     public bool PreserveTrivia { get; }
+    public CancellationToken CancellationToken { get; }
 
     public PreprocessorOptions(
         string? filePath = null,
@@ -912,9 +932,11 @@ public sealed class PreprocessorOptions
         int maxMacroExpansionDepth = 200,
         int maxMacroExpansionTokens = 1_000_000,
         bool includeStandardHeaders = true,
-        bool preserveTrivia = false)
+        bool preserveTrivia = false,
+        CancellationToken cancellationToken = default)
     {
         FilePath = filePath;
+        CancellationToken = cancellationToken;
         PreserveTrivia = preserveTrivia;
         Environment = environment ?? PreprocessorEnvironment.Default;
         IncludeSearchPaths = includeSearchPaths?.ToImmutableArray() ?? ImmutableArray<string>.Empty;
@@ -970,7 +992,8 @@ public sealed class PreprocessorOptions
         IIncludeResolver? includeResolver = null,
         IReadOnlyDictionary<string, string>? predefinedMacros = null,
         PreprocessorEnvironment? environment = null,
-        bool includeStandardHeaders = true)
+        bool includeStandardHeaders = true,
+        CancellationToken cancellationToken = default)
     {
         return new PreprocessorOptions(
             filePath: filePath,
@@ -979,7 +1002,8 @@ public sealed class PreprocessorOptions
             includeSearchPaths: includeSearchPaths,
             includeFiles: includeFiles,
             includeResolver: includeResolver,
-            includeStandardHeaders: includeStandardHeaders);
+            includeStandardHeaders: includeStandardHeaders,
+            cancellationToken: cancellationToken);
     }
 
     private static IIncludeResolver CreateIncludeResolver(

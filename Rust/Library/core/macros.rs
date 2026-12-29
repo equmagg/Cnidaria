@@ -20,7 +20,7 @@ macro_rules! assert_eq {
         match (&$left, &$right) {
             (left_val, right_val) => {
                 if !(*left_val == *right_val) {
-                    $crate::panicking::panic("assertion `left == right` failed");
+                    $crate::panicking::assert_failed("==", &left_val, &right_val, $crate::option::Option::None);
                 }
             }
         }
@@ -29,7 +29,7 @@ macro_rules! assert_eq {
         match (&$left, &$right) {
             (left_val, right_val) => {
                 if !(*left_val == *right_val) {
-                    $crate::panic!("assertion `left == right` failed: {}", $crate::format_args!($($arg)+));
+                    $crate::panicking::assert_failed("==", &left_val, &right_val, $crate::option::Option::Some($crate::format_args!($($arg)+)));
                 }
             }
         }
@@ -42,7 +42,7 @@ macro_rules! assert_ne {
         match (&$left, &$right) {
             (left_val, right_val) => {
                 if *left_val == *right_val {
-                    $crate::panicking::panic("assertion `left != right` failed");
+                    $crate::panicking::assert_failed("!=", &left_val, &right_val, $crate::option::Option::None);
                 }
             }
         }
@@ -51,7 +51,7 @@ macro_rules! assert_ne {
         match (&$left, &$right) {
             (left_val, right_val) => {
                 if *left_val == *right_val {
-                    $crate::panic!("assertion `left != right` failed: {}", $crate::format_args!($($arg)+));
+                    $crate::panicking::assert_failed("!=", &left_val, &right_val, $crate::option::Option::Some($crate::format_args!($($arg)+)));
                 }
             }
         }

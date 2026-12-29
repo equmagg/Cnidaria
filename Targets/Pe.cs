@@ -65,6 +65,12 @@ internal sealed class PeImportTable
         .Append(new PeImport("BCryptGenRandom", "BCRYPT.dll", "BCryptGenRandom"))
         .ToImmutableArray();
 
+    // Unwinding by tables exists only where the system has 64 bits
+    private static readonly ImmutableArray<PeImport> UnwindImports =
+        [.. new[] { "RaiseException", "RtlCaptureContext", "RtlUnwindEx", "SetUnhandledExceptionFilter" }.Select(static name => new PeImport(name, "KERNEL32.dll", name))];
+
+    internal static ImmutableArray<PeImport> GetSystemImports(bool is64Bit) => is64Bit ? Kernel32Imports.AddRange(UnwindImports) : Kernel32Imports;
+
     public byte[] Bytes { get; }
     public IReadOnlyDictionary<string, int> AddressOffsets { get; }
     public int DirectorySize { get; }
@@ -156,6 +162,9 @@ internal sealed class PeImportTable
 
 internal static class PeTables
 {
+    /// <summary>The section of the functions the system can unwind, which has a directory of its own</summary>
+    public const string UnwindSectionName = ".pdata";
+
     public static byte[] Exports(string libraryName, IReadOnlyDictionary<string, uint> exports, int rva)
     {
         PeImport.ValidateName(libraryName, nameof(libraryName));

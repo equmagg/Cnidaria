@@ -148,7 +148,7 @@ internal static class BuildCompilation
         Cpp.Compilation compilation = Cpp.Compilation.Create(
             sources[true].Select(source => Cpp.SyntaxTree.ParseText(
                 Decode(source.Contents.Span),
-                Cpp.Compilation.CreatePreprocessorOptions(source.Path, compilationOptions.Target, options.IncludeFiles, options.IncludeSearchPaths, options.IncludeResolver, options.PredefinedMacros))),
+                Cpp.Compilation.CreatePreprocessorOptions(source.Path, compilationOptions.Target, options.IncludeFiles, options.IncludeSearchPaths, options.IncludeResolver, options.PredefinedMacros, request.CancellationToken))),
             compilationOptions);
         string[] diagnostics = [.. compilation.SyntaxTrees.SelectMany(tree => compilation.GetSemanticModel(tree).GetDiagnostics().Select(diagnostic => $"{tree.FilePath}: {diagnostic.GetMessage(tree.Text)}"))];
         (ImmutableArray<C.GimpleTranslationUnit> units, ImmutableArray<IDiagnostic> lowering) = compilation.GetTranslationUnits();
@@ -185,7 +185,8 @@ internal static class BuildCompilation
             positionIndependentCode: shared && !target.IsRegisterBytecode,
             inlining: new C.InliningOptions(enabled: release),
             gimple: new C.GimplePipelineOptions(optimization: optimizer),
-            entryFunctionName: request.Properties.TryGetValue("EntryPoint", out var entry) ? entry : "main");
+            entryFunctionName: request.Properties.TryGetValue("EntryPoint", out var entry) ? entry : "main",
+            cancellationToken: request.CancellationToken);
     }
 
     private static BuildCompilerOutput CompileUnmanaged(BuildCompileRequest request, IEnumerable<C.TranslationUnit> sources, C.StaticLinkerOptions options)
@@ -275,7 +276,8 @@ internal static class BuildCompilation
                 FileName = source.Path,
                 ModuleName = name,
                 OptimizationLevel = request.Configuration.Equals("Release", StringComparison.OrdinalIgnoreCase) ? 1 : 0,
-                EmitNoMonitoringFlag = true
+                EmitNoMonitoringFlag = true,
+                CancellationToken = request.CancellationToken
             });
             foreach (Python.EmitDiagnostic diagnostic in emitted.Diagnostics)
                 diagnostics.Add($"{source.Path}: {diagnostic.Severity}: {diagnostic.Message}");
@@ -354,7 +356,8 @@ internal static class BuildCompilation
             CrateName = request.Module, PointerWidth = options.CompilationOptions.Target.PointerSize * 8,
             TargetArchitecture = options.CompilationOptions.Target.Architecture,
             IsLibrary = request.OutputKind != BuildOutputKind.Executable,
-            OverflowChecks = !request.Configuration.Equals("Release", StringComparison.OrdinalIgnoreCase)
+            OverflowChecks = !request.Configuration.Equals("Release", StringComparison.OrdinalIgnoreCase),
+            CancellationToken = request.CancellationToken
         }, modules);
         var lowered = compilation.GetGimpleTree(options.CompilationOptions);
         if (lowered.Tree is null) return Emit(lowered.Diagnostics.Select(d => d.ToString() ?? d.GetMessage("")), null);
@@ -413,7 +416,8 @@ internal static class BuildCompilation
         var (bytes, diagnostics) = Cs.CSharp.CompileProjectSources(sources, target,
             library: request.OutputKind == BuildOutputKind.Library, moduleName: request.Module,
             neededLibraries: target.IsRegisterBytecode ? null : request.NativeLibraries.Select(l => System.IO.Path.GetFileName(l.Path)).ToArray(),
-            bytecodeLibraries: target.IsRegisterBytecode ? request.NativeLibraries.Select(l => Cs.RegisterBytecodeLibrary.FromBytes(l.Contents.ToArray())).ToArray() : null);
+            bytecodeLibraries: target.IsRegisterBytecode ? request.NativeLibraries.Select(l => Cs.RegisterBytecodeLibrary.FromBytes(l.Contents.ToArray())).ToArray() : null,
+            cancellationToken: request.CancellationToken);
         return new BuildCompilerOutput(bytes, diagnostics.Select(d => d.Message).ToArray());
     }
 }

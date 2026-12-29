@@ -1069,11 +1069,17 @@ namespace Cnidaria.Cs
         RestoreCalleeSavedRegister = 5,
         RestoreReturnAddress = 6,
         FreeStack = 7,
+        CallSite = 8,
     }
 
+    /// <summary>Tells how to undo a prologue instruction, or what an unmanaged exception leaving a call does in this frame</summary>
+    /// <remarks>A call site has the place of its clauses in the blob for a stack offset, and its landing pad relative to the method for a size</remarks>
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal readonly struct UnwindRecord
     {
+        /// <summary>The clause header of a call whose exception ends the program</summary>
+        public const int TerminatingCallSite = 1;
+
         public readonly int Pc;
         public readonly byte Kind;
         public readonly byte Register;
@@ -1553,6 +1559,12 @@ namespace Cnidaria.Cs
                     var unwind = Unwind[method.UnwindStartIndex + i];
                     if (unwind.Pc < method.EntryPc || unwind.Pc >= methodEndPc || methodByPc[unwind.Pc] != methodIndex)
                         throw new InvalidOperationException("Unwind record is outside its method.");
+                    if ((UnwindCodeKind)unwind.Kind == UnwindCodeKind.CallSite)
+                    {
+                        if (unwind.StackOffset > Blob.Length - 4 || unwind.Size >= methodEndPc - method.EntryPc)
+                            throw new InvalidOperationException("Call site record is outside its method or the blob.");
+                        continue;
+                    }
                     if (unwind.StackOffset + unwind.Size > method.FrameSize)
                         throw new InvalidOperationException("Unwind record exceeds method frame size.");
                 }

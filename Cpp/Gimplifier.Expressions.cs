@@ -27,6 +27,9 @@ internal sealed partial class Gimplifier
                 C.GimplePlace member = Member(LowerPlace(access.Receiver), access.Field);
                 return access.Field.Type.Type is ReferenceTypeSymbol ? Dereference(Load(member), Translate(access.Type)) : member;
 
+            case BoundMemberPointerAccess access:
+                return LowerMemberPointerAccess(access);
+
             case BoundAssignmentExpression assignment:
                 return LowerAssignment(assignment);
 
@@ -45,6 +48,9 @@ internal sealed partial class Gimplifier
             case BoundTemporary temporary:
                 return LowerTemporary(temporary);
 
+            case BoundExceptionObject exception:
+                return LowerExceptionObject(exception);
+
             case BoundCall call:
                 return LowerCall(call, null)!;
 
@@ -56,6 +62,12 @@ internal sealed partial class Gimplifier
 
             case BoundConversion conversion:
                 return LowerPlaceConversion(conversion);
+
+            case BoundDynamicCast cast:
+                return Dereference(LowerDynamicCast(cast, PointerTo(Translate(cast.Type))), Translate(cast.Type));
+
+            case BoundTypeInfo info:
+                return LowerTypeInfo(info);
 
             default:
                 throw new LoweringException($"An expression of the kind '{expression.Kind}' has no place.", expression.Syntax);
@@ -101,12 +113,11 @@ internal sealed partial class Gimplifier
         switch (conversion.Conversion)
         {
             case ConversionKind.DerivedToBase:
-                var derived = (ClassSymbol)conversion.Operand.Type.Type;
-                return ConvertToBase(operand, derived, FindBasePath(derived, (ClassSymbol)conversion.Type.Type));
+                return ConvertToBase(operand, (ClassSymbol)conversion.Operand.Type.Type, (ClassSymbol)conversion.Type.Type);
 
             case ConversionKind.BaseToDerived:
                 var target = (ClassSymbol)conversion.Type.Type;
-                long offset = GetBaseOffset(target, FindBasePath(target, (ClassSymbol)conversion.Operand.Type.Type));
+                long offset = FindBase(target, (ClassSymbol)conversion.Operand.Type.Type).Offset;
                 C.QualifiedType pointer = PointerTo(Translate(conversion.Type));
                 return Dereference(ConvertPointer(AddressOf(operand, BytePointerType), -offset, pointer, isNullChecked: false), Translate(conversion.Type));
 
@@ -135,6 +146,8 @@ internal sealed partial class Gimplifier
     private C.GimpleValue LowerValue(BoundExpression expression)
     {
         C.QualifiedType type = Translate(expression.Type.Unqualified);
+        if (expression.Type.Type is MemberPointerTypeSymbol member && (expression.ConstantValue is not null || expression is BoundZeroInitialization))
+            return LowerNullMember(member);
         if (expression.ConstantValue is ConstantValue constant)
             return CreateConstant(constant, type);
 
@@ -149,6 +162,9 @@ internal sealed partial class Gimplifier
             case BoundZeroInitialization:
                 return CreateZero(type);
 
+            case BoundMemberPointer pointer:
+                return LowerMemberPointer(pointer);
+
             case BoundUnaryExpression unary:
                 return LowerUnary(unary, type);
 
@@ -161,8 +177,11 @@ internal sealed partial class Gimplifier
             case BoundConversion conversion:
                 return LowerConversion(conversion, type);
 
+            case BoundDynamicCast cast:
+                return LowerDynamicCast(cast, type);
+
             case BoundConditionalExpression conditional:
-                C.GimpleTemporaryValue result = CreateTemporary(type);
+                C.GimplePlace result = CreateResult(type);
                 LowerConditional(conditional, branch => Store(result, LowerValue(branch)));
                 return result;
 
@@ -212,6 +231,10 @@ internal sealed partial class Gimplifier
                 LowerDelete(delete);
                 return;
 
+            case BoundThrowExpression @throw:
+                LowerThrow(@throw);
+                return;
+
             case BoundCall call when call.Type.Type.IsVoid:
                 LowerCall(call, null);
                 return;
@@ -258,7 +281,7 @@ internal sealed partial class Gimplifier
     {
         if (expression.Condition.ConstantValue is ConstantValue constant)
         {
-            lowerBranch(constant.IsZero ? expression.WhenFalse : expression.WhenTrue);
+            Lower(constant.IsZero ? expression.WhenFalse : expression.WhenTrue);
             return;
         }
 
@@ -266,12 +289,21 @@ internal sealed partial class Gimplifier
         LowerBranch(expression.Condition, whenTrue, whenFalse);
         _state.ConditionalDepth++;
         StartBlock(whenTrue);
-        lowerBranch(expression.WhenTrue);
+        Lower(expression.WhenTrue);
         Jump(end);
         StartBlock(whenFalse);
-        lowerBranch(expression.WhenFalse);
+        Lower(expression.WhenFalse);
         _state.ConditionalDepth--;
         StartBlock(end);
+
+        // A branch that throws has no value for the other one to share
+        void Lower(BoundExpression branch)
+        {
+            if (branch is BoundThrowExpression)
+                LowerEffect(branch);
+            else
+                lowerBranch(branch);
+        }
     }
 
     private C.GimpleValue LowerUnary(BoundUnaryExpression expression, C.QualifiedType type)
@@ -315,6 +347,12 @@ internal sealed partial class Gimplifier
 
             default:
                 C.GimpleValue left = LowerValue(expression.Left);
+                if (IsMemberFunctionPointer(expression.Left.Type.Type))
+                {
+                    C.GimpleValue isSame = CompareMemberFunctions(left, LowerValue(expression.Right));
+                    return expression.Operator == BinaryOperatorKind.Equal ? isSame : EmitBinary(C.GimpleTreeCode.EqExpr, isSame, CreateZero(BoolType), type);
+                }
+
                 return EmitOperation(expression.Operator, left, LowerValue(expression.Right), type);
         }
     }
@@ -396,6 +434,11 @@ internal sealed partial class Gimplifier
         BoundExpression operand = expression.Operand;
         switch (expression.Conversion)
         {
+            case ConversionKind.LValueToRValue when IsMemberFunctionPointer(operand.Type.Type):
+                C.GimplePlace copy = CreateLocal("value", type);
+                Store(copy, LowerPlace(operand));
+                return copy;
+
             case ConversionKind.LValueToRValue:
                 return Convert(LowerLoad(operand), type);
 
@@ -412,7 +455,13 @@ internal sealed partial class Gimplifier
 
             case ConversionKind.NullToPointer:
                 LowerEffect(operand);
-                return CreateZero(type);
+                return expression.Type.Type is MemberPointerTypeSymbol member ? LowerNullMember(member) : CreateZero(type);
+
+            case ConversionKind.MemberToDerived or ConversionKind.MemberToBase:
+                return ConvertMemberPointer(LowerValue(operand), (MemberPointerTypeSymbol)operand.Type.Type, (MemberPointerTypeSymbol)expression.Type.Type, expression.Conversion == ConversionKind.MemberToDerived);
+
+            case ConversionKind.ToBool when operand.Type.Type is MemberPointerTypeSymbol pointer:
+                return TestMemberPointer(LowerValue(operand), pointer);
 
             case ConversionKind.ToBool:
                 C.GimpleValue tested = LowerValue(operand);
@@ -421,12 +470,84 @@ internal sealed partial class Gimplifier
             case ConversionKind.DerivedToBase or ConversionKind.BaseToDerived:
                 var from = (ClassSymbol)((PointerTypeSymbol)operand.Type.Type).PointeeType.Type;
                 var to = (ClassSymbol)((PointerTypeSymbol)expression.Type.Type).PointeeType.Type;
-                long offset = expression.Conversion == ConversionKind.DerivedToBase ? GetBaseOffset(from, FindBasePath(from, to)) : -GetBaseOffset(to, FindBasePath(to, from));
-                return ConvertPointer(LowerValue(operand), offset, type, isNullChecked: operand is not BoundThis && (operand is not BoundUnaryExpression source || source.Operator != UnaryOperatorKind.AddressOf));
+                bool isNullChecked = !IsNeverNull(operand);
+                return expression.Conversion == ConversionKind.DerivedToBase
+                    ? ConvertPointerToBase(LowerValue(operand), from, to, type, isNullChecked)
+                    : ConvertPointer(LowerValue(operand), -FindBase(to, from).Offset, type, isNullChecked);
 
             default:
                 return Convert(LowerValue(operand), type);
         }
+    }
+
+    private static bool IsNeverNull(BoundExpression pointer) => pointer is BoundThis || (pointer is BoundUnaryExpression unary && unary.Operator == UnaryOperatorKind.AddressOf);
+
+    // Type information
+
+    /// <summary>Gives the pointer or, for a reference, the address that the runtime finds an object of the wanted class at</summary>
+    private C.GimpleValue LowerDynamicCast(BoundDynamicCast expression, C.QualifiedType type)
+    {
+        BoundExpression operand = expression.Operand;
+        bool isReference = expression.IsGLValue;
+        C.GimpleValue source = isReference ? AddressOf(LowerPlace(operand), VoidPointerType) : LowerValue(operand);
+        var from = (ClassSymbol)(isReference ? operand.Type : ((PointerTypeSymbol)operand.Type.Type).PointeeType).Type;
+        TypeSymbol to = (isReference ? expression.Type : ((PointerTypeSymbol)expression.Type.Type).PointeeType).Type;
+        C.GimpleValue result = MovePointer(source, type, isNullChecked: !isReference && !IsNeverNull(operand), () => to is ClassSymbol target
+            ? EmitRuntimeCall(
+                GetRuntimeFunction("__dynamic_cast", VoidPointerType, VoidPointerType, VoidPointerType, VoidPointerType, DifferenceType),
+                Convert(source, VoidPointerType),
+                GetAddress(GetTypeInfo(from)),
+                GetAddress(GetTypeInfo(target)),
+                CreateInteger(GetCastHint(target, from), DifferenceType))!
+            : AddTableEntry(Convert(source, BytePointerType), -2 * _target.PointerSize));
+        if (isReference)
+            CheckNotNull(result, "__cxa_bad_cast");
+        return result;
+    }
+
+    // The distance back to the wanted class where that is the same in all its objects, or that there is no way back at all
+    private static long GetCastHint(ClassSymbol derived, ClassSymbol @base)
+    {
+        const int Unknown = -1, NotDerived = -2;
+
+        if (!derived.IsDerivedFrom(@base))
+            return NotDerived;
+        if (derived.CountSubobjects(@base) > 1)
+            return Unknown;
+
+        (ClassSymbol? virtualBase, long offset) = FindBase(derived, @base);
+        for (ClassSymbol current = derived; !ReferenceEquals(current, @base);)
+        {
+            BaseClass next = current.FindNextBase(@base)!;
+            if (next.Accessibility != Accessibility.Public)
+                return Unknown;
+            current = next.Type;
+        }
+
+        return virtualBase is null ? offset : Unknown;
+    }
+
+    private void CheckNotNull(C.GimpleValue pointer, string handler)
+    {
+        C.GimpleLabel missing = CreateLabel("missing"), found = CreateLabel("found");
+        Emit(new C.GimpleCondStatement(C.GimpleTreeCode.NeExpr, pointer, CreateZero(pointer.Type), found, missing));
+        StartBlock(missing);
+        C.FunctionSymbol function = GetRuntimeFunction(handler, VoidType);
+        EmitCall(CreateSymbolValue(function), function.FunctionType!, [], isNoReturn: true);
+        StartBlock(found);
+    }
+
+    private C.GimplePlace LowerTypeInfo(BoundTypeInfo expression)
+    {
+        C.QualifiedType type = Translate(expression.Type);
+        if (expression.Operand is not BoundExpression operand)
+            return Reinterpret(CreateSymbolValue(GetTypeInfo(expression.OperandType)), type);
+
+        C.GimpleValue address = AddressOf(LowerPlace(operand), PointerTo(PointerTo(PointerTo(type))));
+        if (operand is BoundUnaryExpression unary && unary.Operator == UnaryOperatorKind.Dereference && !IsNeverNull(unary.Operand))
+            CheckNotNull(address, "__cxa_bad_typeid");
+        C.GimpleValue table = Load(Dereference(address, PointerTo(PointerTo(type))));
+        return Dereference(Load(new C.GimpleElementAccessExpression(table, CreateInteger(-1, IntType), PointerTo(type))), type);
     }
 
     // Conditions
@@ -477,13 +598,13 @@ internal sealed partial class Gimplifier
                 _state.ConditionalDepth--;
                 return;
 
-            case BoundBinaryExpression comparison when comparison.Operator is >= BinaryOperatorKind.Equal and <= BinaryOperatorKind.GreaterOrEqual:
+            case BoundBinaryExpression comparison when comparison.Operator is >= BinaryOperatorKind.Equal and <= BinaryOperatorKind.GreaterOrEqual && !IsMemberFunctionPointer(comparison.Left.Type.Type):
                 C.GimpleValue left = LowerValue(comparison.Left);
                 Emit(new C.GimpleCondStatement(GetTreeCode(comparison.Operator, false), left, LowerValue(comparison.Right), whenTrue, whenFalse));
                 return;
 
             default:
-                C.GimpleValue value = LowerValue(condition is BoundConversion conversion && conversion.Conversion == ConversionKind.ToBool ? conversion.Operand : condition);
+                C.GimpleValue value = LowerValue(condition is BoundConversion conversion && conversion.Conversion == ConversionKind.ToBool && conversion.Operand.Type.Type is not MemberPointerTypeSymbol ? conversion.Operand : condition);
                 Emit(new C.GimpleCondStatement(C.GimpleTreeCode.NeExpr, value, CreateZero(value.Type), whenTrue, whenFalse));
                 return;
         }
@@ -509,14 +630,19 @@ internal sealed partial class Gimplifier
             return;
         }
 
+        // The only byte of an empty object can belong to something else
+        bool isEmpty = value.Type.Type is ClassSymbol @class && @class.IsEmpty;
         switch (value)
         {
             case BoundConstruction construction:
                 Construct(target, construction);
                 break;
 
+            case BoundZeroInitialization when isEmpty:
+                break;
+
             case BoundZeroInitialization:
-                Zero(target);
+                ZeroObject(target, value.Type.Type);
                 break;
 
             case BoundAggregate aggregate:
@@ -541,7 +667,7 @@ internal sealed partial class Gimplifier
                 break;
 
             case BoundCall call:
-                LowerCall(call, target);
+                LowerCall(call, isEmpty ? CreateTemporary(WithoutQualifiers(target.Type)) : target);
                 break;
 
             case BoundDefaultArgument argument:
@@ -557,11 +683,11 @@ internal sealed partial class Gimplifier
         }
     }
 
-    private void Construct(C.GimplePlace target, BoundConstruction construction)
+    private void Construct(C.GimplePlace target, BoundConstruction construction, C.GimpleValue? tables = null)
     {
         FunctionSymbol constructor = construction.Constructor;
-        if (construction.IsZeroedFirst)
-            Zero(target);
+        if (construction.IsZeroedFirst && !constructor.ContainingClass!.IsEmpty)
+            ZeroObject(target, constructor.ContainingClass);
         if (constructor.IsTrivial)
         {
             if (constructor.SpecialMember != SpecialMember.DefaultConstructor)
@@ -570,13 +696,18 @@ internal sealed partial class Gimplifier
         }
 
         C.GimpleValue receiver = GetReceiver(target, constructor);
-        EmitCall(GetFunction(constructor), [receiver, .. LowerArguments(constructor.FunctionType, construction.Arguments)]);
+        ImmutableArray<C.GimpleValue> arguments = LowerArguments(constructor.FunctionType, construction.Arguments);
+        if (tables is null)
+            EmitCall(constructor, [receiver, .. arguments]);
+        else
+            EmitCall(constructor, FunctionVariant.Base, [receiver, tables, .. arguments]);
     }
 
     // Clearing the whole object once is cheaper than storing the zeros one by one
     private void InitializeAggregate(C.GimplePlace target, BoundAggregate aggregate, bool isZeroed)
     {
-        if (!isZeroed && (aggregate.Elements.Any(static element => IsZero(element.Value)) || (aggregate.Filler is not null && IsZero(aggregate.Filler))))
+        bool isEmpty = aggregate.Type.Type is ClassSymbol type && type.IsEmpty;
+        if (!isZeroed && !isEmpty && (aggregate.Elements.Any(element => IsZero(element.Value)) || (aggregate.Filler is not null && IsZero(aggregate.Filler))))
         {
             Zero(target);
             isZeroed = true;
@@ -587,6 +718,7 @@ internal sealed partial class Gimplifier
             // Default member initializers refer to the object under construction
             C.GimpleValue? previous = _state.This;
             C.GimpleValue? receiver = null;
+            var finished = new HashSet<Cleanup>();
             foreach (BoundAggregateElement element in aggregate.Elements)
             {
                 if (isZeroed && IsZero(element.Value))
@@ -594,28 +726,62 @@ internal sealed partial class Gimplifier
 
                 if (element.Value is BoundDefaultMemberInitializer)
                     _state.This = receiver ??= AddressOf(target, PointerTo(GetClass(@class).Type));
-                QualifiedType type = element.Member is FieldSymbol field ? field.Type : element.Value.Type;
+                QualifiedType memberType = element.Member is FieldSymbol field ? field.Type : element.Value.Type;
                 C.GimplePlace place = element.Member is ClassSymbol @base ? BaseMember(target, @class, @base) : Member(target, element.Member);
-                InitializeElement(place, type, element.Value, isZeroed);
+                InitializeElement(place, memberType, element.Value, isZeroed);
                 _state.This = previous;
+                if (NeedsDestruction(memberType.Type) && !@class.IsUnion)
+                {
+                    AddDestruction(place, memberType.Type, CleanupKind.Exception);
+                    finished.Add(_state.Cleanups[^1]);
+                }
             }
 
+            _state.Cleanups.RemoveAll(finished.Contains);
             return;
         }
 
         var array = (ArrayTypeSymbol)aggregate.Type.Type;
         C.QualifiedType elementType = Translate(array.ElementType);
+        PartialArray? partial = NeedsDestruction(array.ElementType.Type) ? OpenPartialArray(AddressOf(target, PointerTo(elementType)), array.ElementType.Type) : null;
         foreach (BoundAggregateElement element in aggregate.Elements)
         {
             if (!isZeroed || !IsZero(element.Value))
                 InitializeElement(new C.GimpleElementAccessExpression(target, CreateInteger(element.Index, DifferenceType), elementType), array.ElementType, element.Value, isZeroed);
+            Advance(partial, CreateInteger(element.Index + 1, SizeType));
         }
 
-        if (aggregate.Filler is not BoundExpression filler || (isZeroed && IsZero(filler)))
-            return;
+        if (aggregate.Filler is BoundExpression filler && !(isZeroed && IsZero(filler)))
+        {
+            C.GimpleValue start = AddressOf(target, PointerTo(elementType));
+            FillElements(start, array.ElementType, aggregate, CreateInteger(array.Length ?? 0, SizeType), partial);
+        }
 
-        C.GimpleValue start = AddressOf(target, PointerTo(elementType));
-        FillElements(start, array.ElementType, aggregate, CreateInteger(array.Length ?? 0, SizeType));
+        ClosePartialArray(partial);
+    }
+
+    // The elements an array has got so far, which are destroyed again when the next one throws
+    private sealed record PartialArray(C.GimpleTemporaryValue Count, Cleanup Cleanup);
+
+    private PartialArray OpenPartialArray(C.GimpleValue start, TypeSymbol element)
+    {
+        C.GimpleTemporaryValue count = CreateTemporary(SizeType);
+        Store(count, CreateInteger(0, SizeType));
+        var partial = new PartialArray(count, new Cleanup(CleanupKind.Exception, () => DestroyElements(start, count, element)));
+        _state.Cleanups.Add(partial.Cleanup);
+        return partial;
+    }
+
+    private void Advance(PartialArray? partial, C.GimpleValue count)
+    {
+        if (partial is not null)
+            Store(partial.Count, count);
+    }
+
+    private void ClosePartialArray(PartialArray? partial)
+    {
+        if (partial is not null)
+            _state.Cleanups.Remove(partial.Cleanup);
     }
 
     private void InitializeElement(C.GimplePlace place, QualifiedType type, BoundExpression value, bool isZeroed)
@@ -627,7 +793,7 @@ internal sealed partial class Gimplifier
     }
 
     /// <summary>Initializes the elements of an array that its list does not mention</summary>
-    private void FillElements(C.GimpleValue start, QualifiedType type, BoundAggregate aggregate, C.GimpleValue count)
+    private void FillElements(C.GimpleValue start, QualifiedType type, BoundAggregate aggregate, C.GimpleValue count, PartialArray? partial)
     {
         long next = 0;
         foreach (BoundAggregateElement element in aggregate.Elements)
@@ -643,11 +809,16 @@ internal sealed partial class Gimplifier
 
         if (count is C.GimpleConstantValue constant && System.Convert.ToInt64(constant.Value) <= next)
             return;
-        ForEachElement(start, CreateInteger(next, SizeType), count, Translate(type), isReversed: false, (place, _) => LowerFullExpression(() => Initialize(place, aggregate.Filler!)));
+        ForEachElement(start, CreateInteger(next, SizeType), count, Translate(type), isReversed: false, (place, index) =>
+        {
+            Advance(partial, index);
+            LowerFullExpression(() => Initialize(place, aggregate.Filler!));
+        });
     }
 
-    private static bool IsZero(BoundExpression value)
-        => value is BoundZeroInitialization || (value.ConstantValue is ConstantValue constant && constant.IsZero && !(constant.IsFloating && double.IsNegative(constant.Floating)));
+    private bool IsZero(BoundExpression value)
+        => (value is BoundZeroInitialization || (value.ConstantValue is ConstantValue constant && constant.IsZero && !(constant.IsFloating && double.IsNegative(constant.Floating))))
+            && !HasMemberPointer(value.Type.Type);
 
     private void CopyArray(C.GimplePlace target, BoundArrayCopy copy, bool isAssignment)
     {
@@ -661,8 +832,13 @@ internal sealed partial class Gimplifier
         (QualifiedType element, long count) = Flatten((ArrayTypeSymbol)copy.Type.Type);
         C.QualifiedType type = GetClass((ClassSymbol)element.Type).Type;
         C.GimpleValue from = AddressOf(source, PointerTo(type)), to = AddressOf(target, PointerTo(type));
+        PartialArray? partial = !isAssignment && NeedsDestruction(element.Type) ? OpenPartialArray(to, element.Type) : null;
         ForEachElement(to, CreateInteger(0, SizeType), CreateInteger(count, SizeType), type, isReversed: false, (place, index) =>
-            EmitCall(GetFunction(function), GetReceiver(place, function), AddressOf(Element(from, index, type), Translate(function.FunctionType.ParameterTypes[0]))));
+        {
+            Advance(partial, index);
+            EmitCall(function, GetReceiver(place, function), AddressOf(Element(from, index, type), Translate(function.FunctionType.ParameterTypes[0])));
+        });
+        ClosePartialArray(partial);
     }
 
     // Calls
@@ -694,30 +870,33 @@ internal sealed partial class Gimplifier
         {
             if (call.Receiver is not null)
                 receiver = LowerPlace(call.Receiver);
-            arguments = LowerArguments(function.FunctionType, call.Arguments);
+            arguments = LowerArguments(function.FunctionType, call.Arguments, isReversed: IsAssignmentOperator(function));
         }
 
         if (function.IsDestructor && function.IsTrivial)
             return null;
 
         if (!function.HasThis)
-            return FinishCall(function.FunctionType, target, arguments, final => EmitCall(GetFunction(function), final));
+            return FinishCall(function.FunctionType, target, arguments, final => EmitCall(function, final));
 
         arguments = arguments.Insert(0, GetReceiver(receiver!, function));
         return FinishCall(function.FunctionType, target, arguments, final => call.IsVirtual
             ? EmitVirtualCall(function, receiver!, isDeleting: false, final)
-            : EmitCall(GetFunction(function), final));
+            : EmitCall(function, final));
     }
 
     private C.GimplePlace? LowerPointerCall(BoundCall call, C.GimplePlace? target)
     {
         BoundExpression callee = call.Callee!;
+        if (callee.Type.Type is MemberPointerTypeSymbol)
+            return LowerMemberPointerCall(call, target);
+
         var type = (FunctionTypeSymbol)((PointerTypeSymbol)callee.Type.Type).PointeeType.Type;
         C.FunctionType signature = GetSignature(type, null, []);
         C.GimpleValue code = callee is BoundConversion conversion && conversion.Conversion == ConversionKind.FunctionToPointer && conversion.Operand is BoundSymbolExpression symbol && symbol.Symbol is FunctionSymbol function
             ? CreateSymbolValue(GetFunction(function))
             : LowerValue(callee);
-        return FinishCall(type, target, LowerArguments(type, call.Arguments), final => EmitCall(code, signature, final));
+        return FinishCall(type, target, LowerArguments(type, call.Arguments), final => EmitCall(code, signature, final, isNothrow: type.IsNoexcept));
     }
 
     /// <summary>Emits a call and turns what it returns into the object, reference or value the expression stands for</summary>
@@ -743,12 +922,16 @@ internal sealed partial class Gimplifier
             or SyntaxKind.SlashEqualsToken or SyntaxKind.PercentEqualsToken or SyntaxKind.AmpersandEqualsToken or SyntaxKind.PipeEqualsToken
             or SyntaxKind.HatEqualsToken or SyntaxKind.LessThanLessThanEqualsToken or SyntaxKind.GreaterThanGreaterThanEqualsToken;
 
-    private ImmutableArray<C.GimpleValue> LowerArguments(FunctionTypeSymbol type, ImmutableArray<BoundExpression> arguments)
+    private ImmutableArray<C.GimpleValue> LowerArguments(FunctionTypeSymbol type, ImmutableArray<BoundExpression> arguments, bool isReversed = false)
     {
-        var values = ImmutableArray.CreateBuilder<C.GimpleValue>(arguments.Length);
+        var values = new C.GimpleValue[arguments.Length];
         for (int i = 0; i < arguments.Length; i++)
-            values.Add(LowerArgument(i < type.ParameterTypes.Length ? type.ParameterTypes[i] : arguments[i].Type.Unqualified, arguments[i]));
-        return values.MoveToImmutable();
+        {
+            int index = isReversed ? arguments.Length - 1 - i : i;
+            values[index] = LowerArgument(index < type.ParameterTypes.Length ? type.ParameterTypes[index] : arguments[index].Type.Unqualified, arguments[index]);
+        }
+
+        return [.. values];
     }
 
     private C.GimpleValue LowerArgument(QualifiedType type, BoundExpression argument)
@@ -771,7 +954,7 @@ internal sealed partial class Gimplifier
 
     // An array whose elements need destruction, or whose memory is freed by size, stores its length in front
     private long GetCookieSize(TypeSymbol element, FunctionSymbol? deallocator)
-        => NeedsDestruction(element) || deallocator?.Parameters.Length == 2
+        => NeedsDestruction(element) || deallocator?.TakesSize == true
             ? Math.Max(_facts.SizeOf(_facts.SizeType.Type), _facts.AlignOf(element))
             : 0;
 
@@ -783,12 +966,12 @@ internal sealed partial class Gimplifier
         QualifiedType elementType = expression.AllocatedType;
         C.QualifiedType element = Translate(elementType.Unqualified);
         C.GimpleValue? count = expression.Count is null ? null : LowerValue(expression.Count);
-        long cookie = count is null || IsPlacementForm(expression.Allocator) ? 0 : GetCookieSize(elementType.Type, expression.Deallocator);
+        long cookie = count is null || IsPlacementForm(expression.Allocator) ? 0 : GetCookieSize(elementType.Type, expression.HasPlacement ? null : expression.Deallocator);
         C.GimpleValue size = count is null ? CreateInteger(_facts.SizeOf(elementType.Type), SizeType) : GetArraySize(count, _facts.SizeOf(elementType.Type), cookie);
 
         FunctionTypeSymbol type = expression.Allocator.FunctionType;
         ImmutableArray<C.GimpleValue> arguments = [size, .. expression.PlacementArguments.Select((argument, index) => LowerArgument(index + 1 < type.ParameterTypes.Length ? type.ParameterTypes[index + 1] : argument.Type.Unqualified, argument))];
-        C.GimpleValue memory = EmitCall(GetFunction(expression.Allocator), arguments)!;
+        C.GimpleValue memory = EmitCall(expression.Allocator, arguments)!;
         C.QualifiedType resultType = PointerTo(element);
 
         // Only a function that promises not to throw reports failure by a null pointer
@@ -802,6 +985,20 @@ internal sealed partial class Gimplifier
             Emit(new C.GimpleCondStatement(C.GimpleTreeCode.NeExpr, memory, CreateZero(memory.Type), create, end));
             StartBlock(create);
             _state.ConditionalDepth++;
+        }
+
+        Cleanup? release = null;
+        if (expression.Initializer is not null && expression.Deallocator is FunctionSymbol deallocator && !IsPlacementForm(expression.Allocator))
+        {
+            C.GimpleValue allocated = memory;
+            release = new Cleanup(CleanupKind.Exception, () =>
+            {
+                if (expression.HasPlacement)
+                    EmitCall(deallocator, [Convert(allocated, GetFunction(deallocator).FunctionType!.Parameters[0].Type), .. arguments.Skip(1)]);
+                else
+                    Deallocate(deallocator, allocated, size, elementType.Type);
+            });
+            _state.Cleanups.Add(release);
         }
 
         if (cookie != 0)
@@ -819,6 +1016,8 @@ internal sealed partial class Gimplifier
                 InitializeAllocatedArray(result, elementType.Unqualified, count, initializer);
         }
 
+        if (release is not null)
+            _state.Cleanups.Remove(release);
         if (end is not null)
         {
             _state.ConditionalDepth--;
@@ -856,14 +1055,20 @@ internal sealed partial class Gimplifier
         switch (initializer)
         {
             case BoundZeroInitialization:
-                ForEachElement(start, CreateInteger(0, SizeType), count, element, isReversed: false, (place, _) => Zero(place));
+                ForEachElement(start, CreateInteger(0, SizeType), count, element, isReversed: false, (place, _) => ZeroObject(place, type.Type));
                 break;
 
             case BoundAggregate aggregate:
+                PartialArray? partial = NeedsDestruction(type.Type) ? OpenPartialArray(start, type.Type) : null;
                 foreach (BoundAggregateElement item in aggregate.Elements)
+                {
                     InitializeObject(new C.GimpleElementAccessExpression(start, CreateInteger(item.Index, DifferenceType), element), type, item.Value);
+                    Advance(partial, CreateInteger(item.Index + 1, SizeType));
+                }
+
                 if (aggregate.Filler is not null)
-                    FillElements(start, type, aggregate, count);
+                    FillElements(start, type, aggregate, count, partial);
+                ClosePartialArray(partial);
                 break;
 
             case BoundStringLiteral text:
@@ -895,9 +1100,11 @@ internal sealed partial class Gimplifier
         }
         else
         {
+            int depth = _state.Cleanups.Count;
+            _state.Cleanups.Add(new Cleanup(CleanupKind.Scope, () => Deallocate(expression.Deallocator, pointer, CreateInteger(_facts.SizeOf(type), SizeType), type)));
             if (expression.Destructor is not null)
                 Destroy(Dereference(pointer, objectType), type);
-            Deallocate(expression.Deallocator, pointer, CreateInteger(_facts.SizeOf(type), SizeType));
+            CloseCleanups(depth);
         }
 
         StartBlock(end);
@@ -913,7 +1120,7 @@ internal sealed partial class Gimplifier
         long cookie = GetCookieSize(type, expression.Deallocator);
         if (cookie == 0)
         {
-            Deallocate(expression.Deallocator, pointer, CreateZero(SizeType));
+            Deallocate(expression.Deallocator, pointer, CreateZero(SizeType), type);
             return;
         }
 
@@ -925,6 +1132,6 @@ internal sealed partial class Gimplifier
         }
 
         C.GimpleValue size = EmitBinary(C.GimpleTreeCode.PlusExpr, EmitBinary(C.GimpleTreeCode.MultExpr, count, CreateInteger(_facts.SizeOf(type), SizeType), SizeType), CreateInteger(cookie, SizeType), SizeType);
-        Deallocate(expression.Deallocator, EmitBinary(C.GimpleTreeCode.PointerPlusExpr, Convert(pointer, BytePointerType), CreateInteger(-cookie, DifferenceType), BytePointerType), size);
+        Deallocate(expression.Deallocator, EmitBinary(C.GimpleTreeCode.PointerPlusExpr, Convert(pointer, BytePointerType), CreateInteger(-cookie, DifferenceType), BytePointerType), size, type);
     }
 }

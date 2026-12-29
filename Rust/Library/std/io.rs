@@ -41,6 +41,14 @@ fn print_to(descriptor: i32, args: fmt::Arguments<'_>, label: &str) {
     }
 }
 
+// Tells about a panic, when nothing can be done about a failure to
+pub(crate) fn report(args: fmt::Arguments<'_>) {
+    let mut output = Output { descriptor: 2, len: 0, buf: [0; CAPACITY] };
+    if fmt::write(&mut output, args).is_ok() {
+        let _ = output.flush();
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
     print_to(1, args, "stdout");

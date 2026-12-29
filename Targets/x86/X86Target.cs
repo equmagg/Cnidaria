@@ -147,6 +147,9 @@ public sealed class X86ObjectSymbol
     public X86ObjectSymbolKind Kind { get; }
     public bool IsTentative { get; }
 
+    /// <summary>Tells that the lowest bit of the address of the code has to be free for other uses</summary>
+    public bool IsEven { get; init; }
+
     public X86ObjectSymbol(
         string name,
         string sectionName,
@@ -270,6 +273,11 @@ public enum X86ObjectRelocationKind : byte
     RipRelative32,
     /// <summary>The 32-bit distance from the relocated field itself to the symbol</summary>
     PcRelative32,
+    /// <summary>The 32-bit distance from the start of a PE image to the symbol</summary>
+    ImageRelative32,
+    /// <summary>Adds the place of a text label to a 32-bit data field, which with <see cref="TextSubtract32"/> gives a distance in the code</summary>
+    TextAdd32,
+    TextSubtract32,
 }
 
 [Flags]
@@ -1049,6 +1057,7 @@ public enum X86InstrKind : ushort
     Vfmsubadd231ps,
     Vfmsubadd231pd,
     Cmpxchg,
+    Cmpxchg8b,
     Xadd,
     Xchg,
     Mfence,

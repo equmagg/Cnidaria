@@ -12,6 +12,8 @@ public sealed class BuildOptions
     public string BuildTarget { get; init; } = "Build";
     public IReadOnlyDictionary<string, string> Properties { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     public BuildLimits Limits { get; init; } = BuildLimits.Default;
+    /// <summary>Stops the build and the compilers it runs, a source with a timeout bounds how long they take</summary>
+    /// <remarks>The build ends with an <see cref="OperationCanceledException"/> at the next check of the running stage</remarks>
     public CancellationToken CancellationToken { get; init; }
 
     public BuildOptions() { }

@@ -4,6 +4,7 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -153,143 +154,15 @@ static unsigned int __thread_area_entry;
 #endif
 
 #if defined(__arm__)
-// Helpers the kernel maps at fixed addresses into every ARM process, working on cores without exclusive loads
-#define __KUSER_MEMORY_BARRIER ((void (*)(void))0xffff0fa0ul)
-#define __KUSER_CMPXCHG ((int (*)(int, int, volatile int*))0xffff0fc0ul)
+// A helper that the kernel maps at a fixed address into every ARM process
 #define __KUSER_GET_TLS ((char* (*)(void))0xffff0fe0ul)
 #endif
 
-static int __atomic_cas(volatile int* address, int expected, int desired)
+// Gets the value from before, which is the expected one if the exchange took place
+static int __compare_exchange(volatile int* address, int expected, int desired)
 {
-#if defined(__x86_64__) || defined(__i386__)
-    int old = expected;
-    __asm__ volatile(
-        ".byte 0xf0\n"
-        "cmpxchg dword ptr[%[address]], %[desired]"
-        : [old] "+&{eax}"(old)
-        : [address] "r"(address), [desired] "r"(desired)
-        : "cc", "memory");
-    return old;
-#elif defined(__aarch64__)
-    int old;
-    int status;
-    __asm__ volatile(
-        ".L__atomic_cas_retry_%=:\n"
-        "ldaxr %w[old], [%[address]]\n"
-        "cmp %w[old], %w[expected]\n"
-        "b.ne .L__atomic_cas_done_%=\n"
-        "stlxr %w[status], %w[desired], [%[address]]\n"
-        "cbnz %w[status], .L__atomic_cas_retry_%=\n"
-        ".L__atomic_cas_done_%=:"
-        : [old] "=&r"(old), [status] "=&r"(status)
-        : [address] "r"(address), [expected] "r"(expected), [desired] "r"(desired)
-        : "cc", "memory");
-    return old;
-#elif defined(__arm__)
-    for (;;)
-    {
-        int old = *address;
-        if (old != expected)
-        {
-            __KUSER_MEMORY_BARRIER();
-            return old;
-        }
-        if (__KUSER_CMPXCHG(expected, desired, address) == 0)
-            return expected;
-    }
-#elif defined(__riscv_zacas)
-    long old = (long)expected;
-    __asm__ volatile(
-        "amocas.w.aqrl %[old], %[desired], (%[address])"
-        : [old] "+&r"(old)
-        : [address] "r"(address), [desired] "r"((long)desired)
-        : "memory");
-    return (int)old;
-#elif defined(__riscv)
-    long old;
-    long failed;
-    __asm__ volatile(
-        ".L__atomic_cas_retry_%=:\n"
-        "lr.w.aqrl %[old], (%[address])\n"
-        "bne %[old], %[expected], .L__atomic_cas_done_%=\n"
-        "sc.w.aqrl %[failed], %[desired], (%[address])\n"
-        "bnez %[failed], .L__atomic_cas_retry_%=\n"
-        ".L__atomic_cas_done_%=:"
-        : [old] "=&r"(old), [failed] "=&r"(failed)
-        : [address] "r"(address), [expected] "r"((long)expected), [desired] "r"((long)desired)
-        : "memory");
-    return (int)old;
-#endif
-}
-
-static int __atomic_swap(volatile int* address, int value)
-{
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile(
-        "xchg dword ptr[%[address]], %[value]"
-        : [value] "+&r"(value)
-        : [address] "r"(address)
-        : "memory");
-    return value;
-#elif defined(__riscv)
-    long old;
-    __asm__ volatile(
-        "amoswap.w.aqrl %[old], %[value], (%[address])"
-        : [old] "=&r"(old)
-        : [address] "r"(address), [value] "r"((long)value)
-        : "memory");
-    return (int)old;
-#elif defined(__aarch64__) || defined(__arm__)
-    for (;;)
-    {
-        int old = *address;
-        if (__atomic_cas(address, old, value) == old)
-            return old;
-    }
-#endif
-}
-
-static int __atomic_add(volatile int* address, int value)
-{
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile(
-        ".byte 0xf0\n"
-        "xadd dword ptr[%[address]], %[value]"
-        : [value] "+&r"(value)
-        : [address] "r"(address)
-        : "cc", "memory");
-    return value;
-#elif defined(__riscv)
-    long old;
-    __asm__ volatile(
-        "amoadd.w.aqrl %[old], %[value], (%[address])"
-        : [old] "=&r"(old)
-        : [address] "r"(address), [value] "r"((long)value)
-        : "memory");
-    return (int)old;
-#elif defined(__aarch64__) || defined(__arm__)
-    for (;;)
-    {
-        int old = *address;
-        if (__atomic_cas(address, old, old + value) == old)
-            return old;
-    }
-#endif
-}
-
-static int __atomic_load(volatile int* address)
-{
-    int value = *address;
-#if defined(__aarch64__)
-    __asm__ volatile("dmb ish" : : : "memory");
-#elif defined(__arm__)
-    __KUSER_MEMORY_BARRIER();
-#elif defined(__riscv)
-    __asm__ volatile("fence r, rw" : : : "memory");
-#else
-    __asm__ volatile("" : : : "memory");
-#endif
-    return value;
+    atomic_compare_exchange_strong(address, &expected, desired);
+    return expected;
 }
 
 static char* __thread_pointer(void)
@@ -403,20 +276,20 @@ void* __libc_thread_self(void)
 // Zero is free, one held, two held with someone waiting
 void __libc_lock(volatile int* word)
 {
-    if (__atomic_cas(word, 0, 1) == 0)
+    if (__compare_exchange(word, 0, 1) == 0)
         return;
-    while (__atomic_swap(word, 2) != 0)
+    while (atomic_exchange(word, 2) != 0)
         __futex(word, __FUTEX_WAIT | __FUTEX_PRIVATE, 2, (const struct timespec*)0, 0);
 }
 
 int __libc_trylock(volatile int* word)
 {
-    return __atomic_cas(word, 0, 1) == 0 ? 0 : EBUSY;
+    return __compare_exchange(word, 0, 1) == 0 ? 0 : EBUSY;
 }
 
 void __libc_unlock(volatile int* word)
 {
-    if (__atomic_swap(word, 0) == 2)
+    if (atomic_exchange(word, 0) == 2)
         __futex(word, __FUTEX_WAKE | __FUTEX_PRIVATE, 1, (const struct timespec*)0, 0);
 }
 
@@ -713,7 +586,7 @@ void pthread_exit(void* result)
     if (last)
         exit(0);
     // Whichever of the exit and a detach comes second frees the thread
-    if (__atomic_cas(&self->detach_state, __THREAD_JOINABLE, __THREAD_EXITING) == __THREAD_DETACHED && self->map_base != (char*)0)
+    if (__compare_exchange(&self->detach_state, __THREAD_JOINABLE, __THREAD_EXITING) == __THREAD_DETACHED && self->map_base != (char*)0)
     {
         __signal_mask(SIG_SETMASK, ~0ul);
         __syscall(__NR_set_tid_address, 0, 0, 0, 0, 0, 0);
@@ -731,7 +604,7 @@ int pthread_join(pthread_t thread, void** result)
         return EINVAL;
     for (;;)
     {
-        int tid = __atomic_load(&thread->tid);
+        int tid = atomic_load(&thread->tid);
         if (tid == 0)
             break;
         __futex(&thread->tid, __FUTEX_WAIT, tid, (const struct timespec*)0, 0);
@@ -745,7 +618,7 @@ int pthread_join(pthread_t thread, void** result)
 
 int pthread_detach(pthread_t thread)
 {
-    int state = __atomic_cas(&thread->detach_state, __THREAD_JOINABLE, __THREAD_DETACHED);
+    int state = __compare_exchange(&thread->detach_state, __THREAD_JOINABLE, __THREAD_DETACHED);
     if (state == __THREAD_EXITING)
         return pthread_join(thread, (void**)0);
     return state == __THREAD_JOINABLE ? 0 : EINVAL;
@@ -781,16 +654,16 @@ int pthread_sigmask(int how, const sigset_t* restrict set, sigset_t* restrict ol
 int pthread_once(pthread_once_t* once, void (*routine)(void))
 {
     volatile int* state = (volatile int*)once;
-    if (__atomic_load(state) == 2)
+    if (atomic_load(state) == 2)
         return 0;
-    if (__atomic_cas(state, 0, 1) == 0)
+    if (__compare_exchange(state, 0, 1) == 0)
     {
         routine();
-        __atomic_swap(state, 2);
+        atomic_exchange(state, 2);
         __futex_wake(state, INT_MAX, 0);
         return 0;
     }
-    while (__atomic_load(state) == 1)
+    while (atomic_load(state) == 1)
         __futex_wait(state, 1, 0, (const struct timespec*)0, CLOCK_REALTIME);
     return 0;
 }
@@ -931,9 +804,9 @@ int pthread_attr_setstack(pthread_attr_t* attr, void* stack, size_t size)
 static int __mutex_acquire(pthread_mutex_t* mutex, const struct timespec* deadline)
 {
     int shared = (mutex->__kind & __MUTEX_SHARED) != 0;
-    if (__atomic_cas(&mutex->__lock, 0, 1) == 0)
+    if (__compare_exchange(&mutex->__lock, 0, 1) == 0)
         return 0;
-    while (__atomic_swap(&mutex->__lock, 2) != 0)
+    while (atomic_exchange(&mutex->__lock, 2) != 0)
     {
         long result = __futex_wait(&mutex->__lock, 2, shared, deadline, CLOCK_REALTIME);
         if (result == -ETIMEDOUT || result == -EINVAL)
@@ -961,7 +834,7 @@ static int __mutex_lock(pthread_mutex_t* mutex, const struct timespec* deadline,
         }
     }
     if (!wait)
-        result = __atomic_cas(&mutex->__lock, 0, 1) == 0 ? 0 : EBUSY;
+        result = __compare_exchange(&mutex->__lock, 0, 1) == 0 ? 0 : EBUSY;
     else
         result = __mutex_acquire(mutex, deadline);
     if (result == 0 && type != PTHREAD_MUTEX_NORMAL)
@@ -1016,7 +889,7 @@ int pthread_mutex_unlock(pthread_mutex_t* mutex)
         }
         mutex->__owner = 0;
     }
-    if (__atomic_swap(&mutex->__lock, 0) == 2)
+    if (atomic_exchange(&mutex->__lock, 0) == 2)
         __futex_wake(&mutex->__lock, 1, (mutex->__kind & __MUTEX_SHARED) != 0);
     return 0;
 }
@@ -1084,16 +957,16 @@ static int __cond_wait(pthread_cond_t* cond, pthread_mutex_t* mutex, const struc
     long waited;
     if (__deadline_invalid(deadline))
         return EINVAL;
-    __atomic_add(&cond->__waiters, 1);
+    atomic_fetch_add(&cond->__waiters, 1);
     sequence = cond->__sequence;
     result = pthread_mutex_unlock(mutex);
     if (result != 0)
     {
-        __atomic_add(&cond->__waiters, -1);
+        atomic_fetch_add(&cond->__waiters, -1);
         return result;
     }
     waited = __futex_wait(&cond->__sequence, sequence, cond->__shared, deadline, cond->__clock);
-    __atomic_add(&cond->__waiters, -1);
+    atomic_fetch_add(&cond->__waiters, -1);
     __mutex_lock(mutex, (const struct timespec*)0, 1);
     return waited == -ETIMEDOUT ? ETIMEDOUT : 0;
 }
@@ -1110,16 +983,16 @@ int pthread_cond_timedwait(pthread_cond_t* restrict cond, pthread_mutex_t* restr
 
 int pthread_cond_signal(pthread_cond_t* cond)
 {
-    __atomic_add(&cond->__sequence, 1);
-    if (__atomic_load(&cond->__waiters) != 0)
+    atomic_fetch_add(&cond->__sequence, 1);
+    if (atomic_load(&cond->__waiters) != 0)
         __futex_wake(&cond->__sequence, 1, cond->__shared);
     return 0;
 }
 
 int pthread_cond_broadcast(pthread_cond_t* cond)
 {
-    __atomic_add(&cond->__sequence, 1);
-    if (__atomic_load(&cond->__waiters) != 0)
+    atomic_fetch_add(&cond->__sequence, 1);
+    if (atomic_load(&cond->__waiters) != 0)
         __futex_wake(&cond->__sequence, INT_MAX, cond->__shared);
     return 0;
 }
@@ -1190,14 +1063,14 @@ int pthread_rwlock_tryrdlock(pthread_rwlock_t* rwlock)
             return EBUSY;
         if (readers == __RWLOCK_WRITER - 1)
             return EAGAIN;
-        if (__atomic_cas(&rwlock->__lock, value, value + 1) == value)
+        if (__compare_exchange(&rwlock->__lock, value, value + 1) == value)
             return 0;
     }
 }
 
 int pthread_rwlock_trywrlock(pthread_rwlock_t* rwlock)
 {
-    return __atomic_cas(&rwlock->__lock, 0, __RWLOCK_WRITER) == 0 ? 0 : EBUSY;
+    return __compare_exchange(&rwlock->__lock, 0, __RWLOCK_WRITER) == 0 ? 0 : EBUSY;
 }
 
 static int __rwlock_wait(pthread_rwlock_t* rwlock, int writer, const struct timespec* deadline)
@@ -1214,10 +1087,10 @@ static int __rwlock_wait(pthread_rwlock_t* rwlock, int writer, const struct time
         value = rwlock->__lock;
         if ((value & __RWLOCK_WRITER) == 0 || (!writer && (value & __RWLOCK_WRITER) != __RWLOCK_WRITER))
             continue;
-        __atomic_add(&rwlock->__waiters, 1);
-        __atomic_cas(&rwlock->__lock, value, value | __RWLOCK_WAITERS);
+        atomic_fetch_add(&rwlock->__waiters, 1);
+        __compare_exchange(&rwlock->__lock, value, value | __RWLOCK_WAITERS);
         waited = __futex_wait(&rwlock->__lock, value | __RWLOCK_WAITERS, rwlock->__shared, deadline, CLOCK_REALTIME);
-        __atomic_add(&rwlock->__waiters, -1);
+        atomic_fetch_add(&rwlock->__waiters, -1);
         if (waited == -ETIMEDOUT)
             return ETIMEDOUT;
     }
@@ -1255,7 +1128,7 @@ int pthread_rwlock_unlock(pthread_rwlock_t* rwlock)
         readers = value & __RWLOCK_WRITER;
         waiters = rwlock->__waiters;
         next = readers == __RWLOCK_WRITER || readers == 1 ? 0 : value - 1;
-    } while (__atomic_cas(&rwlock->__lock, value, next) != value);
+    } while (__compare_exchange(&rwlock->__lock, value, next) != value);
     if (next == 0 && (waiters != 0 || value < 0))
         __futex_wake(&rwlock->__lock, readers == __RWLOCK_WRITER ? INT_MAX : 1, rwlock->__shared);
     return 0;
@@ -1303,19 +1176,19 @@ int pthread_spin_destroy(pthread_spinlock_t* lock)
 // On a single hart the holder runs only once the spinner yields
 int pthread_spin_lock(pthread_spinlock_t* lock)
 {
-    while (__atomic_swap(lock, 1) != 0)
+    while (atomic_exchange(lock, 1) != 0)
         sched_yield();
     return 0;
 }
 
 int pthread_spin_trylock(pthread_spinlock_t* lock)
 {
-    return __atomic_swap(lock, 1) == 0 ? 0 : EBUSY;
+    return atomic_exchange(lock, 1) == 0 ? 0 : EBUSY;
 }
 
 int pthread_spin_unlock(pthread_spinlock_t* lock)
 {
-    __atomic_swap(lock, 0);
+    atomic_exchange(lock, 0);
     return 0;
 }
 
@@ -1338,15 +1211,15 @@ int pthread_barrier_destroy(pthread_barrier_t* barrier)
 
 int pthread_barrier_wait(pthread_barrier_t* barrier)
 {
-    int sequence = __atomic_load(&barrier->__sequence);
-    if ((unsigned int)__atomic_add(&barrier->__count, 1) + 1u == barrier->__limit)
+    int sequence = atomic_load(&barrier->__sequence);
+    if ((unsigned int)atomic_fetch_add(&barrier->__count, 1) + 1u == barrier->__limit)
     {
         barrier->__count = 0;
-        __atomic_add(&barrier->__sequence, 1);
+        atomic_fetch_add(&barrier->__sequence, 1);
         __futex_wake(&barrier->__sequence, INT_MAX, barrier->__shared);
         return PTHREAD_BARRIER_SERIAL_THREAD;
     }
-    while (__atomic_load(&barrier->__sequence) == sequence)
+    while (atomic_load(&barrier->__sequence) == sequence)
         __futex_wait(&barrier->__sequence, sequence, barrier->__shared, (const struct timespec*)0, CLOCK_REALTIME);
     return 0;
 }
@@ -1466,7 +1339,7 @@ int sem_trywait(sem_t* semaphore)
             errno = EAGAIN;
             return -1;
         }
-        if (__atomic_cas(&semaphore->__value, value, value - 1) == value)
+        if (__compare_exchange(&semaphore->__value, value, value - 1) == value)
             return 0;
     }
 }
@@ -1479,7 +1352,7 @@ int sem_timedwait(sem_t* restrict semaphore, const struct timespec* restrict dea
         int value = semaphore->__value;
         if (value > 0)
         {
-            if (__atomic_cas(&semaphore->__value, value, value - 1) == value)
+            if (__compare_exchange(&semaphore->__value, value, value - 1) == value)
                 return 0;
             continue;
         }
@@ -1488,9 +1361,9 @@ int sem_timedwait(sem_t* restrict semaphore, const struct timespec* restrict dea
             errno = EINVAL;
             return -1;
         }
-        __atomic_add(&semaphore->__waiters, 1);
+        atomic_fetch_add(&semaphore->__waiters, 1);
         waited = __futex_wait(&semaphore->__value, 0, semaphore->__shared, deadline, CLOCK_REALTIME);
-        __atomic_add(&semaphore->__waiters, -1);
+        atomic_fetch_add(&semaphore->__waiters, -1);
         if (waited == -ETIMEDOUT || waited == -EINTR)
         {
             errno = (int)-waited;
@@ -1514,10 +1387,10 @@ int sem_post(sem_t* semaphore)
             errno = EOVERFLOW;
             return -1;
         }
-        if (__atomic_cas(&semaphore->__value, value, value + 1) == value)
+        if (__compare_exchange(&semaphore->__value, value, value + 1) == value)
             break;
     }
-    if (__atomic_load(&semaphore->__waiters) != 0)
+    if (atomic_load(&semaphore->__waiters) != 0)
         __futex_wake(&semaphore->__value, 1, semaphore->__shared);
     return 0;
 }

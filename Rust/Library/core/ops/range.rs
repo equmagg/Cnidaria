@@ -143,3 +143,39 @@ impl<Idx: crate::fmt::Debug> crate::fmt::Debug for Range<Idx> {
         self.end.fmt(f)
     }
 }
+
+impl crate::fmt::Debug for RangeFull {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl<Idx: crate::fmt::Debug> crate::fmt::Debug for RangeFrom<Idx> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        self.start.fmt(f)?;
+        f.write_str("..")
+    }
+}
+
+impl<Idx: crate::fmt::Debug> crate::fmt::Debug for RangeTo<Idx> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.write_str("..")?;
+        self.end.fmt(f)
+    }
+}
+
+impl<Idx: crate::fmt::Debug> crate::fmt::Debug for RangeInclusive<Idx> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        self.start.fmt(f)?;
+        f.write_str("..=")?;
+        self.end.fmt(f)?;
+        if self.exhausted { f.write_str(", exhausted") } else { Ok(()) }
+    }
+}
+
+impl<Idx: crate::fmt::Debug> crate::fmt::Debug for RangeToInclusive<Idx> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.write_str("..=")?;
+        self.end.fmt(f)
+    }
+}

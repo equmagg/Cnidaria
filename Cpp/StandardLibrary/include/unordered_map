@@ -1,0 +1,68 @@
+#pragma once
+
+#include <__hash_table>
+
+namespace std
+{
+template<class Key, class T, class Hash = hash<Key>, class Equal = equal_to<Key>, class Allocator = allocator<pair<const Key, T>>>
+class unordered_map : public __hash_table<Key, pair<const Key, T>, __first_key, Hash, Equal, Allocator, false>
+{
+    using Table = __hash_table<Key, pair<const Key, T>, __first_key, Hash, Equal, Allocator, false>;
+
+public:
+    using mapped_type = T;
+    using typename Table::const_iterator;
+    using typename Table::iterator;
+
+    unordered_map() = default;
+    using Table::Table;
+    using Table::operator=;
+
+    T& operator[](const Key& key) { return try_emplace(key).first->second; }
+    T& operator[](Key&& key) { return try_emplace(std::move(key)).first->second; }
+    T& at(const Key& key)
+    {
+        const iterator item = this->find(key);
+        if (item == this->end())
+            __throw_out_of_range("unordered_map::at");
+        return item->second;
+    }
+    const T& at(const Key& key) const
+    {
+        const const_iterator item = this->find(key);
+        if (item == this->end())
+            __throw_out_of_range("unordered_map::at");
+        return item->second;
+    }
+
+    template<class... Args> pair<iterator, bool> try_emplace(const Key& key, Args&&... args) { return this->add_key(key, std::forward<Args>(args)...); }
+    template<class... Args> pair<iterator, bool> try_emplace(Key&& key, Args&&... args) { return this->add_key(std::move(key), std::forward<Args>(args)...); }
+    template<class U> pair<iterator, bool> insert_or_assign(const Key& key, U&& value) { return this->set_key(key, std::forward<U>(value)); }
+    template<class U> pair<iterator, bool> insert_or_assign(Key&& key, U&& value) { return this->set_key(std::move(key), std::forward<U>(value)); }
+};
+
+template<class Key, class T, class Hash = hash<Key>, class Equal = equal_to<Key>, class Allocator = allocator<pair<const Key, T>>>
+class unordered_multimap : public __hash_table<Key, pair<const Key, T>, __first_key, Hash, Equal, Allocator, true>
+{
+    using Table = __hash_table<Key, pair<const Key, T>, __first_key, Hash, Equal, Allocator, true>;
+
+public:
+    using mapped_type = T;
+
+    unordered_multimap() = default;
+    using Table::Table;
+    using Table::operator=;
+};
+
+template<class It, class H = hash<__key_of<It>>, class E = equal_to<__key_of<It>>, class A = allocator<pair<const __key_of<It>, __mapped_of<It>>>> requires __input_iterator<It>
+unordered_map(It, It, size_t = 0, H = H(), E = E(), A = A()) -> unordered_map<__key_of<It>, __mapped_of<It>, H, E, A>;
+template<class K, class T, class H = hash<K>, class E = equal_to<K>, class A = allocator<pair<const K, T>>>
+unordered_map(initializer_list<pair<K, T>>, size_t = 0, H = H(), E = E(), A = A()) -> unordered_map<K, T, H, E, A>;
+template<class It, class H = hash<__key_of<It>>, class E = equal_to<__key_of<It>>, class A = allocator<pair<const __key_of<It>, __mapped_of<It>>>> requires __input_iterator<It>
+unordered_multimap(It, It, size_t = 0, H = H(), E = E(), A = A()) -> unordered_multimap<__key_of<It>, __mapped_of<It>, H, E, A>;
+template<class K, class T, class H = hash<K>, class E = equal_to<K>, class A = allocator<pair<const K, T>>>
+unordered_multimap(initializer_list<pair<K, T>>, size_t = 0, H = H(), E = E(), A = A()) -> unordered_multimap<K, T, H, E, A>;
+
+template<class K, class T, class H, class E, class A> void swap(unordered_map<K, T, H, E, A>& left, unordered_map<K, T, H, E, A>& right) noexcept { left.swap(right); }
+template<class K, class T, class H, class E, class A> void swap(unordered_multimap<K, T, H, E, A>& left, unordered_multimap<K, T, H, E, A>& right) noexcept { left.swap(right); }
+}

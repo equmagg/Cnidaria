@@ -1,0 +1,162 @@
+#pragma once
+
+#include <bit>
+#include <compare>
+#include <limits>
+
+namespace std
+{
+template<class T>
+class reference_wrapper
+{
+public:
+    using type = T;
+
+    template<class U> requires (!is_same_v<remove_cvref_t<U>, reference_wrapper> && is_convertible_v<U, T&>)
+    constexpr reference_wrapper(U&& value) noexcept : _target(std::addressof(static_cast<T&>(std::forward<U>(value)))) {}
+
+    constexpr operator T&() const noexcept { return *_target; }
+    constexpr T& get() const noexcept { return *_target; }
+
+    template<class... Args> requires is_invocable_v<T&, Args...>
+    constexpr invoke_result_t<T&, Args...> operator()(Args&&... args) const { return std::invoke(*_target, std::forward<Args>(args)...); }
+
+private:
+    T* _target;
+};
+
+template<class T> reference_wrapper(T&) -> reference_wrapper<T>;
+
+template<class T> constexpr reference_wrapper<T> ref(T& value) noexcept { return reference_wrapper<T>(value); }
+template<class T> constexpr reference_wrapper<T> ref(reference_wrapper<T> value) noexcept { return value; }
+template<class T> void ref(const T&&) = delete;
+template<class T> constexpr reference_wrapper<const T> cref(const T& value) noexcept { return reference_wrapper<const T>(value); }
+template<class T> constexpr reference_wrapper<const T> cref(reference_wrapper<T> value) noexcept { return value.get(); }
+template<class T> void cref(const T&&) = delete;
+
+// Operators as objects
+#define __OPERATOR_OBJECT(name, sign, result) \
+    template<class T = void> struct name \
+    { \
+        constexpr result operator()(const T& left, const T& right) const { return left sign right; } \
+    }; \
+    template<> struct name<void> \
+    { \
+        using is_transparent = void; \
+        template<class T, class U> \
+        constexpr auto operator()(T&& left, U&& right) const -> decltype(std::forward<T>(left) sign std::forward<U>(right)) \
+        { \
+            return std::forward<T>(left) sign std::forward<U>(right); \
+        } \
+    };
+
+__OPERATOR_OBJECT(plus, +, T)
+__OPERATOR_OBJECT(minus, -, T)
+__OPERATOR_OBJECT(multiplies, *, T)
+__OPERATOR_OBJECT(divides, /, T)
+__OPERATOR_OBJECT(modulus, %, T)
+__OPERATOR_OBJECT(bit_and, &, T)
+__OPERATOR_OBJECT(bit_or, |, T)
+__OPERATOR_OBJECT(bit_xor, ^, T)
+__OPERATOR_OBJECT(logical_and, &&, bool)
+__OPERATOR_OBJECT(logical_or, ||, bool)
+__OPERATOR_OBJECT(equal_to, ==, bool)
+__OPERATOR_OBJECT(not_equal_to, !=, bool)
+__OPERATOR_OBJECT(less, <, bool)
+__OPERATOR_OBJECT(greater, >, bool)
+__OPERATOR_OBJECT(less_equal, <=, bool)
+__OPERATOR_OBJECT(greater_equal, >=, bool)
+#undef __OPERATOR_OBJECT
+
+#define __OPERATOR_OBJECT(name, sign, result) \
+    template<class T = void> struct name \
+    { \
+        constexpr result operator()(const T& value) const { return sign value; } \
+    }; \
+    template<> struct name<void> \
+    { \
+        using is_transparent = void; \
+        template<class T> constexpr auto operator()(T&& value) const -> decltype(sign std::forward<T>(value)) { return sign std::forward<T>(value); } \
+    };
+
+__OPERATOR_OBJECT(negate, -, T)
+__OPERATOR_OBJECT(logical_not, !, bool)
+__OPERATOR_OBJECT(bit_not, ~, T)
+#undef __OPERATOR_OBJECT
+
+struct identity
+{
+    using is_transparent = void;
+    template<class T> constexpr T&& operator()(T&& value) const noexcept { return std::forward<T>(value); }
+};
+
+template<class F> concept __transparent = requires { typename F::is_transparent; };
+
+// Hashing
+template<class T> struct hash;
+
+constexpr size_t __mix_hash(unsigned long long value) noexcept
+{
+    value ^= value >> 32;
+    value *= 0xD6E8FEB86659FD93u;
+    value ^= value >> 32;
+    return static_cast<size_t>(value);
+}
+
+constexpr size_t __combine_hashes(size_t left, size_t right) noexcept { return std::__mix_hash((left * 0x9E3779B97F4A7C15u) ^ right); }
+
+inline size_t __hash_bytes(const void* data, size_t size) noexcept
+{
+    const unsigned char* bytes = static_cast<const unsigned char*>(data);
+    unsigned long long state = size * 0x9E3779B97F4A7C15u;
+    for (; size >= 8; size -= 8, bytes += 8)
+    {
+        unsigned long long word;
+        memcpy(&word, bytes, 8);
+        state = (state ^ word) * 0xD6E8FEB86659FD93u;
+        state ^= state >> 32;
+    }
+
+    unsigned long long rest = 0;
+    for (size_t i = 0; i < size; ++i)
+        rest |= static_cast<unsigned long long>(bytes[i]) << i * 8;
+    return std::__mix_hash((state ^ rest) * 0xD6E8FEB86659FD93u);
+}
+
+template<class T> requires (is_integral_v<T> || is_enum_v<T>)
+struct hash<T>
+{
+    constexpr size_t operator()(T value) const noexcept
+    {
+        if constexpr (sizeof(T) > 8)
+            return std::__combine_hashes(static_cast<size_t>(static_cast<unsigned __int128>(value) >> 64), static_cast<size_t>(value));
+        else if constexpr (sizeof(T) > sizeof(size_t))
+            return std::__mix_hash(static_cast<unsigned long long>(value));
+        else
+            return static_cast<size_t>(value);
+    }
+};
+
+template<class T> requires is_floating_point_v<T>
+struct hash<T>
+{
+    size_t operator()(T value) const noexcept
+    {
+        // Both zeros are equal
+        using Bits = conditional_t<sizeof(T) == 4, unsigned int, unsigned long long>;
+        return value == 0 ? 0 : std::__mix_hash(std::bit_cast<Bits>(value));
+    }
+};
+
+template<class T>
+struct hash<T*>
+{
+    size_t operator()(T* value) const noexcept { return reinterpret_cast<size_t>(value); }
+};
+
+template<>
+struct hash<nullptr_t>
+{
+    constexpr size_t operator()(nullptr_t) const noexcept { return 0; }
+};
+}

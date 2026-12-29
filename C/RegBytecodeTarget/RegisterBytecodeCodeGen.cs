@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Cnidaria.Cs;
 
 namespace Cnidaria.C;
@@ -106,7 +107,7 @@ public sealed class RegisterBytecodeProgram
         }
 
         RegisterCStringWriteInternalCall(runtimeTypes, printfMethodId);
-        RegisterHeapMapInternalCall(runtimeTypes);
+        RegisterMarshalInternalCalls(runtimeTypes);
     }
 
     private static void SplitTypeFullName(string full, out string ns, out string name)
@@ -142,14 +143,15 @@ public sealed class RegisterBytecodeProgram
         runtimeTypes.RegisterSyntheticStaticMethod(console, "_Write", voidType, new[] { bytePointer }, InternalCallImplFlag, methodId);
     }
 
-    private static void RegisterHeapMapInternalCall(RuntimeTypeSystem runtimeTypes)
+    private static void RegisterMarshalInternalCalls(RuntimeTypeSystem runtimeTypes)
     {
-        if (TryGetMethod(runtimeTypes, RegisterBytecodeCodeGenerator.HeapMapMethodId, out _))
-            return;
-
         var marshal = runtimeTypes.RegisterSyntheticType("std", "System.Runtime.InteropServices", "Marshal", RuntimeTypeKind.Class);
         var bytePointer = runtimeTypes.GetPointerType(GetRuntimePrimitive(runtimeTypes, BuiltinTypeKind.UnsignedChar));
-        runtimeTypes.RegisterSyntheticStaticMethod(marshal, "_TryAllocHGlobal", bytePointer, new[] { bytePointer }, InternalCallImplFlag, RegisterBytecodeCodeGenerator.HeapMapMethodId);
+        foreach ((int methodId, string name, int parameterCount) in RegisterBytecodeLinker.MarshalCalls)
+        {
+            if (!TryGetMethod(runtimeTypes, methodId, out _))
+                runtimeTypes.RegisterSyntheticStaticMethod(marshal, name, bytePointer, [.. Enumerable.Repeat(bytePointer, parameterCount)], InternalCallImplFlag, methodId);
+        }
     }
 
     private static RuntimeType MapRuntimeType(RuntimeTypeSystem runtimeTypes, QualifiedType type, TargetInfo target)
@@ -266,7 +268,6 @@ public sealed class RegisterBytecodeCodeGenerator
 {
     public const int FirstCMethodId = 10_000_000;
     public const int PrintfMethodId = RegisterBytecodeLinker.CStringWriteMethodId;
-    public const int HeapMapMethodId = RegisterBytecodeLinker.CHeapMapMethodId;
 
     private static readonly MachineRegister Sp = MachineRegister.X2;
     private static readonly MachineRegister GpScratch0 = MachineRegister.X5;
@@ -300,6 +301,7 @@ public sealed class RegisterBytecodeCodeGenerator
     private readonly List<(int Pc, GimpleLabel Label)> _labelAddressFixups = new();
     private readonly Dictionary<GimpleLabel, int> _labelAddressPcs = new();
     private readonly Dictionary<LirBlock, List<GimpleLabel>> _labelAddressBlocks = new();
+    private readonly Dictionary<string, int> _clauseBlobs = new(StringComparer.Ordinal);
     private int _entryMethodId;
     private int _writableGlobalDataBlobOffset = -1;
     private readonly List<GlobalPointerFixup> _globalPointerFixups = new();
@@ -374,8 +376,12 @@ public sealed class RegisterBytecodeCodeGenerator
 
         for (var unitIndex = 0; unitIndex < _units.Length; unitIndex++)
         {
-            foreach (var function in _units[unitIndex].Module.Functions)
+            LirModule module = _units[unitIndex].Module;
+            foreach (var function in module.Functions)
+            {
+                module.SemanticModel.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
                 EmitFunction(function, unitIndex);
+            }
         }
 
         var flags = ImageFlags.LittleEndian;
@@ -473,8 +479,21 @@ public sealed class RegisterBytecodeCodeGenerator
     private static bool IsIntrinsicCallee(FunctionSymbol function)
         => function.IntrinsicKind == RuntimeIntrinsicKind.BuiltinVaStart
            || function.IntrinsicKind == RuntimeIntrinsicKind.CStringWrite
-           || function.IntrinsicKind is RuntimeIntrinsicKind.HeapMap or RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore
+           || MarshalMethodId(function) is not null
+           || function.IntrinsicKind is RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore
            || function.Name == StandardHeaders.PrintfIntrinsicName;
+
+    private static int? MarshalMethodId(FunctionSymbol function)
+        => function.IntrinsicKind switch
+        {
+            RuntimeIntrinsicKind.HeapMap => RegisterBytecodeLinker.CHeapMapMethodId,
+            RuntimeIntrinsicKind.UnwindQuery => RegisterBytecodeLinker.CUnwindQueryMethodId,
+            RuntimeIntrinsicKind.UnwindLand => RegisterBytecodeLinker.CUnwindLandMethodId,
+            _ => null,
+        };
+
+    private bool IsInternalMethod(int methodId)
+        => RegisterBytecodeLinker.IsMarshalCall(methodId) || _hostExternMethodIds.Contains(methodId);
 
     private int ResolveEntryMethodId(string entryFunctionName)
     {
@@ -503,7 +522,6 @@ public sealed class RegisterBytecodeCodeGenerator
             _runtimeMethodsById[methodId] = _runtimeTypes.GetMethodById(methodId);
 
         _runtimeMethodsById[PrintfMethodId] = _runtimeTypes.GetMethodById(PrintfMethodId);
-        _runtimeMethodsById[HeapMapMethodId] = _runtimeTypes.GetMethodById(HeapMapMethodId);
     }
 
     private void CreateMethodEntryLabels()
@@ -664,7 +682,7 @@ public sealed class RegisterBytecodeCodeGenerator
                 }
                 else
                 {
-                    var alignment = Math.Min(16, Math.Max(1, _target.AlignOf(global.Type)));
+                    var alignment = Math.Min(16, Math.Max(_target.AlignOf(global.Type), (global.Symbol as VariableSymbol)?.Alignment ?? 1));
                     var offset = AlignTo(writableGlobalData.Count, alignment);
                     while (writableGlobalData.Count < offset)
                         writableGlobalData.Add(0);
@@ -985,10 +1003,12 @@ public sealed class RegisterBytecodeCodeGenerator
 
         var context = new FunctionEmissionContext(this, function, unitIndex, allocation, labels, jumpOnlyBlocks);
         _assembler.BeginMethod(methodId, GetMethodEntryLabel(methodId), -1, ToStackFrameLayout(allocation.Frame));
+        int entryPc = _assembler.Pc;
         context.EmitPrologue();
         context.EmitBlocks();
         if (!_assembler.EndsWithoutFallthrough)
             context.EmitImplicitFallthroughTrap();
+        context.EmitCallSites(entryPc);
         _assembler.EndMethod();
     }
 
@@ -1094,6 +1114,8 @@ public sealed class RegisterBytecodeCodeGenerator
         private readonly IReadOnlyDictionary<LirBlock, LirBlock> _jumpOnlyBlocks;
         private readonly Assembler _asm;
         private LirBlock? _currentBlock;
+        private readonly List<(int Pc, LirBlock? LandingPad)> _callSites = new();
+        private readonly Dictionary<LirBlock, int> _landingPadPcs = new();
 
         public FunctionEmissionContext(
             RegisterBytecodeCodeGenerator owner,
@@ -1143,6 +1165,7 @@ public sealed class RegisterBytecodeCodeGenerator
             foreach (var pair in frame.SavedRegisterOffsets.OrderBy(static p => p.Value))
             {
                 var op = IsFloatRegister(pair.Key) ? Op.StF64 : Op.StI8;
+                _asm.AddUnwind(new UnwindRecord(_asm.Pc, UnwindCodeKind.SaveCalleeSavedRegister, pair.Key, pair.Value, 8));
                 EmitMem(op, pair.Key, MachineRegister.Invalid, pair.Value, MachineRegister.Invalid, MemoryBase.StackPointer, alignment: 8);
             }
 
@@ -1247,6 +1270,8 @@ public sealed class RegisterBytecodeCodeGenerator
                     foreach (GimpleLabel addressLabel in addressLabels)
                         _owner._labelAddressPcs.Add(addressLabel, _asm.Pc);
                 }
+                if (block.IsLandingPad)
+                    _landingPadPcs.Add(block, _asm.Pc);
                 foreach (var instruction in block.Instructions)
                     EmitInstruction(instruction);
             }
@@ -1378,6 +1403,10 @@ public sealed class RegisterBytecodeCodeGenerator
                     break;
 
                 case LirInstructionKind.Unreachable:
+                    break;
+
+                case LirInstructionKind.LandingPad:
+                    EmitLandingPad(instruction);
                     break;
 
                 default:
@@ -1942,7 +1971,7 @@ public sealed class RegisterBytecodeCodeGenerator
                     return;
                 }
 
-                var isHostExtern = methodId == HeapMapMethodId || _owner._hostExternMethodIds.Contains(methodId);
+                var isHostExtern = _owner.IsInternalMethod(methodId);
                 var directCallFlags = BuildCallFlags(instruction);
                 MarshalCallArguments(instruction, startOperand: 1);
                 PrepareVariadicCall(instruction);
@@ -1950,6 +1979,7 @@ public sealed class RegisterBytecodeCodeGenerator
                     EmitInternalCall(methodId, directCallFlags);
                 else
                     EmitManagedDirectCall(methodId, directCallFlags);
+                RecordCallSite(instruction);
                 EmitCallResult(instruction);
                 return;
             }
@@ -1959,7 +1989,74 @@ public sealed class RegisterBytecodeCodeGenerator
                 PrepareVariadicCall(instruction);
                 var target = LoadOperand(callee, GpScratch0);
                 EmitRawIndirectCall(target, indirectCallFlags);
+                RecordCallSite(instruction);
                 EmitCallResult(instruction);
+            }
+        }
+
+        private void RecordCallSite(LirInstruction call)
+        {
+            if (call.Target is not null || call.TerminatesUnwind)
+                _callSites.Add((_asm.Pc - 1, call.Target));
+        }
+
+        public void EmitCallSites(int entryPc)
+        {
+            foreach ((int pc, LirBlock? landingPad) in _callSites)
+            {
+                int target = landingPad is null ? 0 : _landingPadPcs[landingPad] - entryPc;
+                _asm.AddUnwind(new UnwindRecord(pc, UnwindCodeKind.CallSite, MachineRegister.Invalid, EncodeClauses(landingPad?.Instructions[0]), target));
+            }
+        }
+
+        // A header with the clause count above a cleanup bit, or 1 for a call that ends the program, then a place in the global data and the selector for each clause
+        private int EncodeClauses(LirInstruction? receiver)
+        {
+            var words = new List<int>();
+            if (receiver?.SourceStatement is not GimpleLandingPadStatement pad)
+            {
+                words.Add(UnwindRecord.TerminatingCallSite);
+            }
+            else
+            {
+                words.Add(pad.Clauses.Length << 2 | (pad.HasCleanup ? 2 : 0));
+                foreach (GimpleCatchClause clause in pad.Clauses)
+                {
+                    if (clause.Type is null)
+                        words.Add(-1);
+                    else if (_owner.TryGetGlobalStorage(clause.Type, _unitIndex, out GlobalStorage storage) && storage.IsWritable)
+                        words.Add(storage.WritableOffset);
+                    else
+                        throw new NotSupportedException($"The type information '{clause.Type.Name}' has no place in the global data.");
+                    words.Add(clause.Selector);
+                }
+            }
+
+            string key = string.Join(',', words);
+            if (!_owner._clauseBlobs.TryGetValue(key, out int offset))
+            {
+                offset = _asm.AddBlob(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(words)));
+                _owner._clauseBlobs.Add(key, offset);
+            }
+            return offset;
+        }
+
+        // No value lives in a caller-saved register across an unwind, so any of them can hold the selector while the exception moves into its register
+        private void EmitLandingPad(LirInstruction instruction)
+        {
+            MachineRegister selector = CAbi.LandingPadSelectorRegister(_owner._target);
+            if (instruction.Result is not null && GetWritableRegister(instruction.Result, GpScratch0, FpScratch0) == selector)
+            {
+                MoveRegister(GpScratch0, selector);
+                selector = GpScratch0;
+            }
+
+            EmitCallResult(instruction);
+            if (instruction.ParallelCopies is [LirParallelCopy copy])
+            {
+                MachineRegister destination = GetWritableRegister(copy.Destination, selector, FpScratch0);
+                MoveRegister(destination, selector);
+                StoreWritableRegisterIfSpilled(copy.Destination, destination);
             }
         }
 
@@ -2725,9 +2822,9 @@ public sealed class RegisterBytecodeCodeGenerator
                 return true;
             }
 
-            if (function.IntrinsicKind == RuntimeIntrinsicKind.HeapMap)
+            if (MarshalMethodId(function) is int marshalMethodId)
             {
-                methodId = HeapMapMethodId;
+                methodId = marshalMethodId;
                 return true;
             }
 
@@ -2747,7 +2844,7 @@ public sealed class RegisterBytecodeCodeGenerator
         {
             if (!TryGetCallableMethodId(function, out var methodId, out var isPrintf, unitIndex))
                 return false;
-            if (isPrintf || methodId == HeapMapMethodId || _owner._hostExternMethodIds.Contains(methodId))
+            if (isPrintf || _owner.IsInternalMethod(methodId))
                 return false;
 
             var pc = _owner._target.PointerSize == 4
@@ -3350,7 +3447,8 @@ public sealed class RegisterBytecodeCodeGenerator
                     return;
             }
 
-            var parts = BuildAddress(address, destination == GpScratch0 ? GpScratch1 : GpScratch0, GpScratch2);
+            // A scratch destination holds its own base, as the other one may be the second address of a copy
+            var parts = BuildAddress(address, destination == GpScratch1 ? GpScratch1 : GpScratch0, GpScratch2);
             MaterializeAddress(parts, destination);
         }
 

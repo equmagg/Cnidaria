@@ -1,0 +1,335 @@
+#pragma once
+
+#include <__functional_base>
+#include <__memory_base>
+#include <tuple>
+
+namespace std
+{
+inline constexpr size_t variant_npos = static_cast<size_t>(-1);
+
+class bad_variant_access : public exception
+{
+public:
+    [[nodiscard]] const char* what() const noexcept override { return "std::get: wrong index for variant"; }
+};
+
+struct monostate {};
+constexpr bool operator==(monostate, monostate) noexcept { return true; }
+constexpr strong_ordering operator<=>(monostate, monostate) noexcept { return strong_ordering::equal; }
+template<> struct hash<monostate> { size_t operator()(monostate) const noexcept { return 0x5BD1E995; } };
+
+template<size_t I, class... T> using __type_at = tuple_element_t<I, tuple<T...>>;
+
+template<class... T> class variant;
+template<class T> struct variant_size;
+template<class... T> struct variant_size<variant<T...>> : integral_constant<size_t, sizeof...(T)> {};
+template<class T> struct variant_size<const T> : variant_size<T> {};
+template<class T> inline constexpr size_t variant_size_v = variant_size<T>::value;
+
+template<size_t I, class T> struct variant_alternative;
+template<size_t I, class... T> struct variant_alternative<I, variant<T...>> { using type = __type_at<I, T...>; };
+template<size_t I, class T> struct variant_alternative<I, const T> { using type = const typename variant_alternative<I, T>::type; };
+template<size_t I, class T> using variant_alternative_t = typename variant_alternative<I, T>::type;
+
+template<class... T> union __variant_storage {};
+template<class T, class... Rest>
+union __variant_storage<T, Rest...>
+{
+    constexpr __variant_storage() noexcept : rest() {}
+    template<class... Args> constexpr explicit __variant_storage(in_place_index_t<0>, Args&&... args) : first(std::forward<Args>(args)...) {}
+    template<size_t I, class... Args> constexpr explicit __variant_storage(in_place_index_t<I>, Args&&... args) : rest(in_place_index<I - 1>, std::forward<Args>(args)...) {}
+    __variant_storage(const __variant_storage&) = default;
+    __variant_storage& operator=(const __variant_storage&) = default;
+    constexpr ~__variant_storage() requires (is_trivially_destructible_v<T> && (is_trivially_destructible_v<Rest> && ...)) = default;
+    constexpr ~__variant_storage() {}
+
+    remove_const_t<T> first;
+    __variant_storage<Rest...> rest;
+};
+
+template<size_t I, class Storage>
+constexpr auto&& __variant_get(Storage&& storage) noexcept
+{
+    if constexpr (I == 0)
+        return std::forward<Storage>(storage).first;
+    else
+        return std::__variant_get<I - 1>(std::forward<Storage>(storage).rest);
+}
+
+/// <summary>Calls a function with a constant that equals an index</summary>
+template<class R, size_t First, size_t Last, class F>
+constexpr R __with_index(size_t index, F&& function)
+{
+    if constexpr (Last - First == 1)
+    {
+        return std::forward<F>(function)(integral_constant<size_t, First>());
+    }
+    else
+    {
+        constexpr size_t middle = First + (Last - First) / 2;
+        return index < middle
+            ? std::__with_index<R, First, middle>(index, std::forward<F>(function))
+            : std::__with_index<R, middle, Last>(index, std::forward<F>(function));
+    }
+}
+
+// Finds the alternative that a value would initialize, without narrowing it
+template<class T> struct __single_item { T items[1]; };
+template<size_t I, class T, class U>
+struct __variant_overload
+{
+    static void select();
+    static integral_constant<size_t, I> select(T) requires requires(U&& value) { __single_item<T>{{std::forward<U>(value)}}; };
+};
+template<class Sequence, class U, class... T> struct __variant_overloads;
+template<size_t... I, class U, class... T>
+struct __variant_overloads<index_sequence<I...>, U, T...> : __variant_overload<I, T, U>...
+{
+    using __variant_overload<I, T, U>::select...;
+};
+template<class U, class... T> using __variant_match = decltype(__variant_overloads<index_sequence_for<T...>, U, T...>::select(declval<U>()));
+
+template<class T, class... U> inline constexpr size_t __count_of = (static_cast<size_t>(is_same_v<T, U>) + ... + 0);
+template<class T> constexpr bool __is_in_place = false;
+template<class T> constexpr bool __is_in_place<in_place_type_t<T>> = true;
+template<size_t I> constexpr bool __is_in_place<in_place_index_t<I>> = true;
+
+template<class... T>
+class variant
+{
+    static_assert(sizeof...(T) != 0 && (is_object_v<T> && ...) && !(is_array_v<T> || ...));
+
+    using Storage = __variant_storage<T...>;
+    using Index = conditional_t<sizeof...(T) < 255, unsigned char, unsigned short>;
+    template<size_t I> using At = __type_at<I, T...>;
+
+    static constexpr bool IsTriviallyAssignable = ((is_trivially_copyable_v<T> && is_trivially_copy_assignable_v<T>) && ...);
+    static constexpr bool IsTriviallyMoveAssignable = ((is_trivially_copyable_v<T> && is_trivially_move_assignable_v<T>) && ...);
+
+    template<class... U> friend class variant;
+    template<size_t I, class V> friend constexpr auto&& __get_alternative(V&& value) noexcept;
+
+public:
+    constexpr variant() noexcept(is_nothrow_default_constructible_v<At<0>>) requires is_default_constructible_v<At<0>> : _storage(in_place_index<0>), _index(0) {}
+    template<class U, class Match = __variant_match<U&&, T...>> requires (!is_same_v<remove_cvref_t<U>, variant> && !__is_in_place<remove_cvref_t<U>>)
+    constexpr variant(U&& value) : _storage(in_place_index<Match::value>, std::forward<U>(value)), _index(static_cast<Index>(Match::value)) {}
+    template<class U, class... Args> requires (__count_of<U, T...> == 1 && is_constructible_v<U, Args...>)
+    constexpr explicit variant(in_place_type_t<U>, Args&&... args) : variant(in_place_index<std::__find_type<U, T...>()>, std::forward<Args>(args)...) {}
+    template<class U, class V, class... Args> requires (__count_of<U, T...> == 1 && is_constructible_v<U, initializer_list<V>&, Args...>)
+    constexpr explicit variant(in_place_type_t<U>, initializer_list<V> list, Args&&... args) : variant(in_place_index<std::__find_type<U, T...>()>, list, std::forward<Args>(args)...) {}
+    template<size_t I, class... Args> requires (I < sizeof...(T))
+    constexpr explicit variant(in_place_index_t<I>, Args&&... args) : _storage(in_place_index<I>, std::forward<Args>(args)...), _index(static_cast<Index>(I)) {}
+
+    constexpr variant(const variant&) requires (is_trivially_copy_constructible_v<T> && ...) = default;
+    constexpr variant(const variant& other) requires ((is_copy_constructible_v<T> && ...) && !(is_trivially_copy_constructible_v<T> && ...)) : _index(static_cast<Index>(variant_npos)) { take(other); }
+    constexpr variant(variant&&) requires (is_trivially_move_constructible_v<T> && ...) = default;
+    constexpr variant(variant&& other) noexcept((is_nothrow_move_constructible_v<T> && ...)) requires ((is_move_constructible_v<T> && ...) && !(is_trivially_move_constructible_v<T> && ...)) : _index(static_cast<Index>(variant_npos)) { take(std::move(other)); }
+    constexpr ~variant() requires (is_trivially_destructible_v<T> && ...) = default;
+    constexpr ~variant() { reset(); }
+
+    constexpr variant& operator=(const variant&) requires IsTriviallyAssignable = default;
+    constexpr variant& operator=(const variant& other) requires (((is_copy_constructible_v<T> && is_copy_assignable_v<T>) && ...) && !IsTriviallyAssignable) { return assign(other); }
+    constexpr variant& operator=(variant&&) requires IsTriviallyMoveAssignable = default;
+    constexpr variant& operator=(variant&& other) noexcept(((is_nothrow_move_constructible_v<T> && is_nothrow_move_assignable_v<T>) && ...)) requires (((is_move_constructible_v<T> && is_move_assignable_v<T>) && ...) && !IsTriviallyMoveAssignable) { return assign(std::move(other)); }
+    template<class U, class Match = __variant_match<U&&, T...>> requires (!is_same_v<remove_cvref_t<U>, variant>)
+    constexpr variant& operator=(U&& value)
+    {
+        if (_index == Match::value)
+            std::__variant_get<Match::value>(_storage) = std::forward<U>(value);
+        else
+            emplace<Match::value>(At<Match::value>(std::forward<U>(value)));
+        return *this;
+    }
+
+    template<class U, class... Args> requires (__count_of<U, T...> == 1)
+    constexpr U& emplace(Args&&... args) { return emplace<std::__find_type<U, T...>()>(std::forward<Args>(args)...); }
+    template<size_t I, class... Args>
+    constexpr At<I>& emplace(Args&&... args)
+    {
+        reset();
+        std::construct_at(std::addressof(_storage), in_place_index<I>, std::forward<Args>(args)...);
+        _index = static_cast<Index>(I);
+        return std::__variant_get<I>(_storage);
+    }
+
+    constexpr size_t index() const noexcept { return _index == static_cast<Index>(variant_npos) ? variant_npos : _index; }
+    constexpr bool valueless_by_exception() const noexcept { return _index == static_cast<Index>(variant_npos); }
+
+    constexpr void swap(variant& other)
+    {
+        if (_index == other._index)
+        {
+            visit([&](auto index)
+            {
+                using std::swap;
+                swap(std::__variant_get<index.value>(_storage), std::__variant_get<index.value>(other._storage));
+            });
+        }
+        else
+        {
+            variant previous(std::move(other));
+            other = std::move(*this);
+            *this = std::move(previous);
+        }
+    }
+
+private:
+    // Gives the index of the alternative in use as a constant
+    template<class F>
+    constexpr void visit(F&& function) const
+    {
+        if (!valueless_by_exception())
+            std::__with_index<void, 0, sizeof...(T)>(_index, std::forward<F>(function));
+    }
+
+    constexpr void reset() noexcept
+    {
+        if constexpr (!(is_trivially_destructible_v<T> && ...))
+            visit([this](auto index) { std::destroy_at(std::addressof(std::__variant_get<index.value>(_storage))); });
+        _index = static_cast<Index>(variant_npos);
+    }
+
+    template<class V>
+    constexpr void take(V&& other)
+    {
+        other.visit([&](auto index)
+        {
+            std::construct_at(std::addressof(_storage), in_place_index<index.value>, std::__variant_get<index.value>(std::forward<V>(other)._storage));
+            _index = static_cast<Index>(index.value);
+        });
+    }
+
+    template<class V>
+    constexpr variant& assign(V&& other)
+    {
+        if (_index == other._index)
+        {
+            visit([&](auto index) { std::__variant_get<index.value>(_storage) = std::__variant_get<index.value>(std::forward<V>(other)._storage); });
+        }
+        else if constexpr (is_lvalue_reference_v<V>)
+        {
+            *this = variant(other);
+        }
+        else
+        {
+            reset();
+            take(std::move(other));
+        }
+
+        return *this;
+    }
+
+    Storage _storage;
+    Index _index;
+};
+
+template<size_t I, class V>
+constexpr auto&& __get_alternative(V&& value) noexcept { return std::__variant_get<I>(std::forward<V>(value)._storage); }
+
+template<class T, class... U> constexpr bool holds_alternative(const variant<U...>& value) noexcept
+{
+    static_assert(__count_of<T, U...> == 1);
+    return value.index() == std::__find_type<T, U...>();
+}
+
+template<size_t I, class... T> constexpr void __check_alternative(const variant<T...>& value)
+{
+    static_assert(I < sizeof...(T));
+    if (value.index() != I)
+        throw bad_variant_access();
+}
+
+template<size_t I, class... T> constexpr __type_at<I, T...>& get(variant<T...>& value)
+{
+    std::__check_alternative<I>(value);
+    return std::__get_alternative<I>(value);
+}
+template<size_t I, class... T> constexpr const __type_at<I, T...>& get(const variant<T...>& value)
+{
+    std::__check_alternative<I>(value);
+    return std::__get_alternative<I>(value);
+}
+template<size_t I, class... T> constexpr __type_at<I, T...>&& get(variant<T...>&& value)
+{
+    std::__check_alternative<I>(value);
+    return std::__get_alternative<I>(std::move(value));
+}
+template<class U, class... T> requires (__count_of<U, T...> == 1) constexpr U& get(variant<T...>& value) { return std::get<std::__find_type<U, T...>()>(value); }
+template<class U, class... T> requires (__count_of<U, T...> == 1) constexpr const U& get(const variant<T...>& value) { return std::get<std::__find_type<U, T...>()>(value); }
+template<class U, class... T> requires (__count_of<U, T...> == 1) constexpr U&& get(variant<T...>&& value) { return std::get<std::__find_type<U, T...>()>(std::move(value)); }
+
+template<size_t I, class... T> constexpr __type_at<I, T...>* get_if(variant<T...>* value) noexcept
+{
+    return value != nullptr && value->index() == I ? std::addressof(std::__get_alternative<I>(*value)) : nullptr;
+}
+template<size_t I, class... T> constexpr const __type_at<I, T...>* get_if(const variant<T...>* value) noexcept
+{
+    return value != nullptr && value->index() == I ? std::addressof(std::__get_alternative<I>(*value)) : nullptr;
+}
+template<class U, class... T> requires (__count_of<U, T...> == 1) constexpr U* get_if(variant<T...>* value) noexcept { return std::get_if<std::__find_type<U, T...>()>(value); }
+template<class U, class... T> requires (__count_of<U, T...> == 1) constexpr const U* get_if(const variant<T...>* value) noexcept { return std::get_if<std::__find_type<U, T...>()>(value); }
+
+template<class R, class Visitor>
+constexpr R __visit(Visitor&& visitor)
+{
+    if constexpr (is_void_v<R>)
+        std::forward<Visitor>(visitor)();
+    else
+        return std::forward<Visitor>(visitor)();
+}
+
+// Handles one object at a time, and binds its alternative in front of the visitor of the rest
+template<class R, class Visitor, class V, class... Rest>
+constexpr R __visit(Visitor&& visitor, V&& value, Rest&&... rest)
+{
+    if (value.valueless_by_exception())
+        throw bad_variant_access();
+    return std::__with_index<R, 0, variant_size_v<remove_cvref_t<V>>>(value.index(), [&](auto index) -> R
+    {
+        return std::__visit<R>([&]<class... Args>(Args&&... args) -> decltype(auto)
+        {
+            return std::invoke(std::forward<Visitor>(visitor), std::__get_alternative<index.value>(std::forward<V>(value)), std::forward<Args>(args)...);
+        }, std::forward<Rest>(rest)...);
+    });
+}
+
+template<class R, class Visitor, class... V>
+constexpr R visit(Visitor&& visitor, V&&... values) { return std::__visit<R>(std::forward<Visitor>(visitor), std::forward<V>(values)...); }
+template<class Visitor, class... V>
+constexpr decltype(auto) visit(Visitor&& visitor, V&&... values)
+{
+    using Result = decltype(std::invoke(std::forward<Visitor>(visitor), std::__get_alternative<0>(std::forward<V>(values))...));
+    return std::__visit<Result>(std::forward<Visitor>(visitor), std::forward<V>(values)...);
+}
+
+template<class... T> constexpr bool operator==(const variant<T...>& left, const variant<T...>& right)
+{
+    if (left.index() != right.index() || left.valueless_by_exception())
+        return left.index() == right.index();
+    return std::__with_index<bool, 0, sizeof...(T)>(left.index(), [&](auto index) -> bool { return std::__get_alternative<index.value>(left) == std::__get_alternative<index.value>(right); });
+}
+template<class... T> constexpr common_comparison_category_t<__synth_three_way_result<T>...> operator<=>(const variant<T...>& left, const variant<T...>& right)
+{
+    using Result = common_comparison_category_t<__synth_three_way_result<T>...>;
+    if (left.index() != right.index() || left.valueless_by_exception())
+        return left.index() + 1 <=> right.index() + 1;
+    return std::__with_index<Result, 0, sizeof...(T)>(left.index(), [&](auto index) -> Result { return __synth_three_way::compare(std::__get_alternative<index.value>(left), std::__get_alternative<index.value>(right)); });
+}
+
+template<class... T> constexpr void swap(variant<T...>& left, variant<T...>& right) { left.swap(right); }
+
+template<class... T>
+struct hash<variant<T...>>
+{
+    size_t operator()(const variant<T...>& value) const
+    {
+        if (value.valueless_by_exception())
+            return variant_npos;
+        return std::__combine_hashes(value.index(), std::__with_index<size_t, 0, sizeof...(T)>(value.index(), [&](auto index) -> size_t
+        {
+            return hash<remove_const_t<__type_at<index.value, T...>>>()(std::__get_alternative<index.value>(value));
+        }));
+    }
+};
+}

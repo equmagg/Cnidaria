@@ -37,11 +37,14 @@ internal static class InductionVariables
     {
         public GimpleStatementAnnotations Instruction = null!;
         public GimpleOperandInfo Node = null!;
-        public GimpleElementAccessExpression Original = null!;
+        public GimplePlace Original = null!;
+        // Counted in elements from the base of the place, or in bytes from the root
         public Scev Index = null!;
+        public GimpleName? Root;
         public Scev? StartRest;
         public long StartOffset;
         public bool NarrowIndex;
+        public bool IsFixed => Index.Step.TryGetConstant(out long step) && step == 0;
     }
 
     private sealed class Group
@@ -354,17 +357,22 @@ internal static class InductionVariables
         {
             var test = shape.ExitTest?.Statement as GimpleCondStatement;
             var evolution = new ScalarEvolution(shape.Loop, shape.Preheader, shape.Latch, _target, _definitions, test, shape.ExitWhenTrue, GuardedPhi(shape));
+            CarryStoredValue(shape, evolution);
             var accesses = new List<Access>();
+            bool containsCall = false;
             foreach (var block in shape.Loop.Blocks)
             {
                 foreach (var instruction in _blocks[block].Statements)
                 {
-                    if (instruction.Statement is not (GimpleAssignStatement or GimpleCallStatement))
+                    if (instruction.Statement is not (GimpleAssignStatement or GimpleCallStatement) || _replacements.ContainsKey(instruction))
                         continue;
+                    containsCall |= (instruction.Flags & GimpleStatementFlags.ContainsCall) != 0;
                     foreach (var operand in instruction.Operands)
-                        CollectAccesses(instruction, operand, shape.Loop, evolution, accesses);
+                        CollectAccesses(instruction, operand, evolution, accesses);
                 }
             }
+            if (containsCall)
+                accesses.RemoveAll(static access => access.IsFixed);
             if (accesses.Count == 0)
                 return;
 
@@ -385,14 +393,16 @@ internal static class InductionVariables
             var latch = new List<GimpleStatementAnnotations>();
             var reduced = new List<Group>();
             var widened = new Dictionary<long, (GimpleName Counter, GimpleName Next)>();
-            foreach (var group in groups.OrderByDescending(static group => group.Members.Count))
+            foreach (Group group in groups.OrderBy(static group => group.First.IsFixed).ThenByDescending(static group => group.Members.Count))
             {
-                if (_pointerWalk ? reduced.Count < MaxPointerWalkGroups : !IsIndexable(group) && reduced.Count < MaxIndexedGroups)
+                bool plain = group.First.Root is null && !group.First.IsFixed;
+                if (reduced.Count < (plain && !_pointerWalk ? MaxIndexedGroups : MaxPointerWalkGroups) &&
+                    (_pointerWalk || group.First.IsFixed || !IsIndexable(group)))
                 {
                     StrengthReduce(shape, group, preheader, latch, replacements);
                     reduced.Add(group);
                 }
-                else if (!_pointerWalk && _pointerBits == 64)
+                else if (plain && !_pointerWalk && _pointerBits == 64)
                 {
                     Widen(shape, group, preheader, latch, replacements, widened);
                 }
@@ -414,6 +424,115 @@ internal static class InductionVariables
                 _replacements[shape.ExitTest!] = exit;
             Append(shape.Preheader, preheader);
             Append(shape.Latch, latch);
+        }
+
+        // When the only store of a loop goes back to the place an iteration first read, the next iteration finds the value in a register
+        private void CarryStoredValue(Shape shape, ScalarEvolution evolution)
+        {
+            GimpleStatementAnnotations? store = null;
+            foreach (ControlFlowBlock block in shape.Loop.Blocks)
+            {
+                foreach (GimpleStatementAnnotations instruction in _blocks[block].Statements)
+                {
+                    if (!_analysis.Spend())
+                        return;
+                    if ((instruction.Flags & (GimpleStatementFlags.WritesMemory | GimpleStatementFlags.ContainsCall)) == 0)
+                        continue;
+                    if (store is not null)
+                        return;
+                    store = instruction;
+                }
+            }
+            if (store?.Statement is not GimpleAssignStatement assign || assign.Operands.Length != 1 || assign.Operands[0] is not GimpleName stored ||
+                assign.Lhs is GimpleName || !ReferenceEquals(stored.Type.Type, assign.Lhs.Type.Type) || GimpleTypes.IsVolatileOrAtomic(assign.Lhs.Type) ||
+                assign.Lhs is GimpleMemberAccessExpression member && (member.Field is null || member.Field.IsBitField) ||
+                !IsInvariantPlace(store.Operands[0], evolution) || !_analysis.Dominates(store.Block, shape.Latch) || EntryMemory(shape) is not GimpleName memory)
+                return;
+
+            GimpleName? carried = null;
+            foreach (ControlFlowBlock block in shape.Loop.Blocks)
+            {
+                foreach (GimpleStatementAnnotations instruction in _blocks[block].Statements)
+                {
+                    if (ReferenceEquals(instruction, store))
+                        break;
+                    if (instruction.Statement is not GimpleAssignStatement load || load.Lhs is not GimpleName result || instruction.Definitions.Length != 1 ||
+                        (instruction.Flags & GimpleStatementFlags.ReadsMemory) == 0 || load.Operands.Length != 1 ||
+                        !SameType(load.Operands[0].Type, assign.Lhs.Type) || !ReferenceEquals(result.Type.Type, stored.Type.Type) ||
+                        !SameOperand(instruction.Operands[0], store.Operands[0]) || !_analysis.Dominates(block, store.Block))
+                        continue;
+                    if (carried is null)
+                    {
+                        if (!RunsFirstIteration(shape, evolution))
+                            return;
+                        GimpleVariable variable = NewVariable(new QualifiedType(stored.Type.Type));
+                        carried = NewName(variable);
+                        GimpleName initial = NewName(variable);
+                        GimpleAssignStatement read = GimpleAssignStatement.Single(initial, load.Operands[0]);
+                        var definition = new GimpleDefinition(initial, GimpleDefinitionKind.Statement, shape.Preheader, read, initial, null);
+                        _newDefinitions.Add(definition);
+                        Append(shape.Preheader, [new GimpleStatementAnnotations(_nextStatement++, shape.Preheader, read, read, instruction.Operands,
+                            SsaRewriting.CollectUses(instruction.Operands, shape.Preheader, read)
+                                .Add(new GimpleUse(memory, GimpleUseKind.Memory, shape.Preheader, read, null)),
+                            [definition], memory, null, GimpleStatementFlags.ReadsMemory)]);
+                        AddPhi(shape, variable, carried, initial, stored);
+                    }
+
+                    GimpleDefinition original = instruction.Definitions[0];
+                    GimpleAssignStatement copy = GimpleAssignStatement.Single(result, carried);
+                    var redefined = new GimpleDefinition(result, original.Kind, block, copy, original.Target, original.Parameter);
+                    _redefinitions[original] = redefined;
+                    ImmutableArray<GimpleOperandInfo> operands = [SsaRewriting.Build(carried, GimpleOperandRole.Value, readsMemory: false)];
+                    _replacements[instruction] = new GimpleStatementAnnotations(instruction.Ordinal, block, copy, copy, operands,
+                        SsaRewriting.CollectUses(operands, block, copy), [redefined], null, null, GimpleStatementFlags.None);
+                }
+            }
+        }
+
+        private GimpleName? EntryMemory(Shape shape)
+        {
+            foreach (GimplePhi phi in _blocks[shape.Loop.Header].Phis)
+            {
+                if (phi.Variable.Kind != GimpleVariableKind.Memory)
+                    continue;
+                foreach (GimplePhiOperand operand in phi.Operands)
+                {
+                    if (ReferenceEquals(operand.Edge, shape.EntryEdge))
+                        return operand.Name;
+                }
+            }
+            return null;
+        }
+
+        private bool RunsFirstIteration(Shape shape, ScalarEvolution evolution)
+        {
+            if (shape.ExitTest?.Statement is not GimpleCondStatement test)
+                return false;
+            foreach (ControlFlowBlock block in shape.Loop.Blocks)
+            {
+                if (ReferenceEquals(block, shape.ExitTest.Block))
+                    continue;
+                foreach (ControlFlowBlock successor in block.UniqueSuccessors)
+                {
+                    if (!shape.Loop.Blocks.Contains(successor))
+                        return false;
+                }
+            }
+            if (shape.ExitAtLatch)
+                return true;
+
+            bool counterOnLeft = IsRecurrence(test.Lhs, evolution);
+            GimpleValue counter = counterOnLeft ? test.Lhs : test.Rhs;
+            GimpleValue bound = counterOnLeft ? test.Rhs : test.Lhs;
+            GimpleTreeCode code = counterOnLeft ? test.Code : Swap(test.Code);
+            GimpleTreeCode continueCode = shape.ExitWhenTrue ? ScalarEvolution.Invert(code) : code;
+            if (EntryOf(shape, counter) is not (GimpleName phi, GimpleValue start) || !ReferenceEquals(phi, counter))
+                return false;
+            // The ranges are gone once a loop of the function has been vectorized, constants still decide the test
+            if (continueCode == GimpleTreeCode.LtExpr && evolution.Analyze(start) is Scev first && evolution.Analyze(bound) is Scev last &&
+                first.TryGetConstant(out long from) && last.TryGetConstant(out long to) && from >= 0 && from < to)
+                return true;
+            return _ranges is not null && _ranges.Proves(shape.Preheader, start, continueCode, bound);
         }
 
         // A step computed before the last read of its variable keeps the old and new value apart for the rest of the iteration
@@ -550,20 +669,65 @@ internal static class InductionVariables
             Append(shape.Latch, [moved]);
         }
 
-        private void CollectAccesses(GimpleStatementAnnotations instruction, GimpleOperandInfo node, NaturalLoop loop,
-            ScalarEvolution evolution, List<Access> accesses)
+        private void CollectAccesses(GimpleStatementAnnotations instruction, GimpleOperandInfo node, ScalarEvolution evolution, List<Access> accesses)
         {
             if (!_analysis.Spend())
                 return;
-            if (node.Original is GimpleElementAccessExpression { Index: not null } original && node.Children.Length == 2 &&
-                TryDescribe(instruction, node, original, loop, evolution, out var access))
+            if (node.Original is GimpleElementAccessExpression original && original.Index is not null && node.Children.Length == 2 &&
+                TryDescribe(instruction, node, original, evolution, out Access access) ||
+                TryDescribeThroughPointer(instruction, node, evolution, out access))
                 accesses.Add(access);
             foreach (var child in node.Children)
-                CollectAccesses(instruction, child, loop, evolution, accesses);
+                CollectAccesses(instruction, child, evolution, accesses);
         }
 
+        private bool TryDescribeThroughPointer(GimpleStatementAnnotations instruction, GimpleOperandInfo node, ScalarEvolution evolution, out Access access)
+        {
+            access = null!;
+            if (node.Name is not null || node.Children.Length == 0 || node.Original is not GimplePlace place || _target.SizeOf(place.Type) <= 0 ||
+                GimpleTypes.IsVolatileOrAtomic(place.Type) || node.Children[0].IsAddress || node.Children[0].Name is not GimpleName pointer ||
+                pointer.Type.Type is not PointerType || evolution.IsLoopInvariant(pointer))
+                return false;
+
+            GimpleValue? index = null;
+            if (place is GimpleElementAccessExpression && node.Children.Length == 2)
+            {
+                index = node.Children[1].Name ?? node.Children[1].Original;
+                if (index is not (GimpleName or GimpleConstantValue))
+                    return false;
+            }
+            else if (place is not GimpleIndirectExpression)
+                return false;
+
+            if (!evolution.TryDescribePointer(pointer, out GimpleValue root, out Scev offset) || root is not GimpleName rootName ||
+                rootName.Type.Type is not PointerType || index is not null && !evolution.TryAddElements(ref offset, index, place.Type) ||
+                offset.Kind != ScevKind.AddRecurrence || offset.Step.TryGetConstant(out long step) && step == 0)
+                return false;
+
+            access = NewAccess(instruction, node, place, offset);
+            access.Root = rootName;
+            return true;
+        }
+
+        private static Access NewAccess(GimpleStatementAnnotations instruction, GimpleOperandInfo node, GimplePlace original, Scev index)
+        {
+            index.Start.SplitConstant(out Scev? rest, out long offset);
+            return new Access
+            {
+                Instruction = instruction,
+                Node = node,
+                Original = original,
+                Index = index,
+                StartRest = rest,
+                StartOffset = offset,
+            };
+        }
+
+        private bool RepeatsAddress(int size, int indexBits)
+            => _target.IsRiscV || size is not (1 or 2 or 4 or 8) || indexBits < _pointerBits && !_target.IsArm;
+
         private bool TryDescribe(GimpleStatementAnnotations instruction, GimpleOperandInfo node, GimpleElementAccessExpression original,
-            NaturalLoop loop, ScalarEvolution evolution, out Access access)
+            ScalarEvolution evolution, out Access access)
         {
             access = null!;
             var size = _target.SizeOf(original.Type);
@@ -578,25 +742,22 @@ internal static class InductionVariables
                 return false;
 
             var indexNode = node.Children[1];
-            if (indexNode.Name is not { } indexName || evolution.Analyze(indexName) is not { Kind: ScevKind.AddRecurrence } recurrence)
+            if (indexNode.Name is not GimpleName indexName || evolution.Analyze(indexName) is not Scev evolved)
                 return false;
-            var indexBits = evolution.IntegerBits(indexName.Type);
-            if (indexBits > _pointerBits || Scev.Extend(recurrence, _pointerBits, GimpleTypes.IsSigned(indexName.Type, _target)) is not { Kind: ScevKind.AddRecurrence } index)
+            int indexBits = evolution.IntegerBits(indexName.Type);
+            if (indexBits > _pointerBits || Scev.Extend(evolved, _pointerBits, GimpleTypes.IsSigned(indexName.Type, _target)) is not Scev index)
                 return false;
-            if (index.Step.TryGetConstant(out var step) && step == 0)
+            if (index.Kind != ScevKind.AddRecurrence)
+            {
+                if (index.Kind == ScevKind.Constant || !index.IsInvariant || !RepeatsAddress(size, indexBits))
+                    return false;
+                index = Scev.AddRecurrence(index, Scev.Constant(0, _pointerBits), false, false);
+            }
+            else if (index.Step.TryGetConstant(out long step) && step == 0)
                 return false;
 
-            index.Start.SplitConstant(out var rest, out var offset);
-            access = new Access
-            {
-                Instruction = instruction,
-                Node = node,
-                Original = original,
-                Index = index,
-                StartRest = rest,
-                StartOffset = offset,
-                NarrowIndex = indexBits < _pointerBits,
-            };
+            access = NewAccess(instruction, node, original, index);
+            access.NarrowIndex = indexBits < _pointerBits;
             return true;
         }
 
@@ -627,11 +788,12 @@ internal static class InductionVariables
             => node.Original is GimpleConstantValue && node.Children.Length == 0 ||
                node.Name is { } name && !node.IsAddress && evolution.IsLoopInvariant(name);
 
-        private static bool SameGroup(Access left, Access right)
-            => SameType(left.Original.Type, right.Original.Type) &&
+        private bool SameGroup(Access left, Access right)
+            => ReferenceEquals(left.Root, right.Root) && SameType(left.Original.Type, right.Original.Type) &&
                left.Index.Step.IsEquivalentTo(right.Index.Step) &&
                (left.StartRest is null ? right.StartRest is null : right.StartRest is not null && left.StartRest.IsEquivalentTo(right.StartRest)) &&
-               SameOperand(left.Node.Children[0], right.Node.Children[0]);
+               (left.Root is null ? SameOperand(left.Node.Children[0], right.Node.Children[0])
+                   : (left.StartOffset - right.StartOffset) % _target.SizeOf(left.Original.Type) == 0);
 
         private static bool SameType(QualifiedType left, QualifiedType right)
             => ReferenceEquals(left.Type, right.Type) && left.Qualifiers == right.Qualifiers;
@@ -665,6 +827,8 @@ internal static class InductionVariables
         // x86 and the bytecode address base + index * 1, 2, 4 or 8 directly
         private bool IsIndexable(Group group)
         {
+            if (group.First.Root is not null)
+                return group.First.Index.Step.TryGetConstant(out long step) && step is 1 or 2 or 4 or 8;
             var size = _target.SizeOf(group.First.Original.Type);
             return size is 1 or 2 or 4 or 8 && group.First.Index.Step.TryGetConstant(out _);
         }
@@ -675,28 +839,43 @@ internal static class InductionVariables
             var first = group.First;
             var elementType = first.Original.Type;
             var pointerType = new QualifiedType(TypeCatalog.Instance.PointerTo(elementType));
-            var baseValue = GimpleNameMaterializer.MaterializeValue(first.Node.Children[0]);
+            var bytePointer = new QualifiedType(TypeCatalog.Instance.PointerTo(TypeCatalog.Instance.Builtin(BuiltinTypeKind.UnsignedChar)));
+            int size = _target.SizeOf(elementType);
+            int unit = first.Root is null ? 1 : size;
             var origin = first.StartOffset;
             var startIndex = first.StartRest is null
                 ? Constant(origin)
                 : Materialize(Scev.Add(first.StartRest, Scev.Constant(origin, _pointerBits), false)!, shape.Preheader, preheader);
-            var start = EmitAddressOf(shape.Preheader, preheader, pointerType,
-                new GimpleElementAccessExpression(baseValue, startIndex, elementType, first.Original.Syntax));
+            GimpleName start;
+            if (first.Root is GimpleName root)
+            {
+                GimpleName raw = Emit(shape.Preheader, preheader, GimpleTreeCode.NopExpr, bytePointer, root);
+                start = Emit(shape.Preheader, preheader, GimpleTreeCode.NopExpr, pointerType,
+                    Emit(shape.Preheader, preheader, GimpleTreeCode.PointerPlusExpr, bytePointer, raw, startIndex));
+            }
+            else
+            {
+                start = EmitAddressOf(shape.Preheader, preheader, pointerType, new GimpleElementAccessExpression(
+                    GimpleNameMaterializer.MaterializeValue(first.Node.Children[0]), startIndex, elementType, first.Original.Syntax));
+            }
+            if (first.IsFixed)
+            {
+                ReplaceMembers(group, start, unit, replacements);
+                return;
+            }
             var step = Materialize(first.Index.Step, shape.Preheader, preheader);
 
             var variable = NewVariable(pointerType);
             var current = NewName(variable);
             var next = NewName(variable);
             AddPhi(shape, variable, current, start, next);
-            if (step is GimpleConstantValue)
+            if (first.Index.Step.TryGetConstant(out long stride) && stride % unit == 0)
             {
-                latch.Add(NewAssign(shape.Latch, next, GimpleTreeCode.PointerPlusExpr, current, step));
+                latch.Add(NewAssign(shape.Latch, next, GimpleTreeCode.PointerPlusExpr, current, Constant(stride / unit)));
             }
             else
             {
-                var size = _target.SizeOf(elementType);
-                var bytes = size == 1 ? step : Emit(shape.Preheader, preheader, GimpleTreeCode.MultExpr, _indexType, step, Constant(size));
-                var bytePointer = new QualifiedType(TypeCatalog.Instance.PointerTo(TypeCatalog.Instance.Builtin(BuiltinTypeKind.UnsignedChar)));
+                GimpleValue bytes = size == unit ? step : Emit(shape.Preheader, preheader, GimpleTreeCode.MultExpr, _indexType, step, Constant(size));
                 var raw = Emit(shape.Latch, latch, GimpleTreeCode.NopExpr, bytePointer, current);
                 var advanced = Emit(shape.Latch, latch, GimpleTreeCode.PointerPlusExpr, bytePointer, raw, bytes);
                 latch.Add(NewAssign(shape.Latch, next, GimpleTreeCode.NopExpr, advanced));
@@ -704,13 +883,18 @@ internal static class InductionVariables
             group.Start = start;
             group.Pointer = current;
             group.Next = next;
+            ReplaceMembers(group, current, unit, replacements);
+        }
 
-            foreach (var member in group.Members)
+        private void ReplaceMembers(Group group, GimpleName pointer, int unit, Dictionary<GimpleOperandInfo, GimpleOperandInfo> replacements)
+        {
+            QualifiedType elementType = group.First.Original.Type;
+            foreach (Access member in group.Members)
             {
-                var displacement = member.StartOffset - origin;
+                long displacement = (member.StartOffset - group.First.StartOffset) / unit;
                 GimpleValue replacement = displacement == 0
-                    ? new GimpleIndirectExpression(current, elementType, member.Original.Syntax)
-                    : new GimpleElementAccessExpression(current, Constant(displacement), elementType, member.Original.Syntax);
+                    ? new GimpleIndirectExpression(pointer, elementType, member.Original.Syntax)
+                    : new GimpleElementAccessExpression(pointer, Constant(displacement), elementType, member.Original.Syntax);
                 replacements[member.Node] = SsaRewriting.Build(replacement, member.Node.Role, member.Node.ReadsMemory);
             }
         }
@@ -806,7 +990,7 @@ internal static class InductionVariables
                 return NewCondition(shape.ExitTest, widenedTest);
             }
 
-            var group = reduced.FirstOrDefault(candidate => candidate.First.Index.Step.TryGetConstant(out var step) && step == stride);
+            Group? group = reduced.FirstOrDefault(candidate => candidate.First.Root is null && candidate.First.Index.Step.TryGetConstant(out long step) && step == stride);
             if (group?.Start is null || group.Pointer is null || group.Next is null || stride is not (1 or -1))
                 return null;
             var extra = continueCode switch

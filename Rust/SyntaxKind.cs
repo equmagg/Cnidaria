@@ -187,6 +187,7 @@ public enum SyntaxKind : ushort
     MacroRulesKeyword,
     RawKeyword,
     SafeKeyword,
+    AutoKeyword,
 
     // Syntax nodes
 

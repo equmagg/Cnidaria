@@ -17,6 +17,7 @@ public sealed class RiscVCodeGeneratorOptions
 
     public bool EmitStartup { get; set; } = true;
     internal Action<NativeUnwindInfo>? RecordUnwindInfo { get; set; }
+    internal bool EmitUnwindTables { get; set; }
     public string EntryFunctionName { get; set; } = "main";
     /// <summary>Starts the program through the C library's __libc_start_main, so returning from main runs exit</summary>
     public bool CLibraryStartup { get; set; }
@@ -75,6 +76,8 @@ public sealed class RiscVCodeGenerator
     private readonly DataSectionBuilder _data = new DataSectionBuilder(DataSectionName, RVObjectSectionKind.Data);
     private readonly BssSectionBuilder _bss = new BssSectionBuilder(BssSectionName);
     private TextSectionBuilder _text = null!;
+    private readonly UnwindTables? _unwindTables;
+    private UnwindFunction? _unwindFunction;
     private int _nextLocalId;
 
     private RiscVCodeGenerator(
@@ -91,6 +94,8 @@ public sealed class RiscVCodeGenerator
         _allocationOptions = ReserveCodeGenScratchRegisters(_target, allocationOptions ?? LSRAOptions.ForTarget(_target));
         _scratchNeeds = new ScratchNeeds(_target, _machineTarget.HasB);
         _options = options ?? RiscVCodeGeneratorOptions.Default;
+        if (_options.EmitUnwindTables)
+            _unwindTables = new UnwindTables(_target, new UnwindRegisters(2, 1, -4, UnwindRegisterNumber), CreateLocalLabel, GetFunctionLabel, GetSymbolLabel);
     }
 
     // LSRA kills scratch registers where an instruction needs them; t5, t6 and ft2 stay out for what a shape takes besides
@@ -567,6 +572,7 @@ public sealed class RiscVCodeGenerator
                 case LirInstructionKind.Nop:
                 case LirInstructionKind.Jump:
                 case LirInstructionKind.Unreachable:
+                case LirInstructionKind.LandingPad:
                 case LirInstructionKind.Parameter:
                 case LirInstructionKind.Zero:
                 case LirInstructionKind.ParallelCopy:
@@ -589,6 +595,8 @@ public sealed class RiscVCodeGenerator
                         : ValueNeeds(operands[0]);
                 case LirInstructionKind.Binary:
                     return BinaryNeeds(instruction);
+                case LirInstructionKind.MultiplyAdd:
+                    return operands.All(static operand => operand.Kind == LirOperandKind.Register) ? ScratchClass.None : ScratchClass.All;
                 case LirInstructionKind.AddressOf:
                     return instruction.Address is null || HasComputedBase(instruction.Address) ? ScratchClass.All : ScratchClass.None;
                 case LirInstructionKind.Load:
@@ -602,6 +610,8 @@ public sealed class RiscVCodeGenerator
                     return AddressNeeds(instruction.Address) | ValueNeeds(operands[0]);
                 case LirInstructionKind.Branch:
                     return BranchNeeds(instruction);
+                case LirInstructionKind.Atomic:
+                    return instruction.Address is null ? ScratchClass.None : ScratchClass.General;
                 case LirInstructionKind.Call:
                     // Scalar arguments move one at a time through at most the two spares; vector intrinsics configure in t4
                     return IsRiscVVectorIntrinsicCall(instruction) ? ScratchClass.All : ScratchClass.None;
@@ -827,7 +837,10 @@ public sealed class RiscVCodeGenerator
         IndexFunctions();
         EmitGlobalStorage();
         foreach (var function in _module.Functions)
+        {
+            _module.SemanticModel.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             EmitFunction(function);
+        }
 
         var selectedEntry = _functionLabelsByName.TryGetValue(_options.EntryFunctionName, out var entryLabel)
             ? entryLabel
@@ -845,6 +858,11 @@ public sealed class RiscVCodeGenerator
         dataSections.Add(_strings.ToSection());
         dataSections.Add(_data.ToSection());
         dataSections.Add(_bss.ToSection());
+        if (_unwindTables is not null)
+        {
+            foreach (UnwindSection section in _unwindTables.CreateSections(_text.GetFinalOffset))
+                dataSections.Add(CreateUnwindSection(section));
+        }
 
         return new RiscVProgram(
             _machineTarget,
@@ -871,6 +889,7 @@ public sealed class RiscVCodeGenerator
         var label = CreateUniqueGlobalLabel("_start");
         var startOffset = _text.ByteLength;
         _text.DefineLabel(label);
+        BeginUnwindFunction(isOutermost: true);
         Emit(RVInstruction.I(_machineTarget.Is64Bit ? RVInstrKind.Ld : RVInstrKind.Lw, RVRegister.X11, RVRegister.X2, 0));
         Emit(RVInstruction.I(RVInstrKind.Addi, RVRegister.X12, RVRegister.X2, _target.PointerSize));
         Emit(RVInstruction.I(RVInstrKind.Andi, RVRegister.X2, RVRegister.X2, -16));
@@ -887,6 +906,7 @@ public sealed class RiscVCodeGenerator
         EmitCall(LibcStartMain);
         Emit(new RVInstruction(RVInstrKind.Ebreak));
 
+        EndUnwindFunction();
         _symbols.Add(new RVObjectSymbol(label, TextSectionName, startOffset, _text.ByteLength - startOffset, RVObjectSymbolBinding.Global, RVObjectSymbolKind.Function));
         return label;
     }
@@ -896,6 +916,7 @@ public sealed class RiscVCodeGenerator
         var label = CreateUniqueGlobalLabel("_start");
         var startOffset = _text.ByteLength;
         _text.DefineLabel(label);
+        BeginUnwindFunction(isOutermost: true);
 
         Emit(RVInstruction.I(_machineTarget.Is64Bit ? RVInstrKind.Ld : RVInstrKind.Lw, RVRegister.X10, RVRegister.X2, 0));
         Emit(RVInstruction.I(RVInstrKind.Addi, RVRegister.X11, RVRegister.X2, _target.PointerSize));
@@ -911,6 +932,7 @@ public sealed class RiscVCodeGenerator
         Emit(new RVInstruction(RVInstrKind.Ecall));
         Emit(new RVInstruction(RVInstrKind.Ebreak));
 
+        EndUnwindFunction();
         _symbols.Add(new RVObjectSymbol(label, TextSectionName, startOffset, _text.ByteLength - startOffset, RVObjectSymbolBinding.Global, RVObjectSymbolKind.Function));
         return label;
     }
@@ -1024,7 +1046,7 @@ public sealed class RiscVCodeGenerator
 
             {
                 var size = GetGlobalStorageSize(definition.Type);
-                var alignment = Math.Max(1, _target.AlignOf(definition.Type));
+                var alignment = Math.Max(_target.AlignOf(definition.Type), (definition.Symbol as VariableSymbol)?.Alignment ?? 1);
                 var binding = internalLinkage ? RVObjectSymbolBinding.Local : RVObjectSymbolBinding.Global;
                 if (strongDefinition is null)
                 {
@@ -1078,7 +1100,7 @@ public sealed class RiscVCodeGenerator
     private int EmitInitializerList(DataSectionBuilder section, QualifiedType type, GimpleInitializerList list, int availableSize)
     {
         var start = section.ByteLength;
-        if (type.Type is ArrayType array)
+        if (!list.IsByteImage && type.Type is ArrayType array)
         {
             var elementType = array.ElementType;
             var elementSize = Math.Max(1, _target.SizeOf(elementType));
@@ -1322,13 +1344,76 @@ public sealed class RiscVCodeGenerator
         var context = new FunctionEmissionContext(this, function, allocation, allocationOptions, label, blockLabels, jumpOnlyBlocks, scratchGroups);
         var startOffset = _text.ByteLength;
         _text.DefineLabel(label);
+        BeginUnwindFunction(isOutermost: false, function.Symbol.Personality);
         context.EmitPrologue();
         context.EmitBlocks();
         if (!_text.EndsWithoutFallthrough)
             context.EmitTrap();
+        EndUnwindFunction();
         var size = _text.ByteLength - startOffset;
         var binding = _fileScopeLinkage.IsInternal(function.Symbol) ? RVObjectSymbolBinding.Local : RVObjectSymbolBinding.Global;
         _symbols.Add(new RVObjectSymbol(label, TextSectionName, startOffset, size, binding, RVObjectSymbolKind.Function));
+    }
+
+    private RVDataSection CreateUnwindSection(UnwindSection section)
+    {
+        var builder = new DataSectionBuilder(section.Name, RVObjectSectionKind.Rodata);
+        builder.Align(4);
+        foreach (UnwindReference reference in section.References)
+        {
+            if (reference.Kind == UnwindReferenceKind.Distance)
+            {
+                section.SetWord(reference.Offset, _text.GetOffset(reference.Label) + reference.Addend - _text.GetOffset(reference.Origin!));
+                continue;
+            }
+
+            builder.AddRelocation(reference.Offset, reference.Label, reference.Addend, RVObjectRelocationKind.PcRelative32);
+            _text.Reference(reference.Label);
+        }
+
+        builder.EmitBytes([.. section.Bytes], section.Length);
+        if (section.Label is not null)
+            builder.DefineSymbol(section.Label, 0, 0, RVObjectSymbolBinding.Local, _symbols);
+        return builder.ToSection();
+    }
+
+    private static int UnwindRegisterNumber(MachineRegister register)
+        => register >= MachineRegister.F0 ? 32 + (register - MachineRegister.F0) : register - MachineRegister.X0;
+
+    private string GetFunctionLabel(string name)
+        => _functionLabelsByName.TryGetValue(name, out string? label) ? label : CreateExternalLabel(name);
+
+    // A library function that yields to one of the program keeps its code, so its name may lie elsewhere
+    private void BeginUnwindFunction(bool isOutermost, string? personality = null)
+    {
+        if (_unwindTables is null)
+            return;
+        _unwindFunction = _unwindTables.AddFunction(_text.ByteLength, personality);
+        _unwindFunction.IsOutermost = isOutermost;
+        _text.DefineLabel(_unwindFunction.Label);
+    }
+
+    private void EndUnwindFunction()
+    {
+        if (_unwindFunction is null)
+            return;
+        _text.DefineLabel(_unwindFunction.EndLabel);
+        _unwindFunction = null;
+    }
+
+    private void RecordUnwindCall(LirInstruction call, string? landingPad)
+    {
+        if (_unwindFunction is null)
+            return;
+        if (call.Target is null && !call.TerminatesUnwind)
+        {
+            _unwindFunction.AddPlainCall();
+            return;
+        }
+
+        string label = CreateLocalLabel("unwind_return");
+        _text.DefineLabel(label);
+        _unwindFunction.AddSite(label, landingPad, call.Target?.Instructions[0]);
     }
 
     private string CreateUniqueGlobalLabel(string name)
@@ -1402,7 +1487,7 @@ public sealed class RiscVCodeGenerator
         if (IsFloatType(constant.Type))
         {
             return CAbi.UsesHardwareFloatingRegister(target, constant.Type, isVariadicUnnamedArgument: false) &&
-                kind is LirInstructionKind.Binary or LirInstructionKind.Branch or LirInstructionKind.Store;
+                kind is LirInstructionKind.Binary or LirInstructionKind.MultiplyAdd or LirInstructionKind.Branch or LirInstructionKind.Store;
         }
 
         // A value wider than a register already lives in memory, where a hoisted copy saves nothing
@@ -1662,6 +1747,7 @@ public sealed class RiscVCodeGenerator
         private readonly int _firstStackStep;
         private readonly string _epilogueLabel;
         private bool _epilogueReferenced;
+        private bool _epilogueEmitted;
         private readonly IntegerRepresentationFact[] _integerRepresentationFacts = new IntegerRepresentationFact[32];
         private RVRegister _vectorConfigLength = RVRegister.Invalid;
         private RVRegister _vectorConfigResult = RVRegister.Invalid;
@@ -1993,20 +2079,33 @@ public sealed class RiscVCodeGenerator
                 saved.ToImmutable()));
         }
 
+        private void RecordUnwindStep(UnwindStepKind kind, MachineRegister register, int value = 0)
+            => _owner._unwindFunction?.AddStep(kind, _owner._text.ByteLength, register, value);
+
         public void EmitPrologue()
         {
             RecordUnwindInfo();
             var secondStep = _totalFrameSize - _firstStackStep;
-            AdjustStack(-_firstStackStep);
+            AdjustPrologueStack(_firstStackStep);
             foreach (var pair in _allocation.Frame.SavedRegisterOffsets.OrderBy(static p => p.Value))
+            {
                 StoreRegister(pair.Key, Sp, pair.Value - secondStep, RegisterSaveSize(pair.Key));
+                RecordUnwindStep(UnwindStepKind.Save, pair.Key, pair.Value - secondStep);
+            }
+
             if (_hasCalls)
+            {
                 StoreRegister(Ra, Sp, _raSaveOffset - secondStep, _owner._target.PointerSize);
-            AdjustStack(-secondStep);
+                RecordUnwindStep(UnwindStepKind.Save, Ra, _raSaveOffset - secondStep);
+            }
+
+            AdjustPrologueStack(secondStep);
             if (_allocation.Frame.HasDynamicStack)
             {
                 StoreRegister(FramePointer, Sp, _allocation.Frame.FrameBaseSaveOffset, _owner._target.PointerSize);
+                RecordUnwindStep(UnwindStepKind.Save, FramePointer, _allocation.Frame.FrameBaseSaveOffset);
                 MoveRegister(FramePointer, Sp);
+                RecordUnwindStep(UnwindStepKind.SetFrame, FramePointer);
             }
             if (_allocation.Frame.ScalableSlotCount != 0)
             {
@@ -2062,8 +2161,7 @@ public sealed class RiscVCodeGenerator
                 }
             }
             _fallthroughBlock = null;
-            if (_function.ColdBlockStart >= _function.Blocks.Length)
-                EmitSharedEpilogue();
+            EmitSharedEpilogue();
         }
 
         private void FindFusions()
@@ -2443,6 +2541,9 @@ public sealed class RiscVCodeGenerator
                 case LirInstructionKind.Binary:
                     EmitBinary(instruction);
                     break;
+                case LirInstructionKind.MultiplyAdd:
+                    EmitMultiplyAdd(instruction);
+                    break;
                 case LirInstructionKind.AddressOf:
                     EmitAddressOf(instruction);
                     break;
@@ -2451,6 +2552,9 @@ public sealed class RiscVCodeGenerator
                     break;
                 case LirInstructionKind.Store:
                     EmitStore(instruction);
+                    break;
+                case LirInstructionKind.Atomic:
+                    EmitAtomic(instruction);
                     break;
                 case LirInstructionKind.ZeroMemory:
                     EmitZeroMemory(instruction);
@@ -2514,6 +2618,9 @@ public sealed class RiscVCodeGenerator
                     EmitReturnBuffer(instruction);
                     break;
                 case LirInstructionKind.Unreachable:
+                    break;
+                case LirInstructionKind.LandingPad:
+                    EmitLandingPad(instruction);
                     break;
                 default:
                     throw Unsupported(instruction, $"Unsupported LIR instruction kind: {instruction.Kind}.");
@@ -4002,6 +4109,30 @@ public sealed class RiscVCodeGenerator
             }
         }
 
+        private void EmitMultiplyAdd(LirInstruction instruction)
+        {
+            LirVirtualRegister result = instruction.Result!;
+            RVRegister left = ToFloatRegister(LoadOperand(instruction.Operands[0], FpScratch0));
+            RVRegister right = ToFloatRegister(LoadOperand(instruction.Operands[1], FpScratch1));
+            RVRegister addend = ToFloatRegister(LoadOperand(instruction.Operands[2], FpScratch2));
+            MachineRegister destination = GetWritableRegister(result, FpScratch0);
+            // The names of the negated forms negate the whole of a * b + c and a * b - c
+            RVInstrKind opcode = (instruction.TreeCode, IsFloat32(result.Type)) switch
+            {
+                (GimpleTreeCode.FmaExpr, true) => RVInstrKind.FmaddS,
+                (GimpleTreeCode.FmaExpr, false) => RVInstrKind.FmaddD,
+                (GimpleTreeCode.FmsExpr, true) => RVInstrKind.FmsubS,
+                (GimpleTreeCode.FmsExpr, false) => RVInstrKind.FmsubD,
+                (GimpleTreeCode.FnmaExpr, true) => RVInstrKind.FnmsubS,
+                (GimpleTreeCode.FnmaExpr, false) => RVInstrKind.FnmsubD,
+                (GimpleTreeCode.FnmsExpr, true) => RVInstrKind.FnmaddS,
+                (GimpleTreeCode.FnmsExpr, false) => RVInstrKind.FnmaddD,
+                _ => throw Unsupported(instruction, "Unsupported multiply-add"),
+            };
+            Emit(new RVInstruction(opcode, ToFloatRegister(destination), left, right, rs3: addend));
+            StoreWritableRegisterIfSpilled(result, destination);
+        }
+
         private static RVInstrKind SelectFloatingArithmeticOpcode(string op, QualifiedType type)
         {
             var single = IsFloat32(type);
@@ -4767,6 +4898,109 @@ public sealed class RiscVCodeGenerator
             StoreWritableRegisterIfSpilled(instruction.Result, dst);
         }
 
+        private void EmitAtomic(LirInstruction instruction)
+        {
+            LirAtomic atomic = instruction.Atomic;
+            bool isSequential = atomic.Order == MemoryOrder.SequentiallyConsistent;
+            switch (atomic.Operation)
+            {
+                case AtomicOperation.ThreadFence:
+                    EmitFence(atomic.Order);
+                    return;
+                case AtomicOperation.Load:
+                    if (isSequential)
+                        EmitFence(atomic.Order);
+                    EmitLoad(instruction);
+                    EmitFence(MemoryOrder.Acquire);
+                    return;
+                case AtomicOperation.Store:
+                    EmitFence(MemoryOrder.Release);
+                    EmitStore(instruction);
+                    if (isSequential)
+                        EmitFence(atomic.Order);
+                    return;
+            }
+
+            LirAddress address = instruction.Address ?? throw Unsupported(instruction, "Atomic instruction expects an address.");
+            QualifiedType type = address.ElementType;
+            bool isWord = SizeOf(type) == 4;
+            AddressParts parts = BuildAddress(address, GpScratch0, GpScratch1);
+            MachineRegister pointer = parts.BaseRegister;
+            if (parts.Offset != 0)
+            {
+                pointer = GpScratch0;
+                AddImmediate(pointer, parts.BaseRegister, parts.Offset, GpScratch1);
+            }
+
+            LirOperand operand = instruction.Operands[^1];
+            MachineRegister value = IsZeroIntegerImmediate(operand) ? MachineRegister.X0 : LoadOperandAs(operand, type, GpScratch1, instruction);
+            MachineRegister result = instruction.Result is null ? GpScratch2 : GetWritableRegister(instruction.Result, GpScratch2);
+            bool isCompareExchange = atomic.Operation == AtomicOperation.CompareExchange;
+            const TargetArchitectureFeatures Amo = TargetArchitectureFeatures.RiscVA | TargetArchitectureFeatures.RiscVZaamo | TargetArchitectureFeatures.RiscVZacas;
+            if (!isCompareExchange && (_owner._target.ArchitectureFeatures & Amo) != 0)
+            {
+                RVInstrKind opcode = atomic.Operation switch
+                {
+                    AtomicOperation.Exchange => isWord ? RVInstrKind.AmoSwapW : RVInstrKind.AmoSwapD,
+                    AtomicOperation.And => isWord ? RVInstrKind.AmoAndW : RVInstrKind.AmoAndD,
+                    AtomicOperation.Or => isWord ? RVInstrKind.AmoOrW : RVInstrKind.AmoOrD,
+                    AtomicOperation.Xor => isWord ? RVInstrKind.AmoXorW : RVInstrKind.AmoXorD,
+                    _ => isWord ? RVInstrKind.AmoAddW : RVInstrKind.AmoAddD,
+                };
+                Emit(RVInstruction.Amo(opcode, instruction.Result is null ? RVRegister.X0 : ToRegister(result), ToRegister(pointer), ToRegister(value), atomic.IsAcquire, atomic.IsRelease));
+            }
+            else if (isCompareExchange && _owner._target.HasFeature(TargetArchitectureFeatures.RiscVZacas))
+            {
+                LoadOperandIntoAs(instruction.Operands[0], result, type, instruction);
+                Emit(RVInstruction.Amo(isWord ? RVInstrKind.AmocasW : RVInstrKind.AmocasD, ToRegister(result), ToRegister(pointer), ToRegister(value), atomic.IsAcquire, atomic.IsRelease));
+            }
+            else
+            {
+                MachineRegister expected = !isCompareExchange || IsZeroIntegerImmediate(instruction.Operands[0]) ? MachineRegister.X0 : LoadOperandAs(instruction.Operands[0], type, GpScratch3, instruction);
+                string retry = _owner.CreateLocalLabel(_functionLabel + "_atomic");
+                string done = _owner.CreateLocalLabel(_functionLabel + "_atomic_done");
+                _owner._text.DefineLabel(retry);
+                Emit(RVInstruction.Amo(isWord ? RVInstrKind.LrW : RVInstrKind.LrD, ToRegister(result), ToRegister(pointer), RVRegister.X0, atomic.IsAcquire, isSequential));
+                MachineRegister stored = value;
+                if (isCompareExchange)
+                {
+                    EmitBranch(RVInstrKind.Bne, result, expected, done);
+                }
+                else if (atomic.Operation != AtomicOperation.Exchange)
+                {
+                    stored = GpScratch3;
+                    RVInstrKind opcode = atomic.Operation switch
+                    {
+                        AtomicOperation.And => RVInstrKind.And,
+                        AtomicOperation.Or => RVInstrKind.Or,
+                        AtomicOperation.Xor => RVInstrKind.Xor,
+                        _ => RVInstrKind.Add,
+                    };
+                    Emit(RVInstruction.R(opcode, ToRegister(stored), ToRegister(result), ToRegister(value)));
+                }
+                Emit(RVInstruction.Amo(isWord ? RVInstrKind.ScW : RVInstrKind.ScD, ToRegister(GpScratch4), ToRegister(pointer), ToRegister(stored), acquire: false, atomic.IsRelease));
+                EmitBranch(RVInstrKind.Bne, GpScratch4, MachineRegister.X0, retry);
+                _owner._text.DefineLabel(done);
+            }
+
+            if (instruction.Result is null)
+                return;
+            NormalizeIntegerRegister(result, type);
+            StoreWritableRegisterIfSpilled(instruction.Result, result);
+        }
+
+        private void EmitFence(MemoryOrder order)
+        {
+            const int Read = 2, Write = 1;
+            (int before, int after) = order switch
+            {
+                MemoryOrder.Acquire or MemoryOrder.Consume => (Read, Read | Write),
+                MemoryOrder.Release => (Read | Write, Write),
+                _ => (Read | Write, Read | Write),
+            };
+            Emit(new RVInstruction(RVInstrKind.Fence, immediate: before << 4 | after));
+        }
+
         private void EmitStore(LirInstruction instruction)
         {
             if (instruction.Address is null)
@@ -4871,6 +5105,7 @@ public sealed class RiscVCodeGenerator
                     var target = LoadOperand(callee, GpScratch0);
                     Emit(RVInstruction.I(RVInstrKind.Jalr, RVRegister.X1, ToRegister(target), 0));
                 }
+                _owner.RecordUnwindCall(instruction, instruction.Target is null ? null : LabelOf(instruction.Target));
             }
             finally
             {
@@ -5139,6 +5374,24 @@ public sealed class RiscVCodeGenerator
                         };
                     Emit(RVInstruction.Vv(opcode, ToVectorRegister(computed), ToVectorRegister(left), ToVectorRegister(right)));
                     MoveVectorRegister(dst, computed);
+                    break;
+                case VectorOperation.MultiplyAdd:
+                    var multiplicand = LoadOperand(instruction.Operands[0], VecScratch0);
+                    var multiplier = LoadOperand(instruction.Operands[1], VectorScratchAt(1));
+                    var addend = LoadOperand(instruction.Operands[2], VectorScratchAt(2));
+                    MachineRegister sum = dst != addend && (dst == multiplicand || dst == multiplier) ? VectorScratchAt(2) : dst;
+                    MoveVectorRegister(sum, addend);
+                    var sumLength = LoadOperand(instruction.Operands[3], GpScratch1);
+                    EmitVectorConfiguration(MachineRegister.X0, sumLength, shape, policy);
+                    Emit(RVInstruction.Vv(instruction.TreeCode switch
+                    {
+                        GimpleTreeCode.FmaExpr => RVInstrKind.VfmaccVv,
+                        GimpleTreeCode.FmsExpr => RVInstrKind.VfmsacVv,
+                        GimpleTreeCode.FnmaExpr => RVInstrKind.VfnmsacVv,
+                        GimpleTreeCode.FnmsExpr => RVInstrKind.VfnmaccVv,
+                        _ => throw Unsupported(instruction, "Unsupported vector multiply-add"),
+                    }, ToVectorRegister(sum), ToVectorRegister(multiplicand), ToVectorRegister(multiplier)));
+                    MoveVectorRegister(dst, sum);
                     break;
                 case VectorOperation.Unary:
                     var source = LoadOperand(instruction.Operands[0], VecScratch0);
@@ -6427,6 +6680,26 @@ public sealed class RiscVCodeGenerator
             throw new InvalidOperationException("Invalid argument ABI location.");
         }
 
+        // No value lives in a caller-saved register across an unwind, so any of them can hold the selector while the exception moves into its register
+        private void EmitLandingPad(LirInstruction instruction)
+        {
+            MachineRegister selector = CAbi.LandingPadSelectorRegister(_owner._target);
+            SetIntegerRepresentation(selector, CanonicalIntegerRepresentation(new QualifiedType(TypeCatalog.Instance.Int)));
+            if (instruction.Result is not null && GetWritableRegister(instruction.Result, GpScratch0) == selector)
+            {
+                MoveRegister(GpScratch0, selector);
+                selector = GpScratch0;
+            }
+
+            EmitCallResult(instruction);
+            if (instruction.ParallelCopies is [LirParallelCopy copy])
+            {
+                MachineRegister destination = GetWritableRegister(copy.Destination, selector);
+                MoveRegister(destination, selector);
+                StoreWritableRegisterIfSpilled(copy.Destination, destination);
+            }
+        }
+
         private void EmitCallResult(LirInstruction instruction)
         {
             if (instruction.Result is null)
@@ -6979,22 +7252,24 @@ public sealed class RiscVCodeGenerator
 
         private void LeaveFunction()
         {
-            if (_fallthroughBlock is not null && _totalFrameSize == 0)
+            bool isEpilogueNext = _fallthroughBlock is null && !_epilogueEmitted;
+            if (!isEpilogueNext && _totalFrameSize == 0)
             {
                 EmitReturnInstruction();
                 return;
             }
 
             _epilogueReferenced = true;
-            if (_fallthroughBlock is not null)
+            if (!isEpilogueNext)
                 EmitJump(_epilogueLabel);
         }
 
         public void EmitSharedEpilogue()
         {
-            if (!_epilogueReferenced)
+            if (!_epilogueReferenced || _epilogueEmitted)
                 return;
 
+            _epilogueEmitted = true;
             ClearIntegerRepresentationFacts();
             _owner._text.DefineLabel(_epilogueLabel);
             EmitFrameTeardown();
@@ -8531,6 +8806,14 @@ public sealed class RiscVCodeGenerator
             EmitImm(RVInstrKind.Addi, destination, destination, immediate - first);
         }
 
+        private void AdjustPrologueStack(int size)
+        {
+            if (size == 0)
+                return;
+            AdjustStack(-size);
+            RecordUnwindStep(UnwindStepKind.Allocate, MachineRegister.Invalid, size);
+        }
+
         private void AdjustStack(int delta)
         {
             if (delta == 0)
@@ -8898,6 +9181,7 @@ public sealed class RiscVCodeGenerator
                 case RVInstrKind.AmoMaxW:
                 case RVInstrKind.AmoMinuW:
                 case RVInstrKind.AmoMaxuW:
+                case RVInstrKind.AmocasW:
                     fact = IntegerRepresentationFact.SignExtended(32);
                     break;
                 case RVInstrKind.Lbu:
@@ -9391,6 +9675,7 @@ public sealed class RiscVCodeGenerator
         private readonly Dictionary<string, int> _labels = new Dictionary<string, int>(StringComparer.Ordinal);
         private readonly List<RVObjectRelocation> _relocations = new List<RVObjectRelocation>();
         private readonly HashSet<string> _referenced = new HashSet<string>(StringComparer.Ordinal);
+        private int[]? _compressedOffsets;
 
         public string Name { get; }
         public string CurrentLabel { get; private set; } = string.Empty;
@@ -9402,6 +9687,18 @@ public sealed class RiscVCodeGenerator
         }
 
         public bool ScratchBorrowed { get; set; }
+
+        /// <summary>Gives the place of a label in the finished code</summary>
+        public int GetOffset(string label) => _labels[label];
+
+        /// <summary>Gives the place an offset from a label has once the instructions are compressed</summary>
+        public int GetFinalOffset(string label, int offset)
+        {
+            if (_compressedOffsets is null)
+                return offset;
+            int start = _labels[label];
+            return _compressedOffsets[Array.BinarySearch(_compressedOffsets, start) + offset / 4] - start;
+        }
 
         public void DefineLabel(string label)
         {
@@ -9686,6 +9983,7 @@ public sealed class RiscVCodeGenerator
                 }
             }
 
+            _compressedOffsets = offsets;
             foreach (string label in _labels.Keys.ToArray())
                 _labels[label] = offsets[_labels[label] / 4];
             for (int i = 0; i < _relocations.Count; i++)

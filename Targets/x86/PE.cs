@@ -27,6 +27,7 @@ internal static class X86PortableExecutableWriter
     private const uint SectionWrite = 0x80000000;
     private const uint SectionExecute = 0x20000000;
     private const int ImportDirectoryIndex = 1;
+    private const int ExceptionDirectoryIndex = 3;
     public static ulong DefaultImageBase(X86Target target)
         => target is not null && target.Is64Bit ? 0x0000000140000000UL : 0x00400000UL;
 
@@ -50,7 +51,7 @@ internal static class X86PortableExecutableWriter
         if ((imageBase & 65535) != 0 || obj.Target.Is32Bit && imageBase > uint.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(imageBase));
 
-        var imports = PeImport.Merge(PeImportTable.Kernel32Imports.Concat(obj.Imports).Concat(additionalImports ?? Array.Empty<PeImport>()));
+        var imports = PeImport.Merge(PeImportTable.GetSystemImports(obj.Target.Is64Bit).Concat(obj.Imports).Concat(additionalImports ?? Array.Empty<PeImport>()));
         var dataImports = imports.Where(static import => import.IsData).Select(static import => import.SymbolName).ToHashSet(StringComparer.Ordinal);
         foreach (var relocation in obj.DataSections.SelectMany(static section => section.Relocations))
         {
@@ -319,7 +320,12 @@ internal static class X86PortableExecutableWriter
             if (section.Kind == X86ObjectSectionKind.Bss)
                 throw new InvalidOperationException("BSS relocations cannot be represented in a PE image without loader relocations.");
             foreach (var relocation in section.Relocations)
-                ApplyRelocation(layout.RawData, relocation.Offset, checked(imageBase + (ulong)layout.Rva), relocation.Offset, relocation, symbols, obj.Target);
+            {
+                if (relocation.Kind == X86ObjectRelocationKind.ImageRelative32)
+                    WriteSigned(layout.RawData, relocation.Offset, checked((long)(symbols[relocation.SymbolName] - imageBase) + relocation.Addend), 4);
+                else
+                    ApplyRelocation(layout.RawData, relocation.Offset, checked(imageBase + (ulong)layout.Rva), relocation.Offset, relocation, symbols, obj.Target);
+            }
         }
     }
 
@@ -408,6 +414,13 @@ internal static class X86PortableExecutableWriter
             WriteUInt32(image, opt + 24, (uint)(dataSection?.Rva ?? 0));
             WriteUInt32(image, opt + 28, checked((uint)imageBase));
             WriteCommonOptionalHeaderTail(image, opt + 32, headersSize, sizeOfImage, importRva, importSize, target.Is64Bit);
+        }
+
+        if (sections.FirstOrDefault(static section => section.Name == PeTables.UnwindSectionName) is PeSectionLayout unwind)
+        {
+            int directories = opt + (target.Is64Bit ? 112 : 96);
+            WriteUInt32(image, directories + ExceptionDirectoryIndex * 8, (uint)unwind.Rva);
+            WriteUInt32(image, directories + ExceptionDirectoryIndex * 8 + 4, (uint)unwind.RawData.Length);
         }
 
         var sectionHeader = opt + (target.Is64Bit ? 240 : 224);

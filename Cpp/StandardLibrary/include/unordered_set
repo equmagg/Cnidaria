@@ -1,0 +1,40 @@
+#pragma once
+
+#include <__hash_table>
+
+namespace std
+{
+template<class T, class Hash = hash<T>, class Equal = equal_to<T>, class Allocator = allocator<T>>
+class unordered_set : public __hash_table<T, T, __identity_key, Hash, Equal, Allocator, false>
+{
+    using Table = __hash_table<T, T, __identity_key, Hash, Equal, Allocator, false>;
+
+public:
+    unordered_set() = default;
+    using Table::Table;
+    using Table::operator=;
+};
+
+template<class T, class Hash = hash<T>, class Equal = equal_to<T>, class Allocator = allocator<T>>
+class unordered_multiset : public __hash_table<T, T, __identity_key, Hash, Equal, Allocator, true>
+{
+    using Table = __hash_table<T, T, __identity_key, Hash, Equal, Allocator, true>;
+
+public:
+    unordered_multiset() = default;
+    using Table::Table;
+    using Table::operator=;
+};
+
+template<class It, class H = hash<__value_of<It>>, class E = equal_to<__value_of<It>>, class A = allocator<__value_of<It>>> requires __input_iterator<It>
+unordered_set(It, It, size_t = 0, H = H(), E = E(), A = A()) -> unordered_set<__value_of<It>, H, E, A>;
+template<class T, class H = hash<T>, class E = equal_to<T>, class A = allocator<T>>
+unordered_set(initializer_list<T>, size_t = 0, H = H(), E = E(), A = A()) -> unordered_set<T, H, E, A>;
+template<class It, class H = hash<__value_of<It>>, class E = equal_to<__value_of<It>>, class A = allocator<__value_of<It>>> requires __input_iterator<It>
+unordered_multiset(It, It, size_t = 0, H = H(), E = E(), A = A()) -> unordered_multiset<__value_of<It>, H, E, A>;
+template<class T, class H = hash<T>, class E = equal_to<T>, class A = allocator<T>>
+unordered_multiset(initializer_list<T>, size_t = 0, H = H(), E = E(), A = A()) -> unordered_multiset<T, H, E, A>;
+
+template<class T, class H, class E, class A> void swap(unordered_set<T, H, E, A>& left, unordered_set<T, H, E, A>& right) noexcept { left.swap(right); }
+template<class T, class H, class E, class A> void swap(unordered_multiset<T, H, E, A>& left, unordered_multiset<T, H, E, A>& right) noexcept { left.swap(right); }
+}

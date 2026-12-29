@@ -151,6 +151,7 @@ public sealed class TraitSymbol : Symbol
     public ImmutableArray<AssociatedTypeSymbol> AssociatedTypes { get; internal set; } = [];
     public ImmutableArray<GlobalSymbol> Constants { get; internal set; } = [];
     public bool IsUnsafe { get; internal set; }
+    public bool IsAuto { get; internal set; }
     internal ImmutableArray<Predicate> Predicates { get; set; } = [];
     internal BindingScope Scope { get; }
     internal int SignatureState;
@@ -181,6 +182,7 @@ public sealed class ImplSymbol : Symbol
     public TypeSymbol SelfType { get; internal set; }
     public ImmutableArray<FunctionSymbol> Methods { get; internal set; } = [];
     public ImmutableArray<GlobalSymbol> Constants { get; internal set; } = [];
+    public bool IsNegative { get; internal set; }
     internal TraitReference? Trait { get; set; }
     internal ImmutableArray<Predicate> Predicates { get; set; } = [];
     internal Dictionary<AssociatedTypeSymbol, TypeSymbol> AssociatedTypes { get; } = new();
@@ -241,7 +243,7 @@ public sealed class FunctionTypeSymbol : TypeSymbol
     public bool IsUnsafe { get; }
     public string Abi { get; }
     public override TypeKind Kind => TypeKind.Function;
-    public override string Name => (IsUnsafe ? "unsafe " : "") + "fn(" + string.Join(", ", ParameterTypes) + ") -> " + ReturnType;
+    public override string Name => (IsUnsafe ? "unsafe " : "") + (Abi == "Rust" ? "" : $"extern \"{Abi}\" ") + "fn(" + string.Join(", ", ParameterTypes) + ") -> " + ReturnType;
     internal FunctionTypeSymbol(ImmutableArray<TypeSymbol> parameters, TypeSymbol result, bool isUnsafe = false, string abi = "Rust")
     { ParameterTypes = parameters; ReturnType = result; IsUnsafe = isUnsafe; Abi = abi; }
 }
@@ -302,13 +304,14 @@ public sealed class OpaqueTypeSymbol : TypeSymbol
     internal OpaqueTypeSymbol(OpaqueSymbol opaque, ImmutableArray<TypeSymbol> arguments) { Opaque = opaque; TypeArguments = arguments; }
 }
 
-///<summary>A trait object: its principal trait with arguments, the values bound to its associated types and its lifetime bound</summary>
+///<summary>A trait object: its principal trait with arguments, the values bound to its associated types, its auto traits by name and its lifetime bound</summary>
 public sealed class DynamicTypeSymbol : TypeSymbol
 {
     public TraitSymbol Principal { get; }
     public ImmutableArray<TypeSymbol> Arguments { get; }
     public ImmutableArray<AssociatedTypeSymbol> BoundItems { get; }
     public ImmutableArray<TypeSymbol> BoundValues { get; }
+    public ImmutableArray<TraitSymbol> AutoTraits { get; }
     public LifetimeSymbol? Lifetime { get; }
     public override TypeKind Kind => TypeKind.Dynamic;
     public override string Name
@@ -318,15 +321,15 @@ public sealed class DynamicTypeSymbol : TypeSymbol
             IEnumerable<string> arguments = Arguments.Select(a => a.Name).Concat(BoundItems.Zip(BoundValues).Select(b => b.First.Name + " = " + b.Second));
             string generic = Arguments.IsEmpty && BoundItems.IsEmpty ? "" : "<" + string.Join(", ", arguments) + ">";
             string bound = Lifetime is LifetimeSymbol lifetime && !lifetime.IsElided ? " + " + lifetime.Name : "";
-            return "dyn " + Principal.QualifiedName + generic + bound;
+            return "dyn " + Principal.QualifiedName + generic + string.Concat(AutoTraits.Select(t => " + " + t.QualifiedName)) + bound;
         }
     }
-    internal DynamicTypeSymbol(TraitSymbol principal, ImmutableArray<TypeSymbol> arguments, ImmutableArray<AssociatedTypeSymbol> items, ImmutableArray<TypeSymbol> values, LifetimeSymbol? lifetime)
-    { Principal = principal; Arguments = arguments; BoundItems = items; BoundValues = values; Lifetime = lifetime; }
+    internal DynamicTypeSymbol(TraitSymbol principal, ImmutableArray<TypeSymbol> arguments, ImmutableArray<AssociatedTypeSymbol> items, ImmutableArray<TypeSymbol> values, ImmutableArray<TraitSymbol> autoTraits, LifetimeSymbol? lifetime)
+    { Principal = principal; Arguments = arguments; BoundItems = items; BoundValues = values; AutoTraits = autoTraits; Lifetime = lifetime; }
     internal IEnumerable<TypeSymbol> Components => Arguments.Concat(BoundValues);
     internal DynamicTypeSymbol Map(Func<TypeSymbol, TypeSymbol> map)
-        => new(Principal, Arguments.Select(map).ToImmutableArray(), BoundItems, BoundValues.Select(map).ToImmutableArray(), Lifetime);
-    internal DynamicTypeSymbol WithLifetime(LifetimeSymbol? lifetime) => new(Principal, Arguments, BoundItems, BoundValues, lifetime);
+        => new(Principal, Arguments.Select(map).ToImmutableArray(), BoundItems, BoundValues.Select(map).ToImmutableArray(), AutoTraits, Lifetime);
+    internal DynamicTypeSymbol WithLifetime(LifetimeSymbol? lifetime) => new(Principal, Arguments, BoundItems, BoundValues, AutoTraits, lifetime);
 }
 
 ///<summary>An associated type of a trait applied to a self type, such as &lt;T as Iterator&gt;::Item, that normalization could not replace</summary>
@@ -373,10 +376,17 @@ public sealed class FunctionSymbol : Symbol
     public ImmutableArray<OpaqueSymbol> Opaques { get; internal set; } = [];
     public TraitSymbol? Trait => ContainingSymbol as TraitSymbol;
     public ImplSymbol? Impl => ContainingSymbol as ImplSymbol;
+    ///<summary>Gets whether direct calls pass their location, which an impl inherits from the method of its trait</summary>
+    public bool TracksCaller => _tracksCaller || Impl?.Trait is TraitReference reference && reference.Trait.Methods.Any(m => m.Name == Name && m._tracksCaller);
     internal BindingScope Scope { get; }
     internal int SignatureState;
+    private readonly bool _tracksCaller;
     internal FunctionSymbol(string name, Symbol owner, FunctionItemSyntax syntax, SyntaxTree tree, BindingScope parent, TypeSymbol error)
-        : base(SymbolKind.Function, name, owner, syntax, tree) { Declaration = syntax; ReturnType = error; Scope = new BindingScope(parent, this, tree, syntax.Span); }
+        : base(SymbolKind.Function, name, owner, syntax, tree)
+    {
+        Declaration = syntax; ReturnType = error; Scope = new BindingScope(parent, this, tree, syntax.Span);
+        _tracksCaller = syntax.Attributes.Any(a => Binder.AttributeName(a) == "track_caller");
+    }
 }
 
 public abstract class VariableSymbol : Symbol
@@ -604,6 +614,12 @@ internal sealed class TypeSystem
     };
     internal TypeSymbol ReplaceOpaques(TypeSymbol type, Func<OpaqueTypeSymbol, TypeSymbol> replace) => Rewrite(type, t => t is OpaqueTypeSymbol o ? replace(o) : t);
     internal Predicate ReplaceOpaques(Predicate predicate, Func<OpaqueTypeSymbol, TypeSymbol> replace) => Rewrite(predicate, t => t is OpaqueTypeSymbol o ? replace(o) : t);
+    internal TypeSymbol EraseLifetimes(TypeSymbol type) => Rewrite(type, t => t switch
+    {
+        IndirectTypeSymbol r => new IndirectTypeSymbol(r.Kind, r.ElementType, r.IsMutable),
+        DynamicTypeSymbol d => d.WithLifetime(null),
+        _ => t
+    });
     internal static Dictionary<TypeParameterSymbol, TypeSymbol> Substitution(ClosureTypeSymbol closure)
         => closure.Closure.Function.AllTypeParameters.Zip(closure.TypeArguments).ToDictionary(p => p.First, p => p.Second);
     internal TypeSymbol CaptureType(ClosureTypeSymbol closure, int index) => Substitute(closure.Closure.CaptureType(index), Substitution(closure));
@@ -636,7 +652,7 @@ internal sealed class TypeSystem
             (ProjectionTypeSymbol a, ProjectionTypeSymbol b) => ReferenceEquals(a.Item, b.Item) && Same(a.SelfType, b.SelfType) && SameList(a.TraitArguments, b.TraitArguments),
             (ClosureTypeSymbol a, ClosureTypeSymbol b) => ReferenceEquals(a.Closure, b.Closure) && SameList(a.TypeArguments, b.TypeArguments),
             (OpaqueTypeSymbol a, OpaqueTypeSymbol b) => ReferenceEquals(a.Opaque, b.Opaque) && SameList(a.TypeArguments, b.TypeArguments),
-            (DynamicTypeSymbol a, DynamicTypeSymbol b) => ReferenceEquals(a.Principal, b.Principal) && a.BoundItems.SequenceEqual(b.BoundItems) && SameList(a.Components.ToImmutableArray(), b.Components.ToImmutableArray()),
+            (DynamicTypeSymbol a, DynamicTypeSymbol b) => ReferenceEquals(a.Principal, b.Principal) && a.AutoTraits.SequenceEqual(b.AutoTraits) && a.BoundItems.SequenceEqual(b.BoundItems) && SameList(a.Components.ToImmutableArray(), b.Components.ToImmutableArray()),
             _ => false
         };
     }

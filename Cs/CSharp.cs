@@ -1261,12 +1261,13 @@ public static class CSharp
     }
     // One SyntaxTree per source file, as Roslyn compiles a project; parse errors carry the file they came from.
     private static ImmutableArray<SyntaxTree> ParseSyntaxTrees(
-        ImmutableArray<(string Path, string Text)> sources, TargetInfo? target, List<IDiagnostic> diagnostics)
+        ImmutableArray<(string Path, string Text)> sources, TargetInfo? target, List<IDiagnostic> diagnostics, CancellationToken cancellationToken = default)
     {
         var options = new LexerOptions { TargetPointerSize = (target ?? TargetInfo.Default).PointerSize };
         var trees = ImmutableArray.CreateBuilder<SyntaxTree>(sources.Length);
         foreach (var (path, text) in sources)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var parser = new Cnidaria.Cs.Parser(text, options);
             var root = parser.Parse();
             foreach (var diag in parser.LexerDiagnostics)
@@ -1376,7 +1377,8 @@ public static class CSharp
         bool library = false,
         string moduleName = "app",
         IReadOnlyList<string>? neededLibraries = null,
-        IReadOnlyList<RegisterBytecodeLibrary>? bytecodeLibraries = null)
+        IReadOnlyList<RegisterBytecodeLibrary>? bytecodeLibraries = null,
+        CancellationToken cancellationToken = default)
     {
         if (target is null) throw new ArgumentNullException(nameof(target));
         var diagnostics = new List<IDiagnostic>();
@@ -1390,10 +1392,10 @@ public static class CSharp
             var extended = target.Is32Bit ? ExtendedLibrary32Bit : ExtendedLibrary64Bit;
             AddDiagnostics(diagnostics, extended.diags);
             if (HasErrors(diagnostics)) return (null, diagnostics);
-            var trees = ParseSyntaxTrees(sources, target, diagnostics);
+            var trees = ParseSyntaxTrees(sources, target, diagnostics, cancellationToken);
             if (HasErrors(diagnostics)) return (null, diagnostics);
             var refs = new MetadataReferenceSet(new[] { standard, extended.meta });
-            var compilation = CompilationFactory.Create(trees, refs, new CompilationOptions(target), out var declarations);
+            var compilation = CompilationFactory.Create(trees, refs, new CompilationOptions(target, cancellationToken), out var declarations);
             AddDiagnostics(diagnostics, declarations);
             if (HasErrors(diagnostics)) return (null, diagnostics);
             var (metadata, buildDiagnostics, error) = compilation.BuildModule(
@@ -1422,8 +1424,8 @@ public static class CSharp
             if (modules.Count != 3) throw new InvalidOperationException("Duplicate runtime module name.");
             var rts = new RuntimeTypeSystem(modules, target);
             var program = GenTreeBuilder.BuildReachableProgram(modules, rts, appModule,
-                target.IsRegisterBytecode ? FindRunnableRegisterRoots(appMetadata) : [appModule.Md.FindEntryPointMethodDef()]);
-            if (BackendPipeline.TryCompileProgram(program, target, out var output))
+                target.IsRegisterBytecode ? FindRunnableRegisterRoots(appMetadata) : [appModule.Md.FindEntryPointMethodDef()], cancellationToken);
+            if (BackendPipeline.TryCompileProgram(program, target, out var output, cancellationToken))
             {
                 byte[] executable;
                 if (output is CodeImage register)
@@ -1461,7 +1463,7 @@ public static class CSharp
                 $"Managed code generation for {target.Architecture} is not implemented.", default));
             return (null, diagnostics);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             diagnostics.Add(new Diagnostic("INTERNAL", DiagnosticSeverity.Error, ex.ToString(), default));
             return (null, diagnostics);

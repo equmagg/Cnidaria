@@ -1,0 +1,48 @@
+#pragma once
+
+#include <exception>
+#include <type_traits>
+
+namespace __cxxabiv1
+{
+class __class_type_info;
+}
+
+namespace std
+{
+// The compiler makes the objects of the classes in __cxxabiv1 that derive from this one
+class type_info
+{
+public:
+    virtual ~type_info();
+    type_info(const type_info&) = delete;
+    type_info& operator=(const type_info&) = delete;
+
+    [[nodiscard]] const char* name() const noexcept { return _name[0] == '*' ? _name + 1 : _name; }
+    [[nodiscard]] bool before(const type_info& other) const noexcept;
+    [[nodiscard]] size_t hash_code() const noexcept;
+    bool operator==(const type_info& other) const noexcept;
+
+    virtual bool __is_pointer_p() const;
+    virtual bool __is_function_p() const;
+    virtual bool __do_catch(const type_info* thrown, void** object, unsigned outer) const;
+    virtual bool __do_upcast(const __cxxabiv1::__class_type_info* target, void** object) const;
+
+protected:
+    explicit type_info(const char* name) : _name(name) {}
+
+    const char* _name;
+};
+
+class bad_cast : public exception
+{
+public:
+    [[nodiscard]] const char* what() const noexcept override { return "std::bad_cast"; }
+};
+
+class bad_typeid : public exception
+{
+public:
+    [[nodiscard]] const char* what() const noexcept override { return "std::bad_typeid"; }
+};
+}

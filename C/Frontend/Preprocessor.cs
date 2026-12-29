@@ -456,6 +456,7 @@ internal sealed class Preprocessor
 
     private void PushInput(IncludeFile file)
     {
+        _options.CancellationToken.ThrowIfCancellationRequested();
         if (_inputs.Count >= _options.MaxIncludeDepth)
         {
             Error(new TextSpan(_position, 0), $"Maximum include depth {_options.MaxIncludeDepth} exceeded while including '{file.Path}'.");
@@ -571,6 +572,7 @@ internal sealed class Preprocessor
     // Returns the trivia the invocation leaves to the token that follows it in the output
     private ImmutableArray<PreprocessingTrivia> Expand(in PreprocessingToken token, Macro macro)
     {
+        _options.CancellationToken.ThrowIfCancellationRequested();
         MacroArgument[] arguments = [];
         ImmutableArray<PreprocessingTrivia> trailing = token.TrailingTrivia;
         if (macro.IsFunctionLike && !TryReadArguments(token, macro, out arguments, out trailing))

@@ -4,7 +4,7 @@ pub mod v1 {
     pub use crate::convert::{From, Into};
     pub use crate::default::Default;
     pub use crate::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
-    pub use crate::marker::{Copy, Sized};
+    pub use crate::marker::{Copy, Send, Sized, Sync};
     pub use crate::mem::drop;
     pub use crate::ops::{Drop, Fn, FnMut, FnOnce};
     pub use crate::option::Option::{self, None, Some};

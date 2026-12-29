@@ -38,6 +38,7 @@ public enum TypeKind : byte
     Function,
     Class,
     Enum,
+    MemberPointer,
 
     // Occurs in the patterns of templates only
     Dependent,
@@ -94,7 +95,7 @@ public readonly record struct QualifiedType(TypeSymbol Type, TypeQualifiers Qual
             TypeQualifiers.Volatile => "volatile",
             _ => "const volatile",
         };
-        return Type is PointerTypeSymbol ? $"{type} {qualifiers}" : $"{qualifiers} {type}";
+        return Type is PointerTypeSymbol or MemberPointerTypeSymbol ? $"{type} {qualifiers}" : $"{qualifiers} {type}";
     }
 }
 
@@ -115,7 +116,7 @@ public abstract class TypeSymbol(string name) : Symbol(name)
     public bool IsArithmeticOrUnscopedEnum => IsArithmetic || IsUnscopedEnum;
     public bool IsIntegerOrUnscopedEnum => IsInteger || IsUnscopedEnum;
     public bool IsReference => TypeKind is TypeKind.LValueReference or TypeKind.RValueReference;
-    public bool IsScalar => TypeKind is TypeKind.Pointer or TypeKind.Enum || (this is BuiltinTypeSymbol && !IsVoid);
+    public bool IsScalar => TypeKind is TypeKind.Pointer or TypeKind.MemberPointer or TypeKind.Enum || (this is BuiltinTypeSymbol && !IsVoid);
     public bool IsFunction => TypeKind == TypeKind.Function;
     public bool IsUnboundedArray => this is ArrayTypeSymbol array && array.Length is null;
 
@@ -209,6 +210,29 @@ public sealed class PointerTypeSymbol : TypeSymbol
     public override TypeKind TypeKind => TypeKind.Pointer;
     public QualifiedType PointeeType { get; }
     public override bool IsDependent => PointeeType.Type.IsDependent;
+
+    public override string ToString() => TypeFormatter.Format(this);
+}
+
+///<summary>Represents a pointer to a data member or member function of a class</summary>
+public sealed class MemberPointerTypeSymbol : TypeSymbol
+{
+    internal MemberPointerTypeSymbol(TypeSymbol classType, QualifiedType memberType)
+        : base(string.Empty)
+    {
+        ClassType = classType;
+        MemberType = memberType;
+    }
+
+    public override TypeKind TypeKind => TypeKind.MemberPointer;
+
+    /// <summary>Gets the class whose objects the pointer is used with, which can be dependent in a pattern</summary>
+    public TypeSymbol ClassType { get; }
+
+    /// <summary>Gets the type of the member, a function type for a member function</summary>
+    public QualifiedType MemberType { get; }
+    public bool IsFunctionPointer => MemberType.Type.IsFunction;
+    public override bool IsDependent => ClassType.IsDependent || MemberType.Type.IsDependent;
 
     public override string ToString() => TypeFormatter.Format(this);
 }
@@ -308,6 +332,10 @@ internal static class TypeFormatter
                 string qualifiers = type.Qualifiers == TypeQualifiers.None ? string.Empty : $" {type.Qualifiers.ToString().ToLowerInvariant().Replace(",", string.Empty)}";
                 return Format(pointer.PointeeType, Group(pointer.PointeeType, $"*{qualifiers}{declarator}"));
 
+            case MemberPointerTypeSymbol member:
+                string memberQualifiers = type.Qualifiers == TypeQualifiers.None ? string.Empty : $" {type.Qualifiers.ToString().ToLowerInvariant().Replace(",", string.Empty)}";
+                return Format(member.MemberType, Group(member.MemberType, $"{member.ClassType}::*{memberQualifiers}{declarator}"));
+
             case ReferenceTypeSymbol reference:
                 return Format(reference.ReferredType, Group(reference.ReferredType, (reference.IsRValue ? "&&" : "&") + declarator));
 
@@ -361,6 +389,7 @@ public sealed class TypeCatalog
         = [.. Enum.GetValues<BuiltinTypeKind>().Select(static kind => new BuiltinTypeSymbol(kind))];
 
     private readonly Dictionary<QualifiedType, PointerTypeSymbol> _pointers = [];
+    private readonly Dictionary<(TypeSymbol, QualifiedType), MemberPointerTypeSymbol> _memberPointers = [];
     private readonly Dictionary<(QualifiedType, bool), ReferenceTypeSymbol> _references = [];
     private readonly Dictionary<(QualifiedType, long?), ArrayTypeSymbol> _arrays = [];
     private readonly Dictionary<FunctionTypeSymbol, FunctionTypeSymbol> _functions = new(new FunctionTypeComparer());
@@ -380,6 +409,16 @@ public sealed class TypeCatalog
 
         if (!_pointers.TryGetValue(pointee, out PointerTypeSymbol? type))
             _pointers.Add(pointee, type = new PointerTypeSymbol(pointee));
+        return new QualifiedType(type);
+    }
+
+    public QualifiedType MemberPointerTo(TypeSymbol classType, QualifiedType member)
+    {
+        if (classType.IsError || member.Type.IsError)
+            return Error;
+
+        if (!_memberPointers.TryGetValue((classType, member), out MemberPointerTypeSymbol? type))
+            _memberPointers.Add((classType, member), type = new MemberPointerTypeSymbol(classType, member));
         return new QualifiedType(type);
     }
 
@@ -521,16 +560,20 @@ internal sealed class TypeFacts(C.TargetInfo target)
     {
         BuiltinTypeSymbol builtin => GetLayout(builtin.BuiltinKind).Size,
         PointerTypeSymbol or ReferenceTypeSymbol => Target.PointerSize,
+        MemberPointerTypeSymbol member => member.IsFunctionPointer ? 2 * Target.PointerSize : Target.PointerSize,
         ArrayTypeSymbol array => checked(SizeOf(array.ElementType.Type) * (array.Length ?? 0)),
         EnumSymbol enumeration => SizeOf(enumeration.UnderlyingType),
         ClassSymbol @class => @class.Layout?.Size ?? 0,
         _ => 0,
     };
 
+    /// <summary>Tests for types that need more alignment than any allocation has</summary>
+    public bool IsOverAligned(TypeSymbol type) => AlignOf(type) > 2 * Target.PointerSize;
+
     public int AlignOf(TypeSymbol type) => type switch
     {
         BuiltinTypeSymbol builtin => GetLayout(builtin.BuiltinKind).Alignment,
-        PointerTypeSymbol or ReferenceTypeSymbol => Target.PointerAlignment,
+        PointerTypeSymbol or MemberPointerTypeSymbol or ReferenceTypeSymbol => Target.PointerAlignment,
         ArrayTypeSymbol array => AlignOf(array.ElementType.Type),
         EnumSymbol enumeration => AlignOf(enumeration.UnderlyingType),
         ClassSymbol @class => @class.Layout?.Alignment ?? 1,

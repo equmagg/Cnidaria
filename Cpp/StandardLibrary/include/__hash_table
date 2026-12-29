@@ -1,0 +1,637 @@
+#pragma once
+
+#include <__algorithm_base>
+#include <__functional_base>
+#include <__memory_base>
+#include <tuple>
+
+namespace std
+{
+struct __hash_link
+{
+    __hash_link* next;
+    size_t hash;
+};
+
+template<class T>
+struct __hash_node : __hash_link
+{
+    union { T value; };
+
+    __hash_node() noexcept {}
+    ~__hash_node() {}
+};
+
+template<class T, bool IsConst>
+class __hash_iterator
+{
+    template<class K, class V, class KeyOf, class H, class E, class A, bool IsMulti> friend class __hash_table;
+    friend class __hash_iterator<T, true>;
+
+public:
+    using iterator_category = forward_iterator_tag;
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using pointer = conditional_t<IsConst, const T*, T*>;
+    using reference = conditional_t<IsConst, const T&, T&>;
+
+    __hash_iterator() noexcept : _link(nullptr) {}
+    __hash_iterator(const __hash_iterator<T, false>& other) noexcept requires IsConst : _link(other._link) {}
+
+    reference operator*() const noexcept { return static_cast<__hash_node<T>*>(_link)->value; }
+    pointer operator->() const noexcept { return std::addressof(**this); }
+    __hash_iterator& operator++() noexcept
+    {
+        _link = _link->next;
+        return *this;
+    }
+    __hash_iterator operator++(int) noexcept
+    {
+        __hash_iterator previous = *this;
+        _link = _link->next;
+        return previous;
+    }
+    friend bool operator==(const __hash_iterator& left, const __hash_iterator& right) noexcept { return left._link == right._link; }
+
+private:
+    explicit __hash_iterator(__hash_link* link) noexcept : _link(link) {}
+
+    __hash_link* _link;
+};
+
+/// <summary>Holds what unordered containers have in common</summary>
+/// <remarks>All nodes are in one list, where those of a bucket follow each other. A bucket points to the link in front of its first node</remarks>
+template<class Key, class T, class KeyOf, class Hash, class Equal, class Allocator, bool IsMulti>
+class __hash_table
+{
+    using Link = __hash_link;
+    using Node = __hash_node<T>;
+    using NodeAllocator = typename allocator_traits<Allocator>::template rebind_alloc<Node>;
+    using BucketAllocator = typename allocator_traits<Allocator>::template rebind_alloc<Link*>;
+    using Memory = allocator_traits<NodeAllocator>;
+    static constexpr int WordBits = numeric_limits<size_t>::digits;
+    static constexpr bool IsTransparent = requires { typename Hash::is_transparent; typename Equal::is_transparent; };
+
+public:
+    using key_type = Key;
+    using value_type = T;
+    using hasher = Hash;
+    using key_equal = Equal;
+    using allocator_type = Allocator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T&;
+    using const_reference = const T&;
+    using pointer = T*;
+    using const_pointer = const T*;
+    using const_iterator = __hash_iterator<T, true>;
+    using iterator = conditional_t<is_same_v<Key, T>, const_iterator, __hash_iterator<T, false>>;
+
+    __hash_table() : __hash_table(0) {}
+    explicit __hash_table(size_t buckets, const Hash& hash = Hash(), const Equal& equal = Equal(), const Allocator& allocator = Allocator())
+        : _head(), _buckets(nullptr), _bucketBits(0), _size(0), _maxLoad(1.0f), _hash(hash), _equal(equal), _allocator(allocator)
+    {
+        if (buckets != 0)
+            rehash(buckets);
+    }
+    explicit __hash_table(const Allocator& allocator) : __hash_table(0, Hash(), Equal(), allocator) {}
+    template<class It> requires __input_iterator<It>
+    __hash_table(It first, It last, size_t buckets = 0, const Hash& hash = Hash(), const Equal& equal = Equal(), const Allocator& allocator = Allocator())
+        : __hash_table(buckets, hash, equal, allocator) { insert(first, last); }
+    __hash_table(initializer_list<T> items, size_t buckets = 0, const Hash& hash = Hash(), const Equal& equal = Equal(), const Allocator& allocator = Allocator())
+        : __hash_table(items.begin(), items.end(), buckets, hash, equal, allocator) {}
+    __hash_table(const __hash_table& other)
+        : __hash_table(0, other._hash, other._equal, Allocator(Memory::select_on_container_copy_construction(other._allocator))) { copy(other); }
+    __hash_table(__hash_table&& other) noexcept(is_nothrow_copy_constructible_v<Hash> && is_nothrow_copy_constructible_v<Equal>)
+        : __hash_table(0, other._hash, other._equal, other.get_allocator()) { take(other); }
+    ~__hash_table() { release(); }
+
+    __hash_table& operator=(const __hash_table& other)
+    {
+        if (this == &other)
+            return *this;
+        release();
+        if constexpr (Memory::propagate_on_container_copy_assignment::value)
+            _allocator = other._allocator;
+        _hash = other._hash;
+        _equal = other._equal;
+        copy(other);
+        return *this;
+    }
+
+    __hash_table& operator=(__hash_table&& other) noexcept(Memory::is_always_equal::value && is_nothrow_move_assignable_v<Hash> && is_nothrow_move_assignable_v<Equal>)
+    {
+        if (this == &other)
+            return *this;
+        release();
+        _hash = std::move(other._hash);
+        _equal = std::move(other._equal);
+        if constexpr (Memory::propagate_on_container_move_assignment::value)
+        {
+            _allocator = std::move(other._allocator);
+        }
+        else if constexpr (!Memory::is_always_equal::value)
+        {
+            if (_allocator != other._allocator)
+            {
+                _maxLoad = other._maxLoad;
+                for (Link* link = other._head.next; link != nullptr; link = link->next)
+                    emplace(std::move(static_cast<Node*>(link)->value));
+                return *this;
+            }
+        }
+
+        take(other);
+        return *this;
+    }
+
+    __hash_table& operator=(initializer_list<T> items)
+    {
+        clear();
+        insert(items.begin(), items.end());
+        return *this;
+    }
+
+    allocator_type get_allocator() const noexcept { return allocator_type(_allocator); }
+    hasher hash_function() const { return _hash; }
+    key_equal key_eq() const { return _equal; }
+
+    iterator begin() noexcept { return iterator(_head.next); }
+    const_iterator begin() const noexcept { return const_iterator(_head.next); }
+    iterator end() noexcept { return iterator(); }
+    const_iterator end() const noexcept { return const_iterator(); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    size_t size() const noexcept { return _size; }
+    size_t max_size() const noexcept { return Memory::max_size(_allocator); }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+
+    // Changes
+    template<class... Args>
+    auto emplace(Args&&... args)
+    {
+        Node* node = std::__create_node(_allocator, std::forward<Args>(args)...);
+        size_t hash;
+        Link* equal;
+        try
+        {
+            const Key& key = KeyOf()(node->value);
+            hash = _hash(key);
+            Link* previous = find_before(key, hash);
+            equal = previous == nullptr ? nullptr : previous->next;
+            if (IsMulti || equal == nullptr)
+                make_room();
+        }
+        catch (...)
+        {
+            destroy_node(node);
+            throw;
+        }
+
+        if constexpr (IsMulti)
+        {
+            return iterator(add(node, hash, equal));
+        }
+        else
+        {
+            if (equal == nullptr)
+                return pair<iterator, bool>(iterator(add(node, hash, nullptr)), true);
+            destroy_node(node);
+            return pair<iterator, bool>(iterator(equal), false);
+        }
+    }
+    template<class... Args>
+    iterator emplace_hint(const_iterator, Args&&... args)
+    {
+        if constexpr (IsMulti)
+            return emplace(std::forward<Args>(args)...);
+        else
+            return emplace(std::forward<Args>(args)...).first;
+    }
+
+    auto insert(const T& value) { return insert_value(value); }
+    auto insert(T&& value) { return insert_value(std::move(value)); }
+    template<class U> requires (!is_same_v<Key, T> && is_constructible_v<T, U> && !is_same_v<remove_cvref_t<U>, T>)
+    auto insert(U&& value) { return emplace(std::forward<U>(value)); }
+    iterator insert(const_iterator hint, const T& value) { return emplace_hint(hint, value); }
+    iterator insert(const_iterator hint, T&& value) { return emplace_hint(hint, std::move(value)); }
+    template<class It> requires __input_iterator<It>
+    void insert(It first, It last)
+    {
+        for (; first != last; ++first)
+            emplace(*first);
+    }
+    void insert(initializer_list<T> items) { insert(items.begin(), items.end()); }
+
+    iterator erase(const_iterator position)
+    {
+        Link* link = position._link;
+        Link* previous = _buckets[get_bucket(link->hash)];
+        while (previous->next != link)
+            previous = previous->next;
+        return iterator(remove(previous));
+    }
+    iterator erase(iterator position) requires (!is_same_v<iterator, const_iterator>) { return erase(const_iterator(position)); }
+    iterator erase(const_iterator first, const_iterator last)
+    {
+        while (first != last)
+            first = erase(first);
+        return iterator(last._link);
+    }
+    size_t erase(const Key& key)
+    {
+        const size_t size = _size;
+        const size_t hash = _hash(key);
+        Link* previous = find_before(key, hash);
+        if (previous == nullptr)
+            return 0;
+
+        // The key can be a part of the first node, which therefore goes last
+        size_t count = 1;
+        for (Link* link = previous->next->next; IsMulti && link != nullptr && matches(link, key, hash); link = link->next)
+            ++count;
+        for (Link* first = previous->next; count > 1; --count)
+            remove(first);
+        remove(previous);
+        return size - _size;
+    }
+
+    void clear() noexcept
+    {
+        destroy_nodes();
+        if (_buckets != nullptr)
+            std::fill_n(_buckets, bucket_count(), nullptr);
+        _head.next = nullptr;
+        _size = 0;
+    }
+
+    void swap(__hash_table& other) noexcept
+    {
+        __hash_table items(std::move(other));
+        other.take(*this);
+        take(items);
+        std::swap(_hash, other._hash);
+        std::swap(_equal, other._equal);
+        if constexpr (Memory::propagate_on_container_swap::value)
+            std::swap(_allocator, other._allocator);
+    }
+
+    // Searches
+    iterator find(const Key& key) { return iterator(find_node(key)); }
+    const_iterator find(const Key& key) const { return const_iterator(find_node(key)); }
+    bool contains(const Key& key) const { return find_node(key) != nullptr; }
+    size_t count(const Key& key) const { return count_range(key); }
+    pair<iterator, iterator> equal_range(const Key& key)
+    {
+        auto [first, last] = find_range(key);
+        return pair<iterator, iterator>(iterator(first), iterator(last));
+    }
+    pair<const_iterator, const_iterator> equal_range(const Key& key) const
+    {
+        auto [first, last] = find_range(key);
+        return pair<const_iterator, const_iterator>(const_iterator(first), const_iterator(last));
+    }
+    template<class K> requires IsTransparent iterator find(const K& key) { return iterator(find_node(key)); }
+    template<class K> requires IsTransparent const_iterator find(const K& key) const { return const_iterator(find_node(key)); }
+    template<class K> requires IsTransparent bool contains(const K& key) const { return find_node(key) != nullptr; }
+    template<class K> requires IsTransparent size_t count(const K& key) const { return count_range(key); }
+
+    // Buckets
+    size_t bucket_count() const noexcept { return _buckets == nullptr ? 0 : size_t(1) << _bucketBits; }
+    size_t max_bucket_count() const noexcept { return static_cast<size_t>(-1) / sizeof(Link*); }
+    size_t bucket(const Key& key) const { return get_bucket(_hash(key)); }
+    size_t bucket_size(size_t index) const noexcept
+    {
+        size_t count = 0;
+        if (Link* previous = _buckets[index]; previous != nullptr)
+        {
+            for (Link* link = previous->next; link != nullptr && get_bucket(link->hash) == index; link = link->next)
+                ++count;
+        }
+
+        return count;
+    }
+    float load_factor() const noexcept { return _buckets == nullptr ? 0 : static_cast<float>(_size) / static_cast<float>(bucket_count()); }
+    float max_load_factor() const noexcept { return _maxLoad; }
+    void max_load_factor(float load) { _maxLoad = load; }
+    void reserve(size_t count) { rehash(get_needed_buckets(count)); }
+
+    void rehash(size_t count)
+    {
+        count = std::max(count, get_needed_buckets(_size));
+        int bits = 3;
+        while (bits < WordBits - 1 && (size_t(1) << bits) < count)
+            ++bits;
+        if (_buckets != nullptr && bits == _bucketBits)
+            return;
+
+        BucketAllocator allocator(_allocator);
+        Link** buckets = allocator_traits<BucketAllocator>::allocate(allocator, size_t(1) << bits);
+        std::fill_n(buckets, size_t(1) << bits, nullptr);
+        free_buckets();
+        _buckets = buckets;
+        _bucketBits = bits;
+
+        // Equal nodes follow each other and stay together, as each one goes behind the one before
+        Link* link = _head.next;
+        _head.next = nullptr;
+        Link* previous = nullptr;
+        while (link != nullptr)
+        {
+            Link* next = link->next;
+            if (previous != nullptr && previous->hash == link->hash)
+                insert_after(link, previous);
+            else
+                insert_first(link);
+            previous = link;
+            link = next;
+        }
+    }
+
+protected:
+    template<class K, class... Args>
+    pair<iterator, bool> add_key(K&& key, Args&&... args)
+    {
+        const size_t hash = _hash(key);
+        Link* previous = find_before(key, hash);
+        return previous != nullptr
+            ? pair<iterator, bool>(iterator(previous->next), false)
+            : pair<iterator, bool>(iterator(add_new(hash, piecewise_construct, std::forward_as_tuple(std::forward<K>(key)), std::forward_as_tuple(std::forward<Args>(args)...))), true);
+    }
+
+    template<class K, class U>
+    pair<iterator, bool> set_key(K&& key, U&& value)
+    {
+        pair<iterator, bool> result = add_key(std::forward<K>(key), std::forward<U>(value));
+        if (!result.second)
+            result.first->second = std::forward<U>(value);
+        return result;
+    }
+
+    /// <summary>Finds the link in front of the first node with a key</summary>
+    template<class K>
+    Link* find_before(const K& key, size_t hash) const
+    {
+        if (_size == 0)
+            return nullptr;
+        const size_t bucket = get_bucket(hash);
+        Link* previous = _buckets[bucket];
+        if (previous == nullptr)
+            return nullptr;
+        for (Link* link = previous->next; link != nullptr; previous = link, link = link->next)
+        {
+            if (matches(link, key, hash))
+                return previous;
+            if (get_bucket(link->hash) != bucket)
+                break;
+        }
+
+        return nullptr;
+    }
+
+    void make_room()
+    {
+        if (_size + 1 > get_capacity())
+            rehash(std::max(get_needed_buckets(_size + 1), 2 * bucket_count()));
+    }
+
+    template<class... Args>
+    Link* add_new(size_t hash, Args&&... args)
+    {
+        make_room();
+        return add(std::__create_node(_allocator, std::forward<Args>(args)...), hash, nullptr);
+    }
+
+    // There is room for the node, which goes behind an equal one
+    Link* add(Node* node, size_t hash, Link* equal) noexcept
+    {
+        node->hash = hash;
+        if (equal != nullptr)
+            insert_after(node, equal);
+        else
+            insert_first(node);
+        ++_size;
+        return node;
+    }
+
+private:
+    static const Key& get_key(const Link* link) noexcept { return KeyOf()(static_cast<const Node*>(link)->value); }
+
+    // Multiplying spreads hashes that differ in a few bits only
+    size_t get_bucket(size_t hash) const noexcept { return hash * static_cast<size_t>(0x9E3779B97F4A7C15u) >> (WordBits - _bucketBits); }
+    size_t get_capacity() const noexcept { return static_cast<size_t>(static_cast<double>(bucket_count()) * _maxLoad); }
+    size_t get_needed_buckets(size_t count) const noexcept
+    {
+        const double buckets = static_cast<double>(count) / _maxLoad;
+        const size_t whole = static_cast<size_t>(buckets);
+        return whole + (static_cast<double>(whole) < buckets ? 1 : 0);
+    }
+
+    template<class K>
+    bool matches(const Link* link, const K& key, size_t hash) const { return link->hash == hash && _equal(key, get_key(link)); }
+
+    void insert_after(Link* link, Link* previous) noexcept
+    {
+        link->next = previous->next;
+        previous->next = link;
+        if (link->next != nullptr)
+        {
+            const size_t bucket = get_bucket(link->next->hash);
+            if (bucket != get_bucket(link->hash))
+                _buckets[bucket] = link;
+        }
+    }
+
+    void insert_first(Link* link) noexcept
+    {
+        Link*& bucket = _buckets[get_bucket(link->hash)];
+        if (bucket == nullptr)
+        {
+            // A new bucket becomes the front of the list
+            bucket = &_head;
+            insert_after(link, &_head);
+            if (link->next != nullptr)
+                _buckets[get_bucket(link->next->hash)] = link;
+            return;
+        }
+
+        link->next = bucket->next;
+        bucket->next = link;
+    }
+
+    /// <summary>Ends the node behind a link, and gives the one that follows</summary>
+    Link* remove(Link* previous) noexcept
+    {
+        Link* link = previous->next;
+        Link* next = link->next;
+        const size_t bucket = get_bucket(link->hash);
+        const bool isLast = next == nullptr || get_bucket(next->hash) != bucket;
+        if (isLast && next != nullptr)
+            _buckets[get_bucket(next->hash)] = previous;
+        if (isLast && _buckets[bucket] == previous)
+            _buckets[bucket] = nullptr;
+        previous->next = next;
+        destroy_node(static_cast<Node*>(link));
+        --_size;
+        return next;
+    }
+
+    template<class K>
+    Link* find_node(const K& key) const
+    {
+        Link* previous = find_before(key, _hash(key));
+        return previous == nullptr ? nullptr : previous->next;
+    }
+
+    template<class K>
+    pair<Link*, Link*> find_range(const K& key) const
+    {
+        Link* first = find_node(key);
+        Link* last = first;
+        while (last != nullptr && matches(last, key, first->hash))
+            last = last->next;
+        return pair<Link*, Link*>(first, last);
+    }
+    template<class K>
+    size_t count_range(const K& key) const
+    {
+        auto [first, last] = find_range(key);
+        return static_cast<size_t>(std::distance(const_iterator(first), const_iterator(last)));
+    }
+
+    void destroy_node(Node* node) noexcept
+    {
+        Memory::destroy(_allocator, std::addressof(node->value));
+        std::destroy_at(node);
+        Memory::deallocate(_allocator, node, 1);
+    }
+    void destroy_nodes() noexcept
+    {
+        for (Link* link = _head.next; link != nullptr;)
+        {
+            Link* next = link->next;
+            destroy_node(static_cast<Node*>(link));
+            link = next;
+        }
+    }
+
+    void free_buckets() noexcept
+    {
+        if (_buckets != nullptr)
+        {
+            BucketAllocator allocator(_allocator);
+            allocator_traits<BucketAllocator>::deallocate(allocator, _buckets, bucket_count());
+        }
+    }
+
+    void release() noexcept
+    {
+        destroy_nodes();
+        free_buckets();
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        _head.next = nullptr;
+        _buckets = nullptr;
+        _size = 0;
+    }
+
+    // Fills this table, which has nothing
+    void copy(const __hash_table& other)
+    {
+        _maxLoad = other._maxLoad;
+        if (other._size == 0)
+            return;
+        rehash(other.bucket_count());
+        Link* previous = &_head;
+        for (Link* link = other._head.next; link != nullptr; link = link->next)
+        {
+            Node* node = std::__create_node(_allocator, static_cast<Node*>(link)->value);
+            node->hash = link->hash;
+            node->next = nullptr;
+            Link*& bucket = _buckets[get_bucket(node->hash)];
+            if (bucket == nullptr)
+                bucket = previous;
+            previous->next = node;
+            previous = node;
+            ++_size;
+        }
+    }
+
+    void take(__hash_table& other) noexcept
+    {
+        _head = other._head;
+        _buckets = other._buckets;
+        _bucketBits = other._bucketBits;
+        _size = other._size;
+        _maxLoad = other._maxLoad;
+        if (_head.next != nullptr)
+            _buckets[get_bucket(_head.next->hash)] = &_head;
+        other.reset();
+    }
+
+    // An existing key is found before a node is made
+    template<class U>
+    auto insert_value(U&& value)
+    {
+        if constexpr (IsMulti)
+        {
+            return emplace(std::forward<U>(value));
+        }
+        else
+        {
+            const size_t hash = _hash(KeyOf()(value));
+            Link* previous = find_before(KeyOf()(value), hash);
+            return previous != nullptr
+                ? pair<iterator, bool>(iterator(previous->next), false)
+                : pair<iterator, bool>(iterator(add_new(hash, std::forward<U>(value))), true);
+        }
+    }
+
+    Link _head;
+    Link** _buckets;
+    int _bucketBits;
+    size_t _size;
+    float _maxLoad;
+    [[no_unique_address]] Hash _hash;
+    [[no_unique_address]] Equal _equal;
+    [[no_unique_address]] NodeAllocator _allocator;
+};
+
+template<class K, class T, class O, class H, class E, class A>
+bool operator==(const __hash_table<K, T, O, H, E, A, false>& left, const __hash_table<K, T, O, H, E, A, false>& right)
+{
+    return left.size() == right.size() && std::find_if(left.begin(), left.end(), [&](const T& item)
+    {
+        const auto other = right.find(O()(item));
+        return other == right.end() || !(*other == item);
+    }) == left.end();
+}
+
+template<class K, class T, class O, class H, class E, class A>
+bool operator==(const __hash_table<K, T, O, H, E, A, true>& left, const __hash_table<K, T, O, H, E, A, true>& right)
+{
+    const auto count = [](const auto& range, const T& item)
+    {
+        size_t result = 0;
+        for (auto current = range.first; current != range.second; ++current)
+            result += *current == item ? 1 : 0;
+        return result;
+    };
+    return left.size() == right.size() && std::find_if(left.begin(), left.end(), [&](const T& item)
+    {
+        return count(left.equal_range(O()(item)), item) != count(right.equal_range(O()(item)), item);
+    }) == left.end();
+}
+
+template<class K, class T, class O, class H, class E, class A, bool M, class Predicate>
+size_t erase_if(__hash_table<K, T, O, H, E, A, M>& items, Predicate predicate)
+{
+    const size_t size = items.size();
+    for (auto current = items.begin(); current != items.end();)
+        current = predicate(*current) ? items.erase(current) : std::next(current);
+    return size - items.size();
+}
+}

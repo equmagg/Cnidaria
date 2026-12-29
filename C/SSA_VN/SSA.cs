@@ -196,8 +196,12 @@ public sealed class GimplePipelineResult
         options ??= SsaOptions.Default;
         valueNumberingOptions ??= ValueNumberingOptions.Default;
         var functions = ImmutableArray.CreateBuilder<GimpleFunctionAnnotations>(controlFlowGraph.Functions.Length);
+        CompilationOptions compilationOptions = controlFlowGraph.SemanticModel.Compilation.Options;
         foreach (var function in controlFlowGraph.Functions)
-            functions.Add(GimpleAnnotationBuilder.Build(function, options, valueNumberingOptions, controlFlowGraph.SemanticModel.Compilation.Options.Target));
+        {
+            compilationOptions.CancellationToken.ThrowIfCancellationRequested();
+            functions.Add(GimpleAnnotationBuilder.Build(function, options, valueNumberingOptions, compilationOptions.Target));
+        }
 
         return new GimplePipelineResult(controlFlowGraph, functions.ToImmutable());
     }
@@ -212,7 +216,10 @@ public sealed class GimplePipelineResult
         var target = SemanticModel.Compilation.Options.Target;
         var functions = ImmutableArray.CreateBuilder<GimpleFunctionAnnotations>(Functions.Length);
         foreach (var function in Functions)
+        {
+            SemanticModel.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             functions.Add(TailCalls.Mark(SsaOptimizer.Optimize(function, target, optimizationOptions, valueNumberingOptions), target, valueNumberingOptions));
+        }
 
         return new GimplePipelineResult(ControlFlowGraph, functions.ToImmutable());
     }
@@ -773,6 +780,12 @@ internal static class GimpleNameMaterializer
             case GimpleIndirectGotoStatement indirectGoto when expressions.Length != 0:
                 return indirectGoto.WithTarget(MaterializeValue(expressions[0]));
 
+            case GimpleLandingPadStatement landingPad:
+                return landingPad.WithResults(definitions[0].Name, definitions[1].Name);
+
+            case GimpleResumeStatement resume when expressions.Length != 0:
+                return resume.WithException(MaterializeValue(expressions[0]));
+
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null && expressions.Length != 0:
                 {
                     var expression = MaterializeValue(expressions[0]);
@@ -1031,6 +1044,14 @@ internal static class SsaRewriting
             return result;
         }
 
+        public GimpleName Load(Block block, GimplePlace place, GimpleName? memoryInput)
+        {
+            GimpleName result = Name(place.Type);
+            Emit(block, GimpleAssignStatement.Single(result, place), memoryInput);
+
+            return result;
+        }
+
         public void Emit(Block block, GimpleStatement statement, GimpleName? memoryInput = null, GimpleName? memoryOutput = null)
         {
             GimpleName? result = statement switch
@@ -1046,7 +1067,8 @@ internal static class SsaRewriting
                 GimpleCondStatement branch => ImmutableArray.Create(branch.Lhs, branch.Rhs),
                 _ => ImmutableArray<GimpleValue>.Empty,
             };
-            ImmutableArray<GimpleOperandInfo> operands = values.Select(static value => SsaRewriting.Build(value, GimpleOperandRole.Value, false)).ToImmutableArray();
+            bool loads = statement is GimpleAssignStatement && memoryInput is not null;
+            ImmutableArray<GimpleOperandInfo> operands = values.Select(value => SsaRewriting.Build(value, GimpleOperandRole.Value, loads)).ToImmutableArray();
             // These annotations are relocated after connectivity exists, no analysis observes the provisional block
             ControlFlowBlock provisional = _function.ControlFlowFunction.Entry;
             var definitions = ImmutableArray.CreateBuilder<GimpleDefinition>();
@@ -1057,7 +1079,7 @@ internal static class SsaRewriting
             GimpleStatementFlags flags = statement is GimpleVectorStatement operation
                 ? operation.Operation is VectorOperation.Load or VectorOperation.MaskedLoad ? GimpleStatementFlags.ReadsMemory
                     : operation.Operation == VectorOperation.Store ? GimpleStatementFlags.WritesMemory : GimpleStatementFlags.None
-                : GimpleStatementFlags.None;
+                : loads ? GimpleStatementFlags.ReadsMemory : GimpleStatementFlags.None;
             block.Statements.Add(new GimpleStatementAnnotations(_nextStatement++, provisional, statement, statement, operands,
                 CollectUses(operands, provisional, statement).AddRange(memoryInput is null ? ImmutableArray<GimpleUse>.Empty
                     : ImmutableArray.Create(new GimpleUse(memoryInput, GimpleUseKind.Memory, provisional, statement, null))),
@@ -1504,6 +1526,15 @@ internal sealed class GimpleAnnotationBuilder
                 ScanValue(indirectGoto.Target);
                 break;
 
+            case GimpleLandingPadStatement landingPad:
+                ScanPlace(landingPad.Exception, addressContext: false);
+                ScanPlace(landingPad.Selector, addressContext: false);
+                break;
+
+            case GimpleResumeStatement resume:
+                ScanValue(resume.Exception);
+                break;
+
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
                 ScanValue(returnStatement.Expression);
                 break;
@@ -1757,7 +1788,8 @@ internal sealed class GimpleAnnotationBuilder
                 if (call.Lhs is not null && TryGetVariable(call.Lhs, out var callTargetVariable))
                     _definitionBlocks[callTargetVariable].Add(block);
 
-                AddMemoryDefinitionBlock(block);
+                if (!AtomicIntrinsics.IsRelaxedLoad(call))
+                    AddMemoryDefinitionBlock(block);
                 break;
 
             case GimpleAsmStatement asmStatement:
@@ -1773,6 +1805,14 @@ internal sealed class GimpleAnnotationBuilder
                 AddMemoryDefinitionBlock(block);
                 break;
 
+            case GimpleLandingPadStatement landingPad:
+                _definitionBlocks[GetTemporary(landingPad.Exception)].Add(block);
+                _definitionBlocks[GetTemporary(landingPad.Selector)].Add(block);
+                break;
+
+            case GimpleResumeStatement:
+                AddMemoryDefinitionBlock(block);
+                break;
         }
     }
 
@@ -1901,7 +1941,8 @@ internal sealed class GimpleAnnotationBuilder
                 if (_memoryVariable is not null)
                 {
                     MarkLiveUse(_memoryVariable, uses, defs);
-                    defs.Add(_memoryVariable);
+                    if (!AtomicIntrinsics.IsRelaxedLoad(call))
+                        defs.Add(_memoryVariable);
                 }
                 break;
 
@@ -1948,6 +1989,20 @@ internal sealed class GimpleAnnotationBuilder
 
             case GimpleIndirectGotoStatement indirectGoto:
                 CollectValueLiveUses(indirectGoto.Target, uses, defs);
+                break;
+
+            case GimpleLandingPadStatement landingPad:
+                defs.Add(GetTemporary(landingPad.Exception));
+                defs.Add(GetTemporary(landingPad.Selector));
+                break;
+
+            case GimpleResumeStatement resume:
+                CollectValueLiveUses(resume.Exception, uses, defs);
+                if (_memoryVariable is not null)
+                {
+                    MarkLiveUse(_memoryVariable, uses, defs);
+                    defs.Add(_memoryVariable);
+                }
                 break;
 
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
@@ -2234,7 +2289,10 @@ internal sealed class GimpleAnnotationBuilder
                 foreach (var argument in call.Arguments)
                     expressions.Add(RewriteValue(argument, uses));
 
-                flags |= GimpleStatementFlags.ReadsMemory | GimpleStatementFlags.WritesMemory | GimpleStatementFlags.ContainsCall;
+                flags |= call.Function is GimpleSymbolValue callee && TargetRegisterInfo.IsInlineMultiplyAdd(_target, callee.Symbol) ? GimpleStatementFlags.None
+                    : AtomicIntrinsics.IsRelaxedLoad(call) ? GimpleStatementFlags.ReadsMemory
+                    : AtomicIntrinsics.TryGetKind(call, out _) ? GimpleStatementFlags.ReadsMemory | GimpleStatementFlags.WritesMemory
+                    : GimpleStatementFlags.ReadsMemory | GimpleStatementFlags.WritesMemory | GimpleStatementFlags.ContainsCall;
                 break;
 
             case GimpleAsmStatement asmStatement:
@@ -2274,6 +2332,11 @@ internal sealed class GimpleAnnotationBuilder
 
             case GimpleIndirectGotoStatement indirectGoto:
                 expressions.Add(RewriteValue(indirectGoto.Target, uses));
+                break;
+
+            case GimpleResumeStatement resume:
+                expressions.Add(RewriteValue(resume.Exception, uses));
+                flags |= GimpleStatementFlags.ReadsMemory | GimpleStatementFlags.WritesMemory | GimpleStatementFlags.ContainsCall;
                 break;
 
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
@@ -2321,6 +2384,15 @@ internal sealed class GimpleAnnotationBuilder
                 }
                 break;
 
+            case GimpleLandingPadStatement landingPad:
+                foreach (GimplePlace result in (ReadOnlySpan<GimplePlace>)[landingPad.Exception, landingPad.Selector])
+                {
+                    GimpleVariable variable = GetTemporary(result);
+                    definitions.Add(PushDefinition(variable, GimpleDefinitionKind.Statement, block, statement, result, parameter: null));
+                    pushed.Add(variable);
+                }
+                break;
+
             case GimpleAsmStatement asmStatement:
                 foreach (var output in asmStatement.Outputs)
                 {
@@ -2353,7 +2425,7 @@ internal sealed class GimpleAnnotationBuilder
         foreach (var definition in definitionArray)
         {
             var target = definition.Name.Variable.Kind != GimpleVariableKind.Memory &&
-                gimpleStatement is GimpleAssignStatement or GimpleCallStatement
+                gimpleStatement is GimpleAssignStatement or GimpleCallStatement or GimpleLandingPadStatement
                     ? definition.Name
                     : null;
             definition.BindStatement(gimpleStatement, target);
@@ -2548,6 +2620,9 @@ internal sealed class GimpleAnnotationBuilder
 
     private GimpleName Peek(GimpleVariable variable)
         => _stacks[variable].Peek();
+
+    private GimpleVariable GetTemporary(GimplePlace place)
+        => _variablesByKey[GimpleVariableKey.FromTemporary((GimpleTemporaryValue)place)];
 
     private bool TryGetVariable(GimpleValue value, out GimpleVariable variable)
     {

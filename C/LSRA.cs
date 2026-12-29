@@ -520,6 +520,7 @@ internal sealed class LinearScanRegisterAllocator
                 if (liveIn[block].Contains(register))
                 {
                     start = range.Start;
+                    interval.EntersLandingPad |= block.IsLandingPad;
                 }
                 else if (blockFirstDefs[block].TryGetValue(register, out var firstDef))
                 {
@@ -591,7 +592,8 @@ internal sealed class LinearScanRegisterAllocator
     // sound for every operator below: each reads its sources before it writes the destination
     private int DefinitionPosition(LirInstruction instruction, int position)
         => instruction.Kind is LirInstructionKind.Copy or LirInstructionKind.ParallelCopy or LirInstructionKind.Call
-               or LirInstructionKind.Convert or LirInstructionKind.Select ||
+               or LirInstructionKind.Convert or LirInstructionKind.Select or LirInstructionKind.MultiplyAdd ||
+           instruction.Kind == LirInstructionKind.Vector && instruction.VectorOperation == VectorOperation.MultiplyAdd ||
            instruction.Kind == LirInstructionKind.Load && instruction.Result is not null &&
                TargetRegisterInfo.RegisterGroupCount(_target, instruction.Result.Type) == 1 ||
            UpdatesFirstOperandInPlace(instruction) ||
@@ -718,6 +720,14 @@ internal sealed class LinearScanRegisterAllocator
             }
         }
 
+        if (TargetRegisterInfo.IsX86(_target) && UsesX86CompareExchange(instruction))
+        {
+            clobbers.Add(TargetRegisterInfo.X86AccumulatorRegister(_target));
+            // Both scratch registers of i386 are taken, so the address goes elsewhere
+            if (_target.Architecture == TargetArchitectureKind.I386)
+                clobbers.Add(TargetRegisterInfo.X86CounterRegister(_target));
+        }
+
         // The x86 emitter builds copies through memory with a third scratch register
         if (TargetRegisterInfo.IsX86(_target) && NeedsX86BlockCopyScratch(instruction))
             clobbers.Add(TargetRegisterInfo.X86AccumulatorRegister(_target));
@@ -732,6 +742,15 @@ internal sealed class LinearScanRegisterAllocator
         if (clobbers.Count != 0)
             _instructionClobbers.Add(position, clobbers.ToImmutable(), early);
     }
+
+    // Only an addition has an instruction that gives the old value back, the bitwise operations retry a compare-exchange
+    internal static bool UsesX86CompareExchange(LirInstruction instruction)
+        => instruction.Kind == LirInstructionKind.Atomic && instruction.Atomic.Operation switch
+        {
+            AtomicOperation.CompareExchange => true,
+            AtomicOperation.And or AtomicOperation.Or or AtomicOperation.Xor => instruction.Result is not null,
+            _ => false,
+        };
 
     private bool NeedsX86BlockCopyScratch(LirInstruction instruction)
     {
@@ -852,11 +871,20 @@ internal sealed class LinearScanRegisterAllocator
             }
         }
 
-        if (instruction.Kind == LirInstructionKind.Call && !IsInlineIntrinsicCall(instruction) && instruction.Result is not null)
+        if ((instruction.Kind == LirInstructionKind.Call && !IsInlineIntrinsicCall(instruction) || instruction.Kind == LirInstructionKind.LandingPad) && instruction.Result is not null)
         {
             var value = CAbi.ClassifyValue(_target, instruction.Result.Type, isReturn: true, isVariadicUnnamedArgument: false);
             if (value.PassingKind != AbiPassingKind.Indirect && value.Segments.Length != 0)
                 AddAbiPreference(instruction.Result, CAbi.ReturnRegister(value.Segments[0], 0));
+        }
+
+        if (instruction.Result is not null && TargetRegisterInfo.IsX86(_target) && UsesX86CompareExchange(instruction))
+            AddAbiPreference(instruction.Result, TargetRegisterInfo.X86AccumulatorRegister(_target));
+
+        if (instruction.Kind == LirInstructionKind.LandingPad)
+        {
+            foreach (LirParallelCopy copy in instruction.ParallelCopies)
+                AddAbiPreference(copy.Destination, CAbi.LandingPadSelectorRegister(_target));
         }
 
         if (instruction.Kind != LirInstructionKind.Return || instruction.Operands.Length == 0)
@@ -1140,6 +1168,8 @@ internal sealed class LinearScanRegisterAllocator
     {
         if (block.Instructions.Length == 0)
             yield break;
+        if (block.UnwindTarget is not null)
+            yield return block.UnwindTarget;
 
         var seenInlineAsmLabels = new HashSet<LirBlock>();
         foreach (var instruction in block.Instructions)
@@ -1218,6 +1248,7 @@ internal sealed class LinearScanRegisterAllocator
             if (source >= 0 && instruction.Operands[source].Register is LirVirtualRegister value)
                 AddPreferenceEdge(vectorResult, value);
         }
+        RecordAddendPreference(instruction);
         RecordFirstOperandPreference(instruction);
         RecordSameBitsSource(instruction);
 
@@ -1337,6 +1368,19 @@ internal sealed class LinearScanRegisterAllocator
             return;
 
         AddPreferenceEdge(instruction.Result, source.Register);
+    }
+
+    // x86 and vector forms overwrite one operand, and the addend is the one a sum of products carries along
+    private void RecordAddendPreference(LirInstruction instruction)
+    {
+        if (instruction.Kind != LirInstructionKind.MultiplyAdd &&
+            !(instruction.Kind == LirInstructionKind.Vector && instruction.VectorOperation == VectorOperation.MultiplyAdd))
+            return;
+        foreach (int index in new[] { 2, 0, 1 })
+        {
+            if (instruction.Operands[index].Register is LirVirtualRegister source && ShouldTrack(source) && ShouldTrack(instruction.Result!))
+                AddPreferenceEdge(instruction.Result!, source);
+        }
     }
 
     // Division and comparison are excluded: the first lands in fixed registers, the second writes
@@ -1812,7 +1856,7 @@ internal sealed class LinearScanRegisterAllocator
         var spansCall = IntervalSpansPosition(interval, callPositions);
         var safeCallArgumentRegister = SafeCallArgumentRegister(interval, callPositions, callArgumentTargets, out var liveBeforeCall);
         var clobbered = instructionClobbers.Clobbered(interval);
-        var canSplitAcrossCalls = callBoundarySplitClasses.Contains(interval.Register.RegisterClass);
+        var canSplitAcrossCalls = callBoundarySplitClasses.Contains(interval.Register.RegisterClass) && !interval.EntersLandingPad;
         var preferCalleeSaved = canSplitAcrossCalls && spansCall;
         var orderedRegisters = preferCalleeSaved
             ? physicalRegisters.OrderByDescending(register => TargetRegisterInfo.IsCalleeSaved(target, register)).ToImmutableArray()
@@ -3573,6 +3617,8 @@ internal sealed class LinearScanRegisterAllocator
         public MachineRegister PhysicalRegister { get; set; }
         public int RegisterCount { get; set; } = 1;
         public long SpillWeight { get; set; } = -1;
+        /// <summary>Gets or sets whether an exception may skip the code that would restore a caller-saved register</summary>
+        public bool EntersLandingPad { get; set; }
         public IReadOnlyList<LiveRange> Ranges => _ranges;
         public List<int> UsePositions => _usePositions;
         public List<int> DefinitionPositions => _definitionPositions;
@@ -4380,10 +4426,3 @@ internal sealed class StackFrameMap
         SavedRegisterOffsets = savedRegisterOffsets ?? throw new ArgumentNullException(nameof(savedRegisterOffsets));
     }
 }
-
-internal readonly record struct NativeUnwindInfo(
-    string Symbol,
-    int FrameSize,
-    int ReturnAddressOffset,
-    int FramePointerOffset,
-    ImmutableArray<(MachineRegister Register, int Offset, int Size)> SavedRegisters);

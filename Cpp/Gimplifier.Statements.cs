@@ -100,6 +100,12 @@ internal sealed partial class Gimplifier
                 LowerReturn(@return);
                 break;
 
+            case BoundTryStatement @try:
+                _state.Scopes.Add(new OpenScope(@try, _state.Cleanups.Count));
+                LowerTry(@try.Handlers, () => LowerStatement(@try.Block), isSubobject: false);
+                _state.Scopes.RemoveAt(_state.Scopes.Count - 1);
+                break;
+
             case BoundAsmStatement asm:
                 LowerFullExpression(() => LowerAsm(asm));
                 break;
@@ -164,14 +170,14 @@ internal sealed partial class Gimplifier
     internal static ImmutableArray<BoundStatement> GetChildren(BoundStatement statement) => statement switch
     {
         BoundCompoundStatement compound => compound.Statements,
-        BoundIfStatement @if when @if.ElseStatement is null => [@if.ThenStatement],
-        BoundIfStatement @if => [@if.ThenStatement, @if.ElseStatement],
+        BoundIfStatement @if => @if.ElseStatement is BoundStatement other ? [@if.ThenStatement, other] : [@if.ThenStatement],
         BoundSwitchStatement @switch => [@switch.Body],
         BoundWhileStatement @while => [@while.Body],
         BoundDoStatement @do => [@do.Body],
         BoundForStatement @for => [@for.Body],
         BoundRangeForStatement range => [range.Body],
         BoundLabelStatement label => [label.Statement],
+        BoundTryStatement @try => [@try.Block, .. @try.Handlers.Select(static handler => handler.Block)],
         BoundCaseStatement @case => [@case.Statement],
         BoundDefaultStatement @default => [@default.Statement],
         _ => [],
@@ -197,14 +203,13 @@ internal sealed partial class Gimplifier
         _state.Locals[variable] = place;
         if (declaration.Initializer is BoundExpression initializer)
         {
-            int first = _state.Extended.Count;
+            int first = _state.Cleanups.Count;
             LowerFullExpression(() => InitializeObject(place, variable.Type, initializer));
-            _state.Cleanups.AddRange(_state.Extended.Skip(first));
-            _state.Extended.RemoveRange(first, _state.Extended.Count - first);
+            foreach (Cleanup extended in _state.Cleanups.Skip(first))
+                extended.IsExtended = false;
         }
 
-        if (NeedsDestruction(variable.Type.Type))
-            _state.Cleanups.Add(new Cleanup(place, variable.Type.Type, null));
+        AddDestruction(place, variable.Type.Type);
     }
 
     // Control flow
@@ -364,13 +369,7 @@ internal sealed partial class Gimplifier
         if (_state.ResultVariable is VariableSymbol variable)
         {
             // The variable is the result, so it outlives the function
-            int index = _state.Cleanups.FindLastIndex(cleanup => ReferenceEquals(cleanup.Object, _state.Locals[variable]));
-            Cleanup own = index < 0 ? default : _state.Cleanups[index];
-            if (index >= 0)
-                _state.Cleanups.RemoveAt(index);
-            EmitCleanups(0);
-            if (index >= 0)
-                _state.Cleanups.Insert(index, own);
+            EmitCleanups(0, kept: _state.Locals[variable]);
             Emit(new C.GimpleReturnStatement(_state.Symbol, null));
             return;
         }
@@ -378,7 +377,7 @@ internal sealed partial class Gimplifier
         C.GimpleValue? result = null;
         if (statement.Expression is BoundExpression expression)
             LowerFullExpression(() => result = LowerResult(expression));
-        EmitCleanups(0);
+        EmitCleanups(_state.Epilogue is null ? 0 : _state.EpilogueDepth);
         if (_state.Epilogue is null)
         {
             Emit(new C.GimpleReturnStatement(_state.Symbol, result));

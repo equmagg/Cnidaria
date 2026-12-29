@@ -4,6 +4,12 @@ use core::ptr;
 
 pub struct System;
 
+impl core::fmt::Debug for System {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("System")
+    }
+}
+
 // malloc aligns to two words, so only larger alignments need aligned_alloc
 const MIN_ALIGN: usize = 2 * core::mem::size_of::<usize>();
 

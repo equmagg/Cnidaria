@@ -1,0 +1,140 @@
+#pragma once
+
+#include <__functional_base>
+#include <iterator>
+
+namespace std
+{
+template<class It, class T, class F = plus<>>
+constexpr T accumulate(It first, It last, T value, F function = {})
+{
+    for (; first != last; ++first)
+        value = function(std::move(value), *first);
+    return value;
+}
+
+template<class It, class T, class F = plus<>>
+constexpr T reduce(It first, It last, T value, F function = {}) { return std::accumulate(first, last, std::move(value), function); }
+template<class It>
+constexpr __value_of<It> reduce(It first, It last) { return std::accumulate(first, last, __value_of<It>()); }
+
+template<class It, class Other, class T, class F = plus<>, class G = multiplies<>>
+constexpr T inner_product(It first, It last, Other other, T value, F combine = {}, G function = {})
+{
+    for (; first != last; ++first, (void)++other)
+        value = combine(std::move(value), function(*first, *other));
+    return value;
+}
+template<class It, class Other, class T, class F = plus<>, class G = multiplies<>> requires __input_iterator<Other>
+constexpr T transform_reduce(It first, It last, Other other, T value, F combine = {}, G function = {}) { return std::inner_product(first, last, other, std::move(value), combine, function); }
+template<class It, class T, class F, class G> requires (!__input_iterator<T>)
+constexpr T transform_reduce(It first, It last, T value, F combine, G function)
+{
+    for (; first != last; ++first)
+        value = combine(std::move(value), function(*first));
+    return value;
+}
+
+template<class It, class Out, class F = plus<>>
+constexpr Out partial_sum(It first, It last, Out target, F function = {})
+{
+    if (first == last)
+        return target;
+    __value_of<It> value = *first;
+    *target = value;
+    ++target;
+    for (++first; first != last; ++first, (void)++target)
+    {
+        value = function(std::move(value), *first);
+        *target = value;
+    }
+
+    return target;
+}
+template<class It, class Out, class F = plus<>>
+constexpr Out inclusive_scan(It first, It last, Out target, F function = {}) { return std::partial_sum(first, last, target, function); }
+
+template<class It, class Out, class T, class F = plus<>>
+constexpr Out exclusive_scan(It first, It last, Out target, T value, F function = {})
+{
+    for (; first != last; ++first, (void)++target)
+    {
+        T next = function(value, *first);
+        *target = std::move(value);
+        value = std::move(next);
+    }
+
+    return target;
+}
+
+template<class It, class Out, class F = minus<>>
+constexpr Out adjacent_difference(It first, It last, Out target, F function = {})
+{
+    if (first == last)
+        return target;
+    __value_of<It> previous = *first;
+    *target = previous;
+    ++target;
+    for (++first; first != last; ++first, (void)++target)
+    {
+        __value_of<It> value = *first;
+        *target = function(value, std::move(previous));
+        previous = std::move(value);
+    }
+
+    return target;
+}
+
+template<class It, class T>
+constexpr void iota(It first, It last, T value)
+{
+    for (; first != last; ++first, (void)++value)
+        *first = value;
+}
+
+template<class T, class U> requires (is_integral_v<T> && is_integral_v<U>)
+constexpr common_type_t<T, U> gcd(T left, U right) noexcept
+{
+    using Number = make_unsigned_t<common_type_t<T, U>>;
+    Number a = left < 0 ? Number(0) - static_cast<Number>(left) : static_cast<Number>(left);
+    Number b = right < 0 ? Number(0) - static_cast<Number>(right) : static_cast<Number>(right);
+    while (b != 0)
+    {
+        const Number rest = a % b;
+        a = b;
+        b = rest;
+    }
+
+    return static_cast<common_type_t<T, U>>(a);
+}
+
+template<class T, class U> requires (is_integral_v<T> && is_integral_v<U>)
+constexpr common_type_t<T, U> lcm(T left, U right) noexcept
+{
+    using Number = common_type_t<T, U>;
+    if (left == 0 || right == 0)
+        return 0;
+    const Number a = left < 0 ? -static_cast<Number>(left) : static_cast<Number>(left);
+    const Number b = right < 0 ? -static_cast<Number>(right) : static_cast<Number>(right);
+    return a / std::gcd(a, b) * b;
+}
+
+template<class T> requires (is_arithmetic_v<T> && !is_same_v<remove_cv_t<T>, bool>)
+constexpr T midpoint(T left, T right) noexcept
+{
+    if constexpr (is_integral_v<T>)
+    {
+        using Number = make_unsigned_t<T>;
+        return left > right
+            ? static_cast<T>(left - static_cast<T>(static_cast<Number>(static_cast<Number>(left) - static_cast<Number>(right)) / 2))
+            : static_cast<T>(left + static_cast<T>(static_cast<Number>(static_cast<Number>(right) - static_cast<Number>(left)) / 2));
+    }
+    else
+    {
+        constexpr T high = numeric_limits<T>::max() / 2;
+        return left > high || left < -high || right > high || right < -high ? left / 2 + right / 2 : (left + right) / 2;
+    }
+}
+template<class T> requires is_object_v<T>
+constexpr T* midpoint(T* left, T* right) noexcept { return left + (right - left) / 2; }
+}

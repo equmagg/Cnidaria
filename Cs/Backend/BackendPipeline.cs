@@ -8,6 +8,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Threading;
 using System.Xml.Linq;
 
 namespace Cnidaria.Cs
@@ -46,6 +47,7 @@ namespace Cnidaria.Cs
         public RegisterAllocatorOptions? RegisterAllocatorOptions { get; set; }
         public CodeGeneratorOptions CodeGeneratorOptions { get; set; } = CodeGeneratorOptions.Default;
         public TargetInfo? Target { get; set; }
+        public CancellationToken CancellationToken { get; set; }
     }
     internal sealed class GenTreeBackendPipelineResult
     {
@@ -101,7 +103,7 @@ namespace Cnidaria.Cs
             return image;
         }
 
-        public static bool TryCompileProgram(GenTreeProgram program, TargetInfo target, [NotNullWhen(true)] out IProgram? output)
+        public static bool TryCompileProgram(GenTreeProgram program, TargetInfo target, [NotNullWhen(true)] out IProgram? output, CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(program);
             ArgumentNullException.ThrowIfNull(target);
@@ -113,24 +115,25 @@ namespace Cnidaria.Cs
                 throw new ArgumentException("The target must match the imported program.", nameof(target));
 
             output = default;
+            var options = new BackendOptions { CancellationToken = cancellationToken };
             if (target.IsX86)
             {
-                output = CompileX86Program(program);
+                output = CompileX86Program(program, options);
                 return true;
             }
             if (target.IsArm)
             {
-                output = CompileArmProgram(program);
+                output = CompileArmProgram(program, options);
                 return true;
             }
             if (target.IsRiscV)
             {
-                output = CompileRiscVProgram(program);
+                output = CompileRiscVProgram(program, options);
                 return true;
             }
             if(target.IsRegisterBytecode)
             {
-                output = CompileRbcProgram(program);
+                output = CompileRbcProgram(program, options);
                 return true;
             }
             return false;
@@ -279,6 +282,7 @@ namespace Cnidaria.Cs
 
             for (int i = 0; i < program.Methods.Length; i++)
             {
+                options.CancellationToken.ThrowIfCancellationRequested();
                 var method = CompileMethodThroughLsra(
                     program.Methods[i],
                     program.TypeSystem,
@@ -295,6 +299,7 @@ namespace Cnidaria.Cs
                 loweredMethods.Add(lowered);
                 allocatedMethods.Add(method);
             }
+            options.CancellationToken.ThrowIfCancellationRequested();
 
             return new GenTreeBackendPipelineResult(
                 new GenTreeProgram(program.TypeSystem, hirMethods.ToImmutable()),

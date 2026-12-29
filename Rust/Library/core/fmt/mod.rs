@@ -606,6 +606,18 @@ impl Display for char {
     }
 }
 
+impl Debug for ! {
+    fn fmt(&self, _: &mut Formatter<'_>) -> Result {
+        *self
+    }
+}
+
+impl Display for ! {
+    fn fmt(&self, _: &mut Formatter<'_>) -> Result {
+        *self
+    }
+}
+
 impl Debug for () {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.pad("()")
@@ -645,6 +657,32 @@ tuple_debug! { A a B b C c D d E e }
 tuple_debug! { A a B b C c D d E e F f }
 tuple_debug! { A a B b C c D d E e F f G g }
 tuple_debug! { A a B b C c D d E e F f G g H h }
+
+macro_rules! function_debug {
+    (@ $type:ty; $($name:ident)*) => {
+        impl<R, $($name),*> Debug for $type {
+            fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+                pointer_fmt_inner(*self as usize, f)
+            }
+        }
+    };
+    ($($name:ident)*) => {
+        function_debug! { @ fn($($name),*) -> R; $($name)* }
+        function_debug! { @ unsafe fn($($name),*) -> R; $($name)* }
+        function_debug! { @ extern "C" fn($($name),*) -> R; $($name)* }
+        function_debug! { @ unsafe extern "C" fn($($name),*) -> R; $($name)* }
+    };
+}
+
+function_debug! {}
+function_debug! { A }
+function_debug! { A B }
+function_debug! { A B C }
+function_debug! { A B C D }
+function_debug! { A B C D E }
+function_debug! { A B C D E F }
+function_debug! { A B C D E F G }
+function_debug! { A B C D E F G H }
 
 fn pointer_fmt_inner(address: usize, f: &mut Formatter<'_>) -> Result {
     let old = f.options;

@@ -12,6 +12,18 @@ typedef unsigned long size_t;
 typedef long ptrdiff_t;
 #endif
 
+#if !defined(__cplusplus)
+#if defined(_WIN32)
+typedef unsigned short wchar_t;
+#elif defined(__arm__) || defined(__aarch64__)
+typedef unsigned int wchar_t;
+#else
+typedef int wchar_t;
+#endif
+#endif
+
+typedef struct { long long __integer; long double __floating; } max_align_t;
+
 #define offsetof(type, member) __builtin_offsetof(type, member)
 
 #ifndef NULL

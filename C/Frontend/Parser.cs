@@ -1087,7 +1087,7 @@ public sealed class Parser
     {
         var keyword = NextToken();
 
-        if (Current.Kind == SyntaxKind.OpenParenToken && IsTypeNameStart(Peek(1)))
+        if (IsCastExpressionStart())
         {
             var openParen = MatchToken(SyntaxKind.OpenParenToken);
             var typeNameTokens = ReadTypeNameTokens();

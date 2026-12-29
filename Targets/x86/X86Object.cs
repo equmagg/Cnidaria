@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
@@ -68,7 +69,38 @@ internal static class X86ObjectLinker
         return new X86LinkedImage(obj, imageBase, entryAddress, entryOffset, sections, symbols, image);
     }
 
+    /// <summary>Shortens branches where they reach, after which distances in the code are final</summary>
     internal static X86Program RelaxBranches(X86Program obj, IEnumerable<string>? fixedSymbols = null)
+        => ResolveTextDistances(ShortenBranches(obj, fixedSymbols));
+
+    private static X86Program ResolveTextDistances(X86Program obj)
+    {
+        if (!obj.DataSections.Any(static section => section.Relocations.Any(IsTextDistance)))
+            return obj;
+
+        var sections = ImmutableArray.CreateBuilder<X86DataSection>(obj.DataSections.Length);
+        foreach (X86DataSection section in obj.DataSections)
+        {
+            byte[] data = [.. section.Data];
+            foreach (X86ObjectRelocation relocation in section.Relocations.Where(IsTextDistance))
+            {
+                Span<byte> field = data.AsSpan(relocation.Offset, 4);
+                int place = checked((int)(obj.Text.Labels[relocation.SymbolName] + relocation.Addend));
+                int value = BinaryPrimitives.ReadInt32LittleEndian(field);
+                BinaryPrimitives.WriteInt32LittleEndian(field, relocation.Kind == X86ObjectRelocationKind.TextAdd32 ? value + place : value - place);
+            }
+
+            sections.Add(new X86DataSection(section.Name, section.Kind, section.Alignment, [.. data], section.BssSize,
+                [.. section.Relocations.Where(static relocation => !IsTextDistance(relocation))]));
+        }
+
+        return new X86Program(obj.Target, obj.Text, sections.MoveToImmutable(), obj.Symbols, obj.EntrySymbol, obj.Imports);
+    }
+
+    private static bool IsTextDistance(X86ObjectRelocation relocation)
+        => relocation.Kind is X86ObjectRelocationKind.TextAdd32 or X86ObjectRelocationKind.TextSubtract32;
+
+    private static X86Program ShortenBranches(X86Program obj, IEnumerable<string>? fixedSymbols)
     {
         var instructions = obj.Text.Instructions;
         var offsets = new int[instructions.Length + 1];
@@ -102,7 +134,21 @@ internal static class X86ObjectLinker
                 targets.TryGetValue(operand.Symbol!, out int target) && target >= 0 && target <= offsets[^1])
                 candidates.Add((i, target));
         }
-        if (candidates.Count == 0)
+        // Code between a branch and its target can need a byte more for every function that has to start at an even address
+        var padding = new int[instructions.Length + 1];
+        foreach (var symbol in obj.Symbols)
+        {
+            if (symbol.IsEven && symbol.Binding != X86ObjectSymbolBinding.External)
+                padding[FindInstruction(symbol.Offset)] = 1;
+        }
+        bool isPadded = false;
+        var paddedBefore = new int[padding.Length + 1];
+        for (int i = 0; i < padding.Length; i++)
+        {
+            paddedBefore[i + 1] = paddedBefore[i] + padding[i];
+            isPadded |= padding[i] != 0;
+        }
+        if (candidates.Count == 0 && !isPadded)
             return obj;
 
         var protectedInstructions = new bool[instructions.Length];
@@ -145,7 +191,8 @@ internal static class X86ObjectLinker
                 // A forward target moves by the branch's own size reduction
                 if (candidate.Target >= offsets[index + 1])
                     displacement -= offsets[index + 1] - offsets[index] - 2;
-                if (displacement < sbyte.MinValue || displacement > sbyte.MaxValue)
+                int slack = isPadded ? Math.Abs(paddedBefore[FindInstruction(candidate.Target) + 1] - paddedBefore[index + 1]) : 0;
+                if (displacement < sbyte.MinValue + slack || displacement > sbyte.MaxValue - slack)
                     continue;
                 shortBranches[index] = true;
                 changed = true;
@@ -158,26 +205,34 @@ internal static class X86ObjectLinker
             }
         }
         while (changed);
-        if (!relaxed)
+        if (!relaxed && !isPadded)
             return obj;
 
-        var rewritten = instructions.ToBuilder();
-        foreach (var candidate in candidates)
+        var rewritten = ImmutableArray.CreateBuilder<X86Instruction>(instructions.Length + paddedBefore[^1]);
+        int position = 0;
+        for (int i = 0; i < instructions.Length; i++)
         {
-            int index = candidate.Index;
-            if (!shortBranches[index])
-                continue;
-            var operand = instructions[index].Operand0;
-            rewritten[index] = instructions[index].WithOperand0(operand.WithSize(1).WithSymbol(operand.Symbol!, X86ObjectRelocationKind.Relative8, 0));
+            if (padding[i] != 0 && (position & 1) != 0)
+            {
+                rewritten.Add(X86Instruction.Nop());
+                position++;
+            }
+            currentOffsets[i] = position;
+            var operand = instructions[i].Operand0;
+            rewritten.Add(shortBranches[i]
+                ? instructions[i].WithOperand0(operand.WithSize(1).WithSymbol(operand.Symbol!, X86ObjectRelocationKind.Relative8, 0))
+                : instructions[i]);
+            position = checked(position + (shortBranches[i] ? 2 : offsets[i + 1] - offsets[i]));
         }
+        currentOffsets[^1] = position;
         var labels = obj.Text.Labels.ToDictionary(static label => label.Key, label => MapOffset(label.Value), StringComparer.Ordinal);
         var relocations = obj.Text.Relocations.Select(relocation => new X86ObjectRelocation(
             relocation.SectionName, MapOffset(relocation.Offset), relocation.SymbolName, relocation.Addend, relocation.Kind)).ToImmutableArray();
         var symbols = obj.Symbols.Select(symbol => symbol.Binding != X86ObjectSymbolBinding.External && symbol.SectionName == ".text"
             ? new X86ObjectSymbol(symbol.Name, symbol.SectionName, MapOffset(symbol.Offset),
-                MapOffset(checked(symbol.Offset + symbol.Size)) - MapOffset(symbol.Offset), symbol.Binding, symbol.Kind, symbol.IsTentative)
+                MapOffset(checked(symbol.Offset + symbol.Size)) - MapOffset(symbol.Offset), symbol.Binding, symbol.Kind, symbol.IsTentative) { IsEven = symbol.IsEven }
             : symbol).ToImmutableArray();
-        return new X86Program(obj.Target, new X86TextSection(rewritten, labels, relocations), obj.DataSections, symbols, obj.EntrySymbol, obj.Imports);
+        return new X86Program(obj.Target, new X86TextSection(rewritten.ToImmutable(), labels, relocations), obj.DataSections, symbols, obj.EntrySymbol, obj.Imports);
 
         int FindInstruction(int offset)
         {
@@ -550,7 +605,8 @@ public static class X86ObjectComposer
                     symbol.Size,
                     symbol.Binding,
                     symbol.Kind,
-                    symbol.IsTentative));
+                    symbol.IsTentative)
+                { IsEven = symbol.IsEven });
             }
         }
 

@@ -1,0 +1,94 @@
+#pragma once
+
+#include <type_traits>
+
+namespace std
+{
+class exception
+{
+public:
+    exception() noexcept = default;
+    exception(const exception&) noexcept = default;
+    exception& operator=(const exception&) noexcept = default;
+    virtual ~exception() = default;
+
+    [[nodiscard]] virtual const char* what() const noexcept { return "std::exception"; }
+};
+
+class bad_exception : public exception
+{
+public:
+    [[nodiscard]] const char* what() const noexcept override { return "std::bad_exception"; }
+};
+
+using terminate_handler = void (*)();
+[[noreturn]] void terminate() noexcept;
+terminate_handler set_terminate(terminate_handler handler) noexcept;
+[[nodiscard]] terminate_handler get_terminate() noexcept;
+[[nodiscard]] int uncaught_exceptions() noexcept;
+
+class exception_ptr;
+[[noreturn]] void rethrow_exception(exception_ptr exception);
+
+// Shares an exception object, which lives as long as something refers to it
+class exception_ptr
+{
+public:
+    exception_ptr() noexcept : _object(nullptr) {}
+    exception_ptr(nullptr_t) noexcept : _object(nullptr) {}
+    exception_ptr(const exception_ptr& other) noexcept : _object(other._object) { retain(); }
+    exception_ptr(exception_ptr&& other) noexcept : _object(other._object) { other._object = nullptr; }
+    ~exception_ptr() { release(); }
+
+    exception_ptr& operator=(const exception_ptr& other) noexcept
+    {
+        exception_ptr copy(other);
+        copy.swap(*this);
+        return *this;
+    }
+
+    exception_ptr& operator=(exception_ptr&& other) noexcept
+    {
+        exception_ptr taken(static_cast<exception_ptr&&>(other));
+        taken.swap(*this);
+        return *this;
+    }
+
+    void swap(exception_ptr& other) noexcept
+    {
+        void* object = _object;
+        _object = other._object;
+        other._object = object;
+    }
+
+    explicit operator bool() const noexcept { return _object != nullptr; }
+    friend bool operator==(const exception_ptr& left, const exception_ptr& right) noexcept { return left._object == right._object; }
+    friend void swap(exception_ptr& left, exception_ptr& right) noexcept { left.swap(right); }
+
+private:
+    explicit exception_ptr(void* object) noexcept : _object(object) { retain(); }
+
+    void retain() const noexcept;
+    void release() noexcept;
+
+    friend exception_ptr current_exception() noexcept;
+    friend void rethrow_exception(exception_ptr exception);
+
+    void* _object;
+};
+
+[[nodiscard]] exception_ptr current_exception() noexcept;
+
+template<class E>
+[[nodiscard]] exception_ptr make_exception_ptr(E exception) noexcept
+{
+    try
+    {
+        throw exception;
+    }
+    catch (...)
+    {
+        return current_exception();
+    }
+}
+}

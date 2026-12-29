@@ -1,0 +1,516 @@
+#pragma once
+
+#include <ctype.h>
+#include <ios>
+#include <ostream>
+#include <stdint.h>
+#include <stdlib.h>
+
+namespace std
+{
+template<class CharT, class Traits>
+class basic_istream : public basic_ios<CharT, Traits>
+{
+    using Buffer = basic_streambuf<CharT, Traits>;
+    using Int = typename Traits::int_type;
+
+public:
+    /// <summary>Prepares a stream for input, which for formatted input skips white space</summary>
+    class sentry
+    {
+    public:
+        explicit sentry(basic_istream& stream, bool keepsSpace = false) : _isReady(false)
+        {
+            if (stream.good() && stream.tie() != nullptr)
+                stream.tie()->flush();
+            if (stream.good() && !keepsSpace && (stream.flags() & ios_base::skipws) != 0)
+                stream.__skip_space();
+            if (stream.good())
+                _isReady = true;
+            else
+                stream.setstate(ios_base::failbit);
+        }
+        sentry(const sentry&) = delete;
+        sentry& operator=(const sentry&) = delete;
+        explicit operator bool() const { return _isReady; }
+
+    private:
+        bool _isReady;
+    };
+
+    explicit basic_istream(Buffer* buffer) : basic_ios<CharT, Traits>(buffer), _count(0) {}
+
+    basic_istream& operator>>(basic_istream& (*function)(basic_istream&)) { return function(*this); }
+    basic_istream& operator>>(basic_ios<CharT, Traits>& (*function)(basic_ios<CharT, Traits>&))
+    {
+        function(*this);
+        return *this;
+    }
+    basic_istream& operator>>(ios_base& (*function)(ios_base&))
+    {
+        function(*this);
+        return *this;
+    }
+
+    basic_istream& operator>>(bool& value)
+    {
+        if ((this->flags() & ios_base::boolalpha) != 0)
+            return read_bool(value);
+        long number = 0;
+        read_integer(number);
+        value = number != 0;
+        if (number != 0 && number != 1)
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+    basic_istream& operator>>(short& value) { return read_integer(value); }
+    basic_istream& operator>>(unsigned short& value) { return read_integer(value); }
+    basic_istream& operator>>(int& value) { return read_integer(value); }
+    basic_istream& operator>>(unsigned int& value) { return read_integer(value); }
+    basic_istream& operator>>(long& value) { return read_integer(value); }
+    basic_istream& operator>>(unsigned long& value) { return read_integer(value); }
+    basic_istream& operator>>(long long& value) { return read_integer(value); }
+    basic_istream& operator>>(unsigned long long& value) { return read_integer(value); }
+    basic_istream& operator>>(float& value) { return read_floating(value); }
+    basic_istream& operator>>(double& value) { return read_floating(value); }
+    basic_istream& operator>>(long double& value) { return read_floating(value); }
+    basic_istream& operator>>(void*& value)
+    {
+        const ios_base::fmtflags flags = this->setf(ios_base::hex, ios_base::basefield);
+        unsigned long long number = 0;
+        read_integer(number);
+        this->flags(flags);
+        value = reinterpret_cast<void*>(static_cast<uintptr_t>(number));
+        return *this;
+    }
+    basic_istream& operator>>(Buffer* target)
+    {
+        const sentry ready(*this);
+        if (ready && copy_until(Traits::eof(), [&](CharT value) { return !Traits::eq_int_type(target->sputc(value), Traits::eof()); }) == 0)
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+
+    streamsize gcount() const { return _count; }
+
+    Int get()
+    {
+        _count = 0;
+        const sentry ready(*this, true);
+        if (!ready)
+            return Traits::eof();
+        const Int value = this->rdbuf()->sbumpc();
+        if (is_end(value))
+            this->setstate(ios_base::eofbit | ios_base::failbit);
+        else
+            _count = 1;
+        return value;
+    }
+    basic_istream& get(CharT& value)
+    {
+        const Int result = get();
+        if (!Traits::eq_int_type(result, Traits::eof()))
+            value = Traits::to_char_type(result);
+        return *this;
+    }
+    basic_istream& get(CharT* text, streamsize size, CharT delimiter)
+    {
+        read_line(text, size, delimiter, false);
+        return *this;
+    }
+    basic_istream& get(CharT* text, streamsize size) { return get(text, size, this->widen('\n')); }
+    basic_istream& getline(CharT* text, streamsize size, CharT delimiter)
+    {
+        read_line(text, size, delimiter, true);
+        return *this;
+    }
+    basic_istream& getline(CharT* text, streamsize size) { return getline(text, size, this->widen('\n')); }
+
+    basic_istream& ignore(streamsize count = 1, Int delimiter = Traits::eof())
+    {
+        _count = 0;
+        const sentry ready(*this, true);
+        while (ready && (_count < count || count == numeric_limits<streamsize>::max()))
+        {
+            const Int value = this->rdbuf()->sbumpc();
+            if (is_end(value))
+            {
+                this->setstate(ios_base::eofbit);
+                break;
+            }
+
+            ++_count;
+            if (Traits::eq_int_type(value, delimiter))
+                break;
+        }
+
+        return *this;
+    }
+
+    Int peek()
+    {
+        _count = 0;
+        const sentry ready(*this, true);
+        return ready ? peek_next() : Traits::eof();
+    }
+    basic_istream& read(CharT* target, streamsize count)
+    {
+        _count = 0;
+        const sentry ready(*this, true);
+        if (ready)
+        {
+            _count = this->rdbuf()->sgetn(target, count);
+            if (_count != count)
+                this->setstate(ios_base::eofbit | ios_base::failbit);
+        }
+
+        return *this;
+    }
+    streamsize readsome(CharT* target, streamsize count)
+    {
+        _count = 0;
+        const sentry ready(*this, true);
+        if (ready)
+        {
+            const streamsize available = this->rdbuf()->in_avail();
+            if (available < 0)
+                this->setstate(ios_base::eofbit);
+            else
+                _count = this->rdbuf()->sgetn(target, std::min(available, count));
+        }
+
+        return _count;
+    }
+    basic_istream& putback(CharT value) { return step_back([&] { return this->rdbuf()->sputbackc(value); }); }
+    basic_istream& unget() { return step_back([&] { return this->rdbuf()->sungetc(); }); }
+    int sync() { return this->rdbuf() == nullptr ? -1 : this->rdbuf()->pubsync(); }
+
+    streampos tellg() { return this->fail() ? streampos(-1) : this->rdbuf()->pubseekoff(0, ios_base::cur, ios_base::in); }
+    basic_istream& seekg(streampos position)
+    {
+        this->clear(this->rdstate() & ~ios_base::eofbit);
+        if (!this->fail() && this->rdbuf()->pubseekpos(position, ios_base::in) == streampos(-1))
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+    basic_istream& seekg(streamoff offset, ios_base::seekdir origin)
+    {
+        this->clear(this->rdstate() & ~ios_base::eofbit);
+        if (!this->fail() && this->rdbuf()->pubseekoff(offset, origin, ios_base::in) == streampos(-1))
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+
+    /// <summary>Hands characters to a function until it refuses one, white space follows, or the input ends</summary>
+    template<class F>
+    streamsize __read_word(F add)
+    {
+        streamsize count = 0;
+        for (Int value = peek_next(); !is_end(value) && !is_space(value); value = peek_next())
+        {
+            if (!add(Traits::to_char_type(value)))
+                break;
+            this->rdbuf()->sbumpc();
+            ++count;
+        }
+
+        this->width(0);
+        if (count == 0)
+            this->setstate(ios_base::failbit);
+        return count;
+    }
+
+    void __skip_space()
+    {
+        while (is_space(peek_next()))
+            this->rdbuf()->sbumpc();
+    }
+
+private:
+    static bool is_end(Int value) { return Traits::eq_int_type(value, Traits::eof()); }
+    static bool is_space(Int value) { return value == ' ' || (value >= '\t' && value <= '\r'); }
+
+    // Notes the end of the input as soon as it is seen
+    Int peek_next()
+    {
+        const Int value = this->rdbuf()->sgetc();
+        if (is_end(value))
+            this->setstate(ios_base::eofbit);
+        return value;
+    }
+
+    template<class F>
+    streamsize copy_until(Int delimiter, F add)
+    {
+        streamsize count = 0;
+        for (Int value = peek_next(); !is_end(value) && !Traits::eq_int_type(value, delimiter) && add(Traits::to_char_type(value)); value = peek_next())
+        {
+            this->rdbuf()->sbumpc();
+            ++count;
+        }
+
+        return count;
+    }
+
+    void read_line(CharT* text, streamsize size, CharT delimiter, bool takesDelimiter)
+    {
+        _count = 0;
+        const sentry ready(*this, true);
+        if (ready && size > 0)
+        {
+            const streamsize length = copy_until(Traits::to_int_type(delimiter), [&](CharT value)
+            {
+                if (_count >= size - 1)
+                    return false;
+                text[_count++] = value;
+                return true;
+            });
+            text[length] = CharT();
+
+            const bool isAtEnd = this->eof();
+            if (takesDelimiter && !isAtEnd && Traits::eq_int_type(this->rdbuf()->sgetc(), Traits::to_int_type(delimiter)))
+            {
+                this->rdbuf()->sbumpc();
+                ++_count;
+            }
+            else if (takesDelimiter ? !isAtEnd || length == 0 : length == 0)
+            {
+                this->setstate(ios_base::failbit);
+            }
+        }
+        else if (size > 0)
+        {
+            text[0] = CharT();
+        }
+    }
+
+    template<class F>
+    basic_istream& step_back(F function)
+    {
+        _count = 0;
+        this->clear(this->rdstate() & ~ios_base::eofbit);
+        const sentry ready(*this, true);
+        if (ready && is_end(function()))
+            this->setstate(ios_base::badbit);
+        return *this;
+    }
+
+    static int get_digit(Int value)
+    {
+        if (value >= '0' && value <= '9')
+            return static_cast<int>(value - '0');
+        const Int lower = value | 0x20;
+        return lower >= 'a' && lower <= 'z' ? static_cast<int>(lower - 'a') + 10 : 36;
+    }
+
+    template<class T>
+    basic_istream& read_integer(T& result)
+    {
+        using Number = make_unsigned_t<T>;
+        const sentry ready(*this);
+        if (!ready)
+            return *this;
+
+        const auto next = [this]
+        {
+            this->rdbuf()->sbumpc();
+            return peek_next();
+        };
+        Int value = peek_next();
+        const bool isNegative = value == '-';
+        if (isNegative || value == '+')
+            value = next();
+
+        const ios_base::fmtflags field = this->flags() & ios_base::basefield;
+        unsigned int base = field == ios_base::hex ? 16 : field == ios_base::oct ? 8 : field == ios_base::dec ? 10 : 0;
+        bool hasDigits = false;
+        if (value == '0' && (base == 0 || base == 16))
+        {
+            hasDigits = true;
+            value = next();
+            if (value == 'x' || value == 'X')
+            {
+                base = 16;
+                hasDigits = false;
+                value = next();
+            }
+            else if (base == 0)
+            {
+                base = 8;
+            }
+        }
+        if (base == 0)
+            base = 10;
+
+        // Digits of a number that does not fit are read as well
+        const Number limit = is_unsigned_v<T> ? static_cast<Number>(~Number(0)) : static_cast<Number>(static_cast<Number>(numeric_limits<T>::max()) + (isNegative ? 1 : 0));
+        Number number = 0;
+        bool isTooLarge = false;
+        for (int digit; (digit = get_digit(value)) < static_cast<int>(base); value = next())
+        {
+            hasDigits = true;
+            isTooLarge |= number > limit / base || static_cast<Number>(number * base) > limit - static_cast<Number>(digit);
+            number = static_cast<Number>(number * base + static_cast<Number>(digit));
+        }
+
+        if (isTooLarge)
+            result = is_unsigned_v<T> || !isNegative ? numeric_limits<T>::max() : numeric_limits<T>::min();
+        else
+            result = static_cast<T>(isNegative ? static_cast<Number>(0 - number) : number);
+        if (isTooLarge || !hasDigits)
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+
+    template<class T>
+    basic_istream& read_floating(T& result)
+    {
+        const sentry ready(*this);
+        if (!ready)
+            return *this;
+
+        string text;
+        bool hasPoint = false, hasExponent = false, hasDigits = false;
+        for (Int value = peek_next(); !is_end(value); value = peek_next())
+        {
+            const bool isAtStart = text.empty() || (hasExponent && (text.back() == 'e' || text.back() == 'E'));
+            if (value >= '0' && value <= '9')
+                hasDigits = true;
+            else if (value == '.' && !hasPoint && !hasExponent)
+                hasPoint = true;
+            else if ((value == 'e' || value == 'E') && hasDigits && !hasExponent)
+                hasExponent = true;
+            else if ((value != '+' && value != '-') || !isAtStart)
+                break;
+            text.push_back(static_cast<char>(value));
+            this->rdbuf()->sbumpc();
+        }
+
+        char* end;
+        const double number = strtod(text.c_str(), &end);
+        const bool isValid = hasDigits && *end == '\0';
+        result = isValid ? static_cast<T>(number) : T();
+        if (isValid && number - number != 0)
+            result = number > 0 ? numeric_limits<T>::max() : numeric_limits<T>::lowest();
+        if (!isValid || number - number != 0)
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+
+    basic_istream& read_bool(bool& result)
+    {
+        const sentry ready(*this);
+        if (!ready)
+            return *this;
+
+        const char* rest = peek_next() == 't' ? "true" : "false";
+        const bool value = *rest == 't';
+        for (; *rest != '\0' && peek_next() == *rest; ++rest)
+            this->rdbuf()->sbumpc();
+        result = value && *rest == '\0';
+        if (*rest != '\0')
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+
+    streamsize _count;
+};
+
+template<class C, class T>
+class basic_iostream : public basic_istream<C, T>, public basic_ostream<C, T>
+{
+    using Input = basic_istream<C, T>;
+
+public:
+    using char_type = C;
+    using traits_type = T;
+    using int_type = typename T::int_type;
+    using pos_type = typename T::pos_type;
+    using off_type = typename T::off_type;
+
+    explicit basic_iostream(basic_streambuf<C, T>* buffer) : Input(buffer), basic_ostream<C, T>(static_cast<Input&>(*this), __shared_state()) {}
+
+    // The base of both halves is there twice with one state, so what it has is taken from the first
+    explicit operator bool() const { return !fail(); }
+    bool operator!() const { return fail(); }
+    ios_base::iostate rdstate() const { return Input::rdstate(); }
+    void clear(ios_base::iostate state = ios_base::goodbit) { Input::clear(state); }
+    void setstate(ios_base::iostate state) { Input::setstate(state); }
+    bool good() const { return Input::good(); }
+    bool eof() const { return Input::eof(); }
+    bool fail() const { return Input::fail(); }
+    bool bad() const { return Input::bad(); }
+    ios_base::fmtflags flags() const { return Input::flags(); }
+    ios_base::fmtflags flags(ios_base::fmtflags flags) { return Input::flags(flags); }
+    ios_base::fmtflags setf(ios_base::fmtflags flags) { return Input::setf(flags); }
+    ios_base::fmtflags setf(ios_base::fmtflags flags, ios_base::fmtflags mask) { return Input::setf(flags, mask); }
+    void unsetf(ios_base::fmtflags mask) { Input::unsetf(mask); }
+    streamsize precision() const { return Input::precision(); }
+    streamsize precision(streamsize precision) { return Input::precision(precision); }
+    streamsize width() const { return Input::width(); }
+    streamsize width(streamsize width) { return Input::width(width); }
+    basic_ostream<C, T>* tie() const { return Input::tie(); }
+    basic_ostream<C, T>* tie(basic_ostream<C, T>* stream) { return Input::tie(stream); }
+    basic_streambuf<C, T>* rdbuf() const { return Input::rdbuf(); }
+    basic_streambuf<C, T>* rdbuf(basic_streambuf<C, T>* buffer) { return Input::rdbuf(buffer); }
+    C fill() const { return Input::fill(); }
+    C fill(C value) { return Input::fill(value); }
+    C widen(char value) const { return Input::widen(value); }
+    char narrow(C value, char other) const { return Input::narrow(value, other); }
+
+protected:
+    void init(basic_streambuf<C, T>* buffer) { Input::init(buffer); }
+};
+
+template<class C, class T> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, C& value)
+{
+    const typename basic_istream<C, T>::sentry ready(stream);
+    if (ready)
+    {
+        const auto next = stream.rdbuf()->sbumpc();
+        if (T::eq_int_type(next, T::eof()))
+            stream.setstate(ios_base::eofbit | ios_base::failbit);
+        else
+            value = T::to_char_type(next);
+    }
+
+    return stream;
+}
+template<class T> basic_istream<char, T>& operator>>(basic_istream<char, T>& stream, signed char& value) { return stream >> reinterpret_cast<char&>(value); }
+template<class T> basic_istream<char, T>& operator>>(basic_istream<char, T>& stream, unsigned char& value) { return stream >> reinterpret_cast<char&>(value); }
+
+template<class C, class T, size_t N> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, C (&text)[N])
+{
+    const typename basic_istream<C, T>::sentry ready(stream);
+    size_t size = 0;
+    if (ready)
+    {
+        const size_t limit = stream.width() > 0 ? std::min(N, static_cast<size_t>(stream.width())) : N;
+        stream.__read_word([&](C value)
+        {
+            if (size + 1 >= limit)
+                return false;
+            text[size++] = value;
+            return true;
+        });
+    }
+
+    text[size] = C();
+    return stream;
+}
+
+template<class S, class T> requires (!is_lvalue_reference_v<S> && is_base_of_v<ios_base, S> && requires(S& stream, T&& value) { stream >> std::forward<T>(value); })
+S&& operator>>(S&& stream, T&& value)
+{
+    stream >> std::forward<T>(value);
+    return std::move(stream);
+}
+
+template<class C, class T> basic_istream<C, T>& ws(basic_istream<C, T>& stream)
+{
+    const typename basic_istream<C, T>::sentry ready(stream, true);
+    if (ready)
+        stream.__skip_space();
+    return stream;
+}
+}

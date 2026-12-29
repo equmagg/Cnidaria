@@ -55,8 +55,9 @@ impl str {
         Bytes { iter: self.as_bytes().iter() }
     }
 
+    #[track_caller]
     pub fn split_at(&self, mid: usize) -> (&str, &str) {
-        assert!(self.is_char_boundary(mid));
+        assert!(self.is_char_boundary(mid), "failed to slice string");
         (&self[..mid], &self[mid..])
     }
 
@@ -663,6 +664,38 @@ pub unsafe fn from_utf8_unchecked_mut(bytes: &mut [u8]) -> &mut str {
     unsafe { crate::intrinsics::transmute(bytes) }
 }
 
+#[cold]
+#[track_caller]
+fn slice_failed(s: &str, begin: usize, end: usize) -> ! {
+    const SHOWN: usize = 256;
+
+    let mut shown = s.len();
+    if shown > SHOWN {
+        shown = SHOWN;
+        while !s.is_char_boundary(shown) {
+            shown -= 1;
+        }
+    }
+    let (text, ellipsis) = (&s[..shown], if shown < s.len() { "[...]" } else { "" });
+
+    if begin > s.len() || end > s.len() {
+        let index = if begin > s.len() { begin } else { end };
+        panic!("byte index {index} is out of bounds of `{text}`{ellipsis}");
+    }
+    if begin > end {
+        panic!("begin <= end ({begin} <= {end}) when slicing `{text}`{ellipsis}");
+    }
+
+    let index = if !s.is_char_boundary(begin) { begin } else { end };
+    let mut start = index;
+    while !s.is_char_boundary(start) {
+        start -= 1;
+    }
+    let Some(ch) = s[start..].chars().next() else { panic!() };
+    let range = start..start + ch.len_utf8();
+    panic!("byte index {index} is not a char boundary; it is inside {ch:?} (bytes {range:?}) of `{text}`{ellipsis}")
+}
+
 impl SliceIndex<str> for Range<usize> {
     type Output = str;
 
@@ -683,17 +716,18 @@ impl SliceIndex<str> for Range<usize> {
     }
 
     fn index(self, slice: &str) -> &str {
+        let (start, end) = (self.start, self.end);
         match self.get(slice) {
             Some(s) => s,
-            None => crate::panicking::panic("byte index is out of bounds or not a char boundary"),
+            None => slice_failed(slice, start, end),
         }
     }
 
     fn index_mut(self, slice: &mut str) -> &mut str {
-        match self.get_mut(slice) {
-            Some(s) => s,
-            None => crate::panicking::panic("byte index is out of bounds or not a char boundary"),
+        if !slice.is_char_boundary(self.start) || !slice.is_char_boundary(self.end) || self.start > self.end {
+            slice_failed(slice, self.start, self.end);
         }
+        unsafe { from_utf8_unchecked_mut(&mut slice.as_bytes_mut()[self]) }
     }
 }
 

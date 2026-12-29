@@ -22,9 +22,6 @@ internal sealed partial class Gimplifier
         public bool HasTerminator => Statements.Count != 0 && Statements[^1].IsTerminator;
     }
 
-    // An object to destroy, which was only created if the flag says so
-    private readonly record struct Cleanup(C.GimplePlace Object, TypeSymbol Type, C.GimplePlace? Flag);
-
     private readonly record struct JumpTarget(C.GimpleLabel Label, int Depth);
 
     // What is open while the statements inside a scope are lowered, so that a goto knows what it leaves
@@ -39,7 +36,6 @@ internal sealed partial class Gimplifier
         public List<Block> Blocks { get; } = [];
         public Dictionary<Symbol, C.GimplePlace> Locals { get; } = [];
         public List<Cleanup> Cleanups { get; } = [];
-        public List<Cleanup> Extended { get; } = [];
         public List<OpenScope> Scopes { get; } = [];
         public Dictionary<LabelSymbol, C.GimpleLabel> Labels { get; } = [];
         public Dictionary<LabelSymbol, int> LabelDepths { get; } = [];
@@ -48,6 +44,12 @@ internal sealed partial class Gimplifier
         public Stack<JumpTarget> Breaks { get; } = [];
         public Stack<JumpTarget> Continues { get; } = [];
         public C.GimpleValue? This { get; set; }
+
+        /// <summary>Gets the table pointers a constructor or destructor is given for an object that is a part of another one with its virtual bases</summary>
+        public C.GimpleValue? Tables { get; set; }
+
+        /// <summary>Gets whether a constructor has not stored the table pointers yet</summary>
+        public bool HasNoTable { get; set; }
         public C.GimpleValue? ResultAddress { get; set; }
 
         /// <summary>Gets the variable that lives in the object the caller provides for the result</summary>
@@ -55,6 +57,24 @@ internal sealed partial class Gimplifier
 
         /// <summary>Gets where returning leads when something is left to do at the end of the function</summary>
         public C.GimpleLabel? Epilogue { get; set; }
+
+        /// <summary>Gets how many cleanups are left to the end of the function</summary>
+        public int EpilogueDepth { get; set; }
+
+        /// <summary>Gets how many cleanups an exception still goes through while others are under way</summary>
+        public int? UnwindDepth { get; set; }
+        public bool IsUnwinding { get; set; }
+        public List<UnwindPath> UnwindPaths { get; } = [];
+
+        /// <summary>Gets the exception the landing pads receive</summary>
+        public C.GimpleTemporaryValue? Exception { get; set; }
+
+        /// <summary>Gets the number of the handler the landing pads receive with it, which is zero for a cleanup</summary>
+        public C.GimpleTemporaryValue? Selector { get; set; }
+
+        /// <summary>Gets what the runtime gives for the object the current handler catches</summary>
+        public C.GimpleValue? CaughtObject { get; set; }
+        public C.GimpleLabel? Resume { get; set; }
 
         public Block? FullExpressionBlock { get; set; }
         public int FullExpressionIndex { get; set; }
@@ -68,13 +88,14 @@ internal sealed partial class Gimplifier
     private readonly string _unitName;
     private readonly C.SemanticModel _context;
     private readonly C.TypeCatalog _types = C.TypeCatalog.Instance;
+    private readonly C.AtomicEmitter _atomics;
     private readonly Mangler _mangler = new();
     private readonly List<C.GimpleNode> _members = [];
     private readonly Dictionary<TypeSymbol, C.CType> _typeMap = [];
     private readonly Dictionary<FunctionSymbol, BoundFunctionDefinition> _definitions;
-    private readonly Dictionary<(FunctionSymbol Function, bool IsDeleting), C.FunctionSymbol> _functions = [];
+    private readonly Dictionary<(FunctionSymbol Function, FunctionVariant Variant), C.FunctionSymbol> _functions = [];
     private readonly Dictionary<string, C.FunctionSymbol> _runtimeFunctions = new(StringComparer.Ordinal);
-    private readonly Queue<(FunctionSymbol Function, bool IsDeleting)> _pending = [];
+    private readonly Queue<(FunctionSymbol Function, FunctionVariant Variant)> _pending = [];
     private FunctionState _state = null!;
     private FunctionState? _main;
 
@@ -92,6 +113,7 @@ internal sealed partial class Gimplifier
         _tree = tree;
         _target = options.Target;
         _facts = new TypeFacts(options.Target);
+        _atomics = new C.AtomicEmitter(_target, CreateTemporary, Emit);
         _unitName = unitName;
         _definitions = tree.Functions.ToDictionary(static definition => definition.Function);
         _variables = tree.Variables.ToDictionary(static declaration => declaration.Variable);
@@ -138,7 +160,15 @@ internal sealed partial class Gimplifier
             {
                 Request(function);
                 if (function.IsDestructor && function.IsVirtual)
-                    GetFunction(function, isDeleting: true);
+                    GetFunction(function, FunctionVariant.Deleting);
+                if ((function.IsConstructor || function.IsDestructor) && !function.ContainingClass!.VirtualBases.IsEmpty)
+                    GetFunction(function, FunctionVariant.Base);
+                if (function.IsVirtual && ReferenceEquals(FindKeyFunction(function.ContainingClass!), function))
+                {
+                    GetTable(function.ContainingClass!);
+                    if (!function.ContainingClass!.VirtualBases.IsEmpty)
+                        GetTableListSymbol(function.ContainingClass);
+                }
             }
         }
 
@@ -150,11 +180,11 @@ internal sealed partial class Gimplifier
             LowerBody(main);
         }
 
-        while (_pending.TryDequeue(out (FunctionSymbol Function, bool IsDeleting) next))
-            LowerFunction(next.Function, next.IsDeleting);
+        while (_pending.TryDequeue(out (FunctionSymbol Function, FunctionVariant Variant) next))
+            LowerFunction(next.Function, next.Variant);
         LowerInitializerFunction();
-        while (_pending.TryDequeue(out (FunctionSymbol Function, bool IsDeleting) next))
-            LowerFunction(next.Function, next.IsDeleting);
+        while (_pending.TryDequeue(out (FunctionSymbol Function, FunctionVariant Variant) next))
+            LowerFunction(next.Function, next.Variant);
     }
 
     // Linkage
@@ -171,14 +201,35 @@ internal sealed partial class Gimplifier
                 case FunctionSymbol function when !ReferenceEquals(function, symbol):
                     return IsInternal(function) || !IsMergeable(function);
 
-                case FunctionSymbol function when function.HasInternalLinkage:
-                case VariableSymbol variable when variable.HasInternalLinkage:
+                case FunctionSymbol function when function.HasInternalLinkage || HasInternalArgument(function.TemplateArguments):
+                case VariableSymbol variable when variable.HasInternalLinkage || HasInternalArgument(variable.TemplateArguments):
+                case ClassSymbol @class when HasInternalArgument(@class.TemplateArguments) || (@class.IsClosure && @class.ContainingSymbol is not FunctionSymbol):
                     return true;
             }
         }
 
         return false;
     }
+
+    // Other units cannot make the same function from a type only this one knows
+    private static bool HasInternalArgument(ImmutableArray<TemplateArgument> arguments) => arguments.Any(static argument => argument.Kind switch
+    {
+        TemplateArgumentKind.Type => IsInternalType(argument.Type.Type),
+        TemplateArgumentKind.Address or TemplateArgumentKind.Template => argument.Symbol is Symbol symbol && IsInternal(symbol),
+        TemplateArgumentKind.Pack => HasInternalArgument(argument.Elements),
+        _ => false,
+    });
+
+    private static bool IsInternalType(TypeSymbol type) => type switch
+    {
+        ClassSymbol or EnumSymbol => IsInternal(type),
+        PointerTypeSymbol pointer => IsInternalType(pointer.PointeeType.Type),
+        MemberPointerTypeSymbol member => IsInternalType(member.ClassType) || IsInternalType(member.MemberType.Type),
+        ReferenceTypeSymbol reference => IsInternalType(reference.ReferredType.Type),
+        ArrayTypeSymbol array => IsInternalType(array.ElementType.Type),
+        FunctionTypeSymbol function => IsInternalType(function.ReturnType.Type) || function.ParameterTypes.Any(static parameter => IsInternalType(parameter.Type)),
+        _ => false,
+    };
 
     private static bool IsMergeable(FunctionSymbol function)
         => (function.IsInline || function.IsConstexpr || function.IsImplicit || function.IsDefaulted) && !IsInternal(function);
@@ -201,6 +252,7 @@ internal sealed partial class Gimplifier
             BuiltinTypeSymbol builtin => _types.Builtin(_facts.GetBackendKind(builtin.BuiltinKind)).Type,
             EnumSymbol enumeration => Translate(enumeration.UnderlyingType),
             PointerTypeSymbol pointer => _types.PointerTo(Translate(pointer.PointeeType)),
+            MemberPointerTypeSymbol member => TranslateMemberPointer(member),
             ReferenceTypeSymbol reference => _types.PointerTo(Translate(reference.ReferredType)),
             ArrayTypeSymbol array => _types.ArrayOf(Translate(array.ElementType), array.Length),
             FunctionTypeSymbol function => GetSignature(function, null, []),
@@ -236,7 +288,7 @@ internal sealed partial class Gimplifier
         return !hasTrivialCopy;
     }
 
-    private C.FunctionType GetSignature(FunctionTypeSymbol type, ClassSymbol? receiver, ImmutableArray<ParameterSymbol> names)
+    private C.FunctionType GetSignature(FunctionTypeSymbol type, ClassSymbol? receiver, ImmutableArray<ParameterSymbol> names, bool takesTables = false)
     {
         var parameters = ImmutableArray.CreateBuilder<C.ParameterSymbol>();
         C.QualifiedType result = WithoutQualifiers(Translate(type.ReturnType));
@@ -248,11 +300,18 @@ internal sealed partial class Gimplifier
 
         if (receiver is not null)
             parameters.Add(new C.ParameterSymbol("this", PointerTo(GetClass(receiver).Type), null));
+        if (takesTables)
+            parameters.Add(new C.ParameterSymbol("<tables>", TablePointerType, null));
         for (int i = 0; i < type.ParameterTypes.Length; i++)
         {
             C.QualifiedType parameter = Translate(type.ParameterTypes[i]);
+
+            // The backend tells parameters apart by name, but the elements of a pack share theirs and written functions use unnamed ones
+            string name = i < names.Length ? names[i].Name : string.Empty;
+            if (i < names.Length && (name.Length == 0 || (i > 0 && names[i - 1].Name == name)))
+                name = string.Create(CultureInfo.InvariantCulture, $"{name}.{i}");
             parameters.Add(new C.ParameterSymbol(
-                i < names.Length ? names[i].Name : string.Empty,
+                name,
                 PassesByAddress(type.ParameterTypes[i].Type) ? PointerTo(WithoutQualifiers(parameter)) : parameter,
                 null));
         }
@@ -265,9 +324,9 @@ internal sealed partial class Gimplifier
     private void Request(FunctionSymbol function) => _ = GetFunction(function);
 
     /// <summary>Gets the symbol of a function and, when the unit defines it, has it lowered</summary>
-    private C.FunctionSymbol GetFunction(FunctionSymbol function, bool isDeleting = false)
+    private C.FunctionSymbol GetFunction(FunctionSymbol function, FunctionVariant variant = FunctionVariant.Complete)
     {
-        if (_functions.TryGetValue((function, isDeleting), out C.FunctionSymbol? symbol))
+        if (_functions.TryGetValue((function, variant), out C.FunctionSymbol? symbol))
             return symbol;
 
         bool isDefined = _definitions.ContainsKey(function);
@@ -278,10 +337,15 @@ internal sealed partial class Gimplifier
         if (function.IsNoReturn)
             specifiers |= C.FunctionSpecifiers.NoReturn;
 
-        string name = _mangler.GetName(function, isDeleting ? "D0" : null);
+        string name = _mangler.GetName(function, variant switch
+        {
+            FunctionVariant.Deleting => "D0",
+            FunctionVariant.Base => function.IsConstructor ? "C2" : "D2",
+            _ => null,
+        });
         symbol = new C.FunctionSymbol(
             name,
-            new C.QualifiedType(GetSignature(function.FunctionType, function.HasThis ? function.ContainingClass : null, function.Parameters)),
+            new C.QualifiedType(GetSignature(function.FunctionType, function.HasThis ? function.ContainingClass : null, function.Parameters, takesTables: variant == FunctionVariant.Base)),
             isInternal ? C.StorageClass.Static : isDefined ? C.StorageClass.None : C.StorageClass.Extern,
             specifiers,
             isDefined,
@@ -289,10 +353,11 @@ internal sealed partial class Gimplifier
             function.Linkage == LanguageLinkage.C ? C.DeclarationCollector.GetRuntimeIntrinsicKind(name) : C.RuntimeIntrinsicKind.None)
         {
             IsMergeable = isDefined && IsMergeable(function),
+            Alignment = function.HasThis ? 2 : 1,
         };
-        _functions.Add((function, isDeleting), symbol);
+        _functions.Add((function, variant), symbol);
         if (isDefined && !Mangler.IsMain(function))
-            _pending.Enqueue((function, isDeleting));
+            _pending.Enqueue((function, variant));
         return symbol;
     }
 
@@ -307,45 +372,57 @@ internal sealed partial class Gimplifier
         return symbol;
     }
 
-    private void LowerFunction(FunctionSymbol function, bool isDeleting)
+    private void LowerFunction(FunctionSymbol function, FunctionVariant variant)
     {
+        _context.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
         BoundFunctionDefinition definition = _definitions[function];
-        _state = new FunctionState(GetFunction(function, isDeleting)) { Function = function };
-        if (isDeleting)
+        _state = new FunctionState(GetFunction(function, variant)) { Function = function };
+        if (variant == FunctionVariant.Deleting)
             LowerDeletingDestructor(function);
         else
-            LowerBody(definition);
+            LowerBody(definition, takesTables: variant == FunctionVariant.Base);
         FinishFunction();
     }
 
-    private void LowerBody(BoundFunctionDefinition definition)
+    private void LowerBody(BoundFunctionDefinition definition, bool takesTables = false)
     {
         FunctionSymbol function = definition.Function;
-        BindParameters(function);
+        BindParameters(function, takesTables);
         StartBlock(CreateLabel("entry"));
         CollectLabelScopes(definition.Body, []);
+        foreach (BoundCatchClause handler in definition.Handlers)
+            CollectLabelScopes(handler.Block, []);
         if (_state.ResultAddress is not null)
             _state.ResultVariable = FindResultVariable(definition);
-        if (function.IsDestructor)
-            _state.Epilogue = CreateLabel("epilogue");
 
-        if (function.IsConstructor)
-            LowerInitializers(definition);
-        else if (function.IsDestructor && !definition.Body.Statements.IsEmpty)
-            StoreTablePointers(function.ContainingClass!);
-
-        LowerStatement(definition.Body);
-        if (function.IsDestructor)
-            LowerSubobjectDestruction(function.ContainingClass!);
-        else if (_state.Epilogue is null && !IsTerminated)
+        if (function.FunctionType.IsNoexcept)
+            _state.Cleanups.Add(new Cleanup(CleanupKind.Terminate));
+        if (definition.Handlers.IsEmpty)
+            LowerParts();
+        else
+            LowerTry(definition.Handlers, LowerParts, isSubobject: function.IsConstructor || function.IsDestructor);
+        if (!IsTerminated)
             Emit(new C.GimpleReturnStatement(_state.Symbol, GetUndefinedResult()));
+
+        void LowerParts()
+        {
+            if (function.IsDestructor)
+            {
+                LowerDestructor(definition);
+                return;
+            }
+
+            if (function.IsConstructor)
+                LowerInitializers(definition);
+            LowerStatement(definition.Body);
+        }
     }
 
     // A variable that every return names is built where the caller wants the result, instead of being moved there
     private static VariableSymbol? FindResultVariable(BoundFunctionDefinition definition)
     {
         VariableSymbol? result = null;
-        return Visit(definition.Body) ? result : null;
+        return Visit(definition.Body) && definition.Handlers.All(handler => Visit(handler.Block)) ? result : null;
 
         bool Visit(BoundStatement statement)
         {
@@ -383,7 +460,7 @@ internal sealed partial class Gimplifier
         return C.GimpleTypes.IsAggregate(type) ? CreateLocal("result", type) : CreateZero(type);
     }
 
-    private void BindParameters(FunctionSymbol function)
+    private void BindParameters(FunctionSymbol function, bool takesTables = false)
     {
         ImmutableArray<C.ParameterSymbol> parameters = _state.Symbol.FunctionType!.Parameters;
         int next = 0;
@@ -391,6 +468,8 @@ internal sealed partial class Gimplifier
             _state.ResultAddress = CreateSymbolValue(parameters[next++]);
         if (function.HasThis)
             _state.This = CreateSymbolValue(parameters[next++]);
+        if (takesTables)
+            _state.Tables = CreateSymbolValue(parameters[next++]);
         foreach (ParameterSymbol parameter in function.Parameters)
         {
             C.GimplePlace place = CreateSymbolValue(parameters[next++]);
@@ -402,7 +481,9 @@ internal sealed partial class Gimplifier
     {
         if (!IsTerminated)
             Emit(new C.GimpleReturnStatement(_state.Symbol, GetUndefinedResult()));
+        EmitUnwindPaths();
 
+        _state.Symbol.Personality = C.UnwindTables.IsStructured(_target) ? "__gxx_personality_seh0" : "__gxx_personality_v0";
         _state.Blocks[0].Statements.InsertRange(0, _state.Prologue);
         _members.Add(new C.GimpleFunctionDefinition(
             null,
@@ -540,6 +621,8 @@ internal sealed partial class Gimplifier
     private C.GimpleValue Convert(C.GimpleValue value, C.QualifiedType type)
     {
         if (ReferenceEquals(value.Type.Type, type.Type))
+            return value;
+        if (value.Type.Type is C.PointerType pointer && type.Type is C.PointerType target && pointer.PointeeType.Type is C.TagType && IsSameStorage(pointer.PointeeType.Type, target.PointeeType.Type))
             return value;
         if (value is C.GimpleConstantValue constant && C.GimpleTypes.IsPointerLike(type) && C.GimpleTypes.IsPointerLike(value.Type))
             return new C.GimpleConstantValue(constant.Value, WithoutQualifiers(type));
@@ -722,44 +805,83 @@ internal sealed partial class Gimplifier
 
     // Calls
 
-    private C.GimplePlace? EmitCall(C.GimpleValue callee, C.FunctionType signature, ImmutableArray<C.GimpleValue> arguments, bool isNoReturn = false, C.GimpleVirtualTarget? virtualTarget = null)
+    private C.GimplePlace? EmitCall(
+        C.GimpleValue callee,
+        C.FunctionType signature,
+        ImmutableArray<C.GimpleValue> arguments,
+        bool isNoReturn = false,
+        bool isNothrow = false,
+        C.GimpleVirtualTarget? virtualTarget = null)
     {
         C.GimplePlace? result = C.GimpleTypes.IsVoid(signature.ReturnType)
             ? null
             : C.GimpleTypes.IsAggregate(signature.ReturnType) ? CreateLocal("result", signature.ReturnType) : CreateTemporary(signature.ReturnType);
-        Emit(new C.GimpleCallStatement(isNoReturn ? null : result, callee, arguments, signature, signature.ReturnType, isNoReturn: isNoReturn, virtualTarget: virtualTarget));
+
+        C.GimpleUnwind unwind = isNothrow ? C.GimpleUnwind.Never : GetUnwind(isNoReturn);
+        Emit(new C.GimpleCallStatement(isNoReturn ? null : result, callee, arguments, signature, signature.ReturnType, isNoReturn: isNoReturn, virtualTarget: virtualTarget, unwind: unwind));
+        if (unwind.Normal is not null)
+            StartBlock(unwind.Normal);
         return result;
     }
 
-    private C.GimplePlace? EmitCall(C.FunctionSymbol function, params ImmutableArray<C.GimpleValue> arguments)
-        => EmitCall(CreateSymbolValue(function), function.FunctionType!, arguments, (function.FunctionSpecifiers & C.FunctionSpecifiers.NoReturn) != 0);
+    private C.GimplePlace? EmitCall(FunctionSymbol function, params ImmutableArray<C.GimpleValue> arguments)
+        => EmitCall(function, FunctionVariant.Complete, arguments);
+
+    private C.GimplePlace? EmitCall(FunctionSymbol function, FunctionVariant variant, params ImmutableArray<C.GimpleValue> arguments)
+    {
+        C.FunctionSymbol symbol = GetFunction(function, variant);
+        return EmitCall(CreateSymbolValue(symbol), symbol.FunctionType!, arguments, function.IsNoReturn, function.FunctionType.IsNoexcept);
+    }
+
+    /// <summary>Calls a function of the C++ library that does not throw</summary>
+    private C.GimplePlace? EmitRuntimeCall(C.FunctionSymbol function, params ImmutableArray<C.GimpleValue> arguments)
+        => EmitCall(CreateSymbolValue(function), function.FunctionType!, arguments, isNothrow: true);
 
     // Cleanups
 
-    private void EmitCleanups(int depth)
+    /// <summary>Runs the cleanups a jump leaves, which stay open for the code behind it</summary>
+    private void EmitCleanups(int depth, C.GimplePlace? kept = null)
     {
+        int? previous = _state.UnwindDepth;
         for (int i = _state.Cleanups.Count - 1; i >= depth && !IsTerminated; i--)
         {
             Cleanup cleanup = _state.Cleanups[i];
-            if (cleanup.Flag is null)
-            {
-                Destroy(cleanup.Object, cleanup.Type);
-                continue;
-            }
-
-            C.GimpleLabel destroy = CreateLabel("destroy"), end = CreateLabel("destroyed");
-            C.GimpleValue flag = Load(cleanup.Flag);
-            Emit(new C.GimpleCondStatement(C.GimpleTreeCode.NeExpr, flag, CreateZero(flag.Type), destroy, end));
-            StartBlock(destroy);
-            Destroy(cleanup.Object, cleanup.Type);
-            StartBlock(end);
+            _state.UnwindDepth = i;
+            if (cleanup.Kind == CleanupKind.Scope && (kept is null || !ReferenceEquals(cleanup.Object, kept)))
+                RunCleanup(cleanup);
         }
+
+        _state.UnwindDepth = previous;
+    }
+
+    private void RunCleanup(Cleanup cleanup)
+    {
+        if (cleanup.Flag is null)
+        {
+            cleanup.Run!();
+            return;
+        }
+
+        C.GimpleLabel destroy = CreateLabel("destroy"), end = CreateLabel("destroyed");
+        C.GimpleValue flag = Load(cleanup.Flag);
+        Emit(new C.GimpleCondStatement(C.GimpleTreeCode.NeExpr, flag, CreateZero(flag.Type), destroy, end));
+        StartBlock(destroy);
+        cleanup.Run!();
+        StartBlock(end);
     }
 
     private void CloseCleanups(int depth)
     {
-        EmitCleanups(depth);
-        _state.Cleanups.RemoveRange(depth, _state.Cleanups.Count - depth);
+        for (int i = _state.Cleanups.Count - 1; i >= depth; i--)
+        {
+            Cleanup cleanup = _state.Cleanups[i];
+            if (cleanup.IsExtended)
+                continue;
+
+            _state.Cleanups.RemoveAt(i);
+            if (cleanup.Kind == CleanupKind.Scope && !IsTerminated)
+                RunCleanup(cleanup);
+        }
     }
 
     /// <summary>Lowers an expression that no other one contains and destroys its temporary objects afterwards</summary>
@@ -796,13 +918,19 @@ internal sealed partial class Gimplifier
             Store(flag, CreateInteger(1, BoolType));
         }
 
-        (isExtended ? _state.Extended : _state.Cleanups).Add(new Cleanup(place, type, flag));
+        AddDestruction(place, type, flag: flag, isExtended: isExtended);
+    }
+
+    private void AddDestruction(C.GimplePlace place, TypeSymbol type, CleanupKind kind = CleanupKind.Scope, C.GimplePlace? flag = null, bool isExtended = false)
+    {
+        if (NeedsDestruction(type))
+            _state.Cleanups.Add(new Cleanup(kind, () => Destroy(place, type), flag) { Object = place, IsExtended = isExtended });
     }
 
     private static bool NeedsDestruction(TypeSymbol type)
     {
         while (type is ArrayTypeSymbol array)
             type = array.ElementType.Type;
-        return type is ClassSymbol @class && !@class.HasTrivialDestructor;
+        return type is ClassSymbol @class && !@class.HasTrivialDestructor && !(@class.IsUnion && @class.IsAnonymous);
     }
 }

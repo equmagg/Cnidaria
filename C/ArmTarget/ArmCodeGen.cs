@@ -14,6 +14,7 @@ public sealed class ArmCodeGeneratorOptions
 
     public bool EmitStartup { get; set; } = true;
     internal Action<NativeUnwindInfo>? RecordUnwindInfo { get; set; }
+    internal bool EmitUnwindTables { get; set; }
     public string EntryFunctionName { get; set; } = "main";
 
     /// <summary>Hands control to __libc_start_main instead of calling main and exiting through a raw system call.</summary>
@@ -49,6 +50,8 @@ public sealed class ArmCodeGenerator
     private readonly DataSectionBuilder _data = new DataSectionBuilder(DataSectionName, ArmObjectSectionKind.Data);
     private readonly BssSectionBuilder _bss = new BssSectionBuilder(BssSectionName);
     private TextSectionBuilder _text = null!;
+    private readonly UnwindTables? _unwindTables;
+    private UnwindFunction? _unwindFunction;
     private int _nextLocalId;
 
     private ArmCodeGenerator(LirModule module, LSRAOptions? allocationOptions, ArmCodeGeneratorOptions? options)
@@ -61,6 +64,9 @@ public sealed class ArmCodeGenerator
         _machineTarget = ArmTarget.FromTargetInfo(_target);
         _allocationOptions = ReserveCodeGenScratchRegisters(_target, allocationOptions ?? LSRAOptions.ForTarget(_target));
         _options = options ?? ArmCodeGeneratorOptions.Default;
+        if (_options.EmitUnwindTables)
+            _unwindTables = new UnwindTables(_target, _machineTarget.Is64Bit ? new UnwindRegisters(31, 30, -8, UnwindRegisterNumber) : new UnwindRegisters(13, 14, -4, UnwindRegisterNumber),
+                CreateLocalLabel, GetFunctionLabel, GetSymbolLabel);
     }
 
     private static LSRAOptions ReserveCodeGenScratchRegisters(TargetInfo target, LSRAOptions options)
@@ -134,7 +140,10 @@ public sealed class ArmCodeGenerator
         IndexFunctions();
         EmitGlobalStorage();
         foreach (var function in _module.Functions)
+        {
+            _module.SemanticModel.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             EmitFunction(function);
+        }
 
         var selectedEntry = _functionLabelsByName.TryGetValue(_options.EntryFunctionName, out var requestedEntry)
             ? requestedEntry
@@ -156,6 +165,11 @@ public sealed class ArmCodeGenerator
         dataSections.Add(_strings.ToSection());
         dataSections.Add(_data.ToSection());
         dataSections.Add(_bss.ToSection());
+        if (_unwindTables is not null)
+        {
+            foreach (UnwindSection section in _unwindTables.CreateSections())
+                dataSections.Add(CreateUnwindSection(section));
+        }
 
         return new ArmProgram(
             _machineTarget,
@@ -175,6 +189,7 @@ public sealed class ArmCodeGenerator
         var label = CreateUniqueGlobalLabel("_start");
         var startOffset = _text.ByteLength;
         _text.DefineLabel(label);
+        BeginUnwindFunction(isOutermost: true);
 
         if (_machineTarget.Is64Bit)
         {
@@ -207,6 +222,7 @@ public sealed class ArmCodeGenerator
             Emit(ArmInstruction.Unary(ArmInstrKind.Bkpt, ArmOperand.ImmediateOperand(0)));
         }
 
+        EndUnwindFunction();
         _symbols.Add(new ArmObjectSymbol(
             label, TextSectionName, startOffset, _text.ByteLength - startOffset, ArmObjectSymbolBinding.Global, ArmObjectSymbolKind.Function));
         return label;
@@ -221,6 +237,7 @@ public sealed class ArmCodeGenerator
         var label = CreateUniqueGlobalLabel("_start");
         var startOffset = _text.ByteLength;
         _text.DefineLabel(label);
+        BeginUnwindFunction(isOutermost: true);
         AddExternalSymbol(LibcStartMain, ArmObjectSymbolKind.Function);
 
         EmitLoadImmediate(ArmRegister.X29, 0, 8);
@@ -235,6 +252,7 @@ public sealed class ArmCodeGenerator
         EmitDirectCall(LibcStartMain);
         Emit(ArmInstruction.Unary(ArmInstrKind.Brk, ArmOperand.ImmediateOperand(0)));
 
+        EndUnwindFunction();
         _symbols.Add(new ArmObjectSymbol(
             label, TextSectionName, startOffset, _text.ByteLength - startOffset, ArmObjectSymbolBinding.Global, ArmObjectSymbolKind.Function));
         return label;
@@ -245,6 +263,7 @@ public sealed class ArmCodeGenerator
         var label = CreateUniqueGlobalLabel("mainCRTStartup");
         var startOffset = _text.ByteLength;
         _text.DefineLabel(label);
+        BeginUnwindFunction(isOutermost: true);
 
         var argumentSize = _machineTarget.Is64Bit ? 8 : 4;
         EmitLoadImmediate(_machineTarget.Is64Bit ? ArmRegister.X0 : ArmRegister.R0, 0, argumentSize);
@@ -260,6 +279,7 @@ public sealed class ArmCodeGenerator
         Emit(ArmInstruction.Unary(_machineTarget.Is64Bit ? ArmInstrKind.Blr : ArmInstrKind.Blx, Reg(scratch, _target.PointerSize)));
         Emit(ArmInstruction.Unary(_machineTarget.Is64Bit ? ArmInstrKind.Brk : ArmInstrKind.Bkpt, ArmOperand.ImmediateOperand(0)));
 
+        EndUnwindFunction();
         _symbols.Add(new ArmObjectSymbol(
             label, TextSectionName, startOffset, _text.ByteLength - startOffset, ArmObjectSymbolBinding.Global, ArmObjectSymbolKind.Function));
         return label;
@@ -373,7 +393,7 @@ public sealed class ArmCodeGenerator
 
             {
                 var size = GetGlobalStorageSize(definition.Type);
-                var alignment = Math.Max(1, _target.AlignOf(definition.Type));
+                var alignment = Math.Max(_target.AlignOf(definition.Type), (definition.Symbol as VariableSymbol)?.Alignment ?? 1);
                 var binding = internalLinkage ? ArmObjectSymbolBinding.Local : ArmObjectSymbolBinding.Global;
                 if (strongDefinition is null)
                 {
@@ -434,7 +454,7 @@ public sealed class ArmCodeGenerator
     private int EmitInitializerList(DataSectionBuilder section, QualifiedType type, GimpleInitializerList list, int availableSize)
     {
         var start = section.ByteLength;
-        if (type.Type is ArrayType array)
+        if (!list.IsByteImage && type.Type is ArrayType array)
         {
             var elementType = array.ElementType;
             var elementSize = Math.Max(1, _target.SizeOf(elementType));
@@ -661,13 +681,90 @@ public sealed class ArmCodeGenerator
         var context = new FunctionEmissionContext(this, function, allocation, label, blockLabels, jumpOnlyBlocks);
         var startOffset = _text.ByteLength;
         _text.DefineLabel(label);
+        BeginUnwindFunction(isOutermost: false, function.Symbol.Personality);
         context.EmitPrologue();
         context.EmitBlocks();
         if (!_text.EndsWithoutFallthrough)
             context.EmitTrap();
+        EndUnwindFunction();
         var size = _text.ByteLength - startOffset;
         var binding = _fileScopeLinkage.IsInternal(function.Symbol) ? ArmObjectSymbolBinding.Local : ArmObjectSymbolBinding.Global;
         _symbols.Add(new ArmObjectSymbol(label, TextSectionName, startOffset, size, binding, ArmObjectSymbolKind.Function));
+    }
+
+    private ArmDataSection CreateUnwindSection(UnwindSection section)
+    {
+        var builder = new DataSectionBuilder(section.Name, ArmObjectSectionKind.Rodata);
+        builder.Align(4);
+        foreach (UnwindReference reference in section.References)
+        {
+            if (reference.Kind == UnwindReferenceKind.Distance)
+            {
+                section.SetWord(reference.Offset, _text.GetOffset(reference.Label) + reference.Addend - _text.GetOffset(reference.Origin!));
+                continue;
+            }
+
+            builder.AddRelocation(reference.Offset, reference.Label, reference.Addend, ArmObjectRelocationKind.PcRelative32);
+            _text.Reference(reference.Label);
+        }
+
+        builder.EmitBytes([.. section.Bytes], section.Length);
+        if (section.Label is not null)
+            builder.DefineSymbol(section.Label, 0, 0, ArmObjectSymbolBinding.Local, _symbols);
+        return builder.ToSection();
+    }
+
+    // The numbers of the vector registers continue in the tables of 64-bit ARM, those of 32-bit ARM start much higher
+    private int UnwindRegisterNumber(MachineRegister register)
+    {
+        int firstVector = _machineTarget.Is64Bit ? 64 : 256;
+        return register switch
+        {
+            >= MachineRegister.V0 => firstVector + (register - MachineRegister.V0),
+            >= MachineRegister.F0 => firstVector + (register - MachineRegister.F0),
+            _ => register - MachineRegister.X0,
+        };
+    }
+
+    private string GetFunctionLabel(string name)
+    {
+        if (_functionLabelsByName.TryGetValue(name, out string? label))
+            return label;
+        AddExternalSymbol(name, ArmObjectSymbolKind.Function);
+        return CreateExternalLabel(name);
+    }
+
+    // A library function that yields to one of the program keeps its code, so its name may lie elsewhere
+    private void BeginUnwindFunction(bool isOutermost, string? personality = null)
+    {
+        if (_unwindTables is null)
+            return;
+        _unwindFunction = _unwindTables.AddFunction(_text.ByteLength, personality);
+        _unwindFunction.IsOutermost = isOutermost;
+        _text.DefineLabel(_unwindFunction.Label);
+    }
+
+    private void EndUnwindFunction()
+    {
+        if (_unwindFunction is null)
+            return;
+        _text.DefineLabel(_unwindFunction.EndLabel);
+        _unwindFunction = null;
+    }
+
+    private void RecordUnwindCall(LirInstruction call, string? landingPad)
+    {
+        if (_unwindFunction is null)
+            return;
+        if (call.Target is null && !call.TerminatesUnwind)
+        {
+            _unwindFunction.AddPlainCall();
+            return;
+        }
+
+        string label = CreateLocalLabel("unwind_return");
+        _text.DefineLabel(label);
+        _unwindFunction.AddSite(label, landingPad, call.Target?.Instructions[0]);
     }
 
     private string CreateUniqueGlobalLabel(string name)
@@ -960,6 +1057,7 @@ public sealed class ArmCodeGenerator
         private readonly int _totalFrameSize;
         private readonly string _epilogueLabel;
         private bool _epilogueReferenced;
+        private bool _epilogueEmitted;
         private readonly IntegerRepresentationFact[] _integerRepresentationFacts = new IntegerRepresentationFact[32];
         private int _currentInstructionPosition;
         private LirBlock? _fallthroughBlock;
@@ -1091,15 +1189,23 @@ public sealed class ArmCodeGenerator
                 saved.ToImmutable()));
         }
 
+        private void RecordUnwindStep(UnwindStepKind kind, MachineRegister register, int value = 0)
+            => _owner._unwindFunction?.AddStep(kind, _owner._text.ByteLength, register, value);
+
         public void EmitPrologue()
         {
             RecordUnwindInfo();
             AdjustStack(-_totalFrameSize);
+            if (_totalFrameSize != 0)
+                RecordUnwindStep(UnwindStepKind.Allocate, MachineRegister.Invalid, _totalFrameSize);
             if (_allocation.Frame.HasDynamicStack)
             {
-                var frameBase = ToArmRegister(TargetRegisterInfo.FrameBaseRegister(_owner._target));
+                MachineRegister frameRegister = TargetRegisterInfo.FrameBaseRegister(_owner._target);
+                var frameBase = ToArmRegister(frameRegister);
                 EmitMemoryStore(frameBase, StackPointerArm, _allocation.Frame.FrameBaseSaveOffset, _owner._target.PointerSize);
+                RecordUnwindStep(UnwindStepKind.Save, frameRegister, _allocation.Frame.FrameBaseSaveOffset);
                 MoveStackPointer(frameBase, StackPointerArm);
+                RecordUnwindStep(UnwindStepKind.SetFrame, frameRegister);
             }
             SaveIncomingHiddenReturnBuffer();
             SaveIncomingVarArgs();
@@ -1110,6 +1216,10 @@ public sealed class ArmCodeGenerator
                 StoreRegister(Scratch1, _scratchSaveOffset + 4, 4);
                 StoreRegister(Scratch2, _scratchSaveOffset + 8, 4);
                 StoreRegister(Scratch3, _scratchSaveOffset + 12, 4);
+                RecordUnwindStep(UnwindStepKind.Save, Scratch0, _scratchSaveOffset);
+                RecordUnwindStep(UnwindStepKind.Save, Scratch1, _scratchSaveOffset + 4);
+                RecordUnwindStep(UnwindStepKind.Save, Scratch2, _scratchSaveOffset + 8);
+                RecordUnwindStep(UnwindStepKind.Save, Scratch3, _scratchSaveOffset + 12);
             }
         }
 
@@ -1230,8 +1340,7 @@ public sealed class ArmCodeGenerator
                 }
             }
             _fallthroughBlock = null;
-            if (_function.ColdBlockStart >= _function.Blocks.Length)
-                EmitSharedEpilogue();
+            EmitSharedEpilogue();
         }
 
         public void EmitTrap()
@@ -1292,6 +1401,9 @@ public sealed class ArmCodeGenerator
                 case LirInstructionKind.Binary:
                     EmitBinary(instruction);
                     break;
+                case LirInstructionKind.MultiplyAdd:
+                    EmitMultiplyAdd(instruction);
+                    break;
                 case LirInstructionKind.AddressOf:
                     EmitAddressOf(instruction);
                     break;
@@ -1300,6 +1412,9 @@ public sealed class ArmCodeGenerator
                     break;
                 case LirInstructionKind.Store:
                     EmitStore(instruction);
+                    break;
+                case LirInstructionKind.Atomic:
+                    EmitAtomic(instruction);
                     break;
                 case LirInstructionKind.ZeroMemory:
                     EmitZeroMemory(instruction);
@@ -1369,6 +1484,9 @@ public sealed class ArmCodeGenerator
                     EmitReturnBuffer(instruction);
                     break;
                 case LirInstructionKind.Unreachable:
+                    break;
+                case LirInstructionKind.LandingPad:
+                    EmitLandingPad(instruction);
                     break;
                 default:
                     throw Unsupported(instruction, "Unsupported LIR instruction kind.");
@@ -2113,6 +2231,24 @@ public sealed class ArmCodeGenerator
                     int width = instruction.TreeCode is GimpleTreeCode.BitAndExpr or GimpleTreeCode.BitIorExpr or GimpleTreeCode.BitXorExpr ? 1 : size;
                     Emit(ArmInstruction.Ternary(opcode, Packed(dst, width), Packed(left, width), Packed(right, width)));
                     break;
+                case VectorOperation.MultiplyAdd:
+                    var multiplicand = LoadOperand(instruction.Operands[0], FpScratch0);
+                    var multiplier = LoadOperand(instruction.Operands[1], FpScratch1);
+                    var addend = LoadOperand(instruction.Operands[2], FpScratch2);
+                    MachineRegister sum = dst != addend && (dst == multiplicand || dst == multiplier) ? FpScratch2 : dst;
+                    if (instruction.TreeCode is GimpleTreeCode.FmsExpr or GimpleTreeCode.FnmsExpr)
+                    {
+                        // The addend is negated in place, so a factor in the same register would change with it
+                        if (sum == multiplicand || sum == multiplier)
+                            sum = FpScratch2;
+                        Emit(ArmInstruction.Binary(ArmInstrKind.Fneg, Packed(sum), Packed(addend)));
+                    }
+                    else
+                        MoveRegister(sum, addend, 16);
+                    Emit(ArmInstruction.Ternary(instruction.TreeCode is GimpleTreeCode.FnmaExpr or GimpleTreeCode.FnmsExpr ? ArmInstrKind.Fmls : ArmInstrKind.Fmla,
+                        Packed(sum), Packed(multiplicand), Packed(multiplier)));
+                    MoveRegister(dst, sum, 16);
+                    break;
                 case VectorOperation.Unary:
                     var source = LoadOperand(instruction.Operands[0], FpScratch0);
                     int element = instruction.TreeCode == GimpleTreeCode.BitNotExpr ? 1 : size;
@@ -2785,6 +2921,28 @@ public sealed class ArmCodeGenerator
             StoreWritableRegisterIfSpilled(instruction.Result!, floatingDestination);
         }
 
+        private void EmitMultiplyAdd(LirInstruction instruction)
+        {
+            LirVirtualRegister result = instruction.Result!;
+            int size = RegisterSize(result.Type);
+            MachineRegister left = LoadOperand(instruction.Operands[0], FpScratch0);
+            MachineRegister right = LoadOperand(instruction.Operands[1], FpScratch1);
+            MachineRegister addend = LoadOperand(instruction.Operands[2], FpScratch2);
+            MachineRegister destination = GetWritableRegister(result, FpScratch0);
+            // fmsub negates the product, and the names of the other two negate the whole of a * b + c and c - a * b
+            ArmInstrKind opcode = instruction.TreeCode switch
+            {
+                GimpleTreeCode.FmaExpr => ArmInstrKind.Fmadd,
+                GimpleTreeCode.FmsExpr => ArmInstrKind.Fnmsub,
+                GimpleTreeCode.FnmaExpr => ArmInstrKind.Fmsub,
+                GimpleTreeCode.FnmsExpr => ArmInstrKind.Fnmadd,
+                _ => throw Unsupported(instruction, "Unsupported multiply-add"),
+            };
+            Emit(ArmInstruction.Quaternary(opcode, Reg(ToArmRegister(destination), size), Reg(ToArmRegister(left), size),
+                Reg(ToArmRegister(right), size), Reg(ToArmRegister(addend), size)));
+            StoreWritableRegisterIfSpilled(result, destination);
+        }
+
         private static ArmCondition SelectFloatingCondition(string op)
             => op switch
             {
@@ -3044,6 +3202,129 @@ public sealed class ArmCodeGenerator
             StoreWritableRegisterIfSpilled(instruction.Result, destination);
         }
 
+        private void EmitAtomic(LirInstruction instruction)
+        {
+            LirAtomic atomic = instruction.Atomic;
+            bool is64Bit = _owner._machineTarget.Is64Bit;
+            if (atomic.Operation == AtomicOperation.ThreadFence)
+            {
+                EmitFence(atomic.Order);
+                return;
+            }
+            // Before version 8 no access orders others by itself
+            if (!is64Bit && atomic.Operation == AtomicOperation.Load)
+            {
+                EmitLoad(instruction);
+                EmitFence(atomic.Order);
+                return;
+            }
+            if (!is64Bit && atomic.IsRelease)
+                EmitFence(atomic.Order);
+            if (!is64Bit && atomic.Operation == AtomicOperation.Store)
+            {
+                EmitStore(instruction);
+                if (atomic.IsAcquire)
+                    EmitFence(atomic.Order);
+                return;
+            }
+
+            LirAddress address = instruction.Address ?? throw Unsupported(instruction, "Atomic instruction expects an address.");
+            QualifiedType type = address.ElementType;
+            int size = SizeOf(type);
+            int width = Math.Max(size, 4);
+            AddressParts parts = BuildAddress(address, Scratch0, Scratch1);
+            MachineRegister pointer = parts.BaseRegister;
+            if (parts.Offset != 0)
+            {
+                pointer = Scratch0;
+                AddImmediate(pointer, parts.BaseRegister, parts.Offset);
+            }
+
+            ArmOperand memory = Mem(ToArmRegister(pointer), 0, size);
+            if (atomic.Operation == AtomicOperation.Store)
+            {
+                Emit(ArmInstruction.Binary(SelectSize(size, ArmInstrKind.Stlrb, ArmInstrKind.Stlrh, ArmInstrKind.Stlr),
+                    Reg(ToArm(LoadOperandAs(instruction.Operands[0], type, Scratch1, instruction)), width), memory));
+                return;
+            }
+
+            MachineRegister result = instruction.Result is null ? Scratch2 : GetWritableRegister(instruction.Result, Scratch2);
+            if (atomic.Operation == AtomicOperation.Load)
+            {
+                Emit(ArmInstruction.Binary(SelectSize(size, ArmInstrKind.Ldarb, ArmInstrKind.Ldarh, ArmInstrKind.Ldar), Reg(ToArm(result), width), memory));
+            }
+            else
+            {
+                MachineRegister value = LoadOperandAs(instruction.Operands[^1], type, Scratch1, instruction);
+                bool isCompareExchange = atomic.Operation == AtomicOperation.CompareExchange;
+                MachineRegister expected = isCompareExchange ? LoadOperandAtWidth(instruction.Operands[0], Scratch3, width) : MachineRegister.Invalid;
+                string retry = _owner.CreateLocalLabel(_functionLabel + "_atomic");
+                string done = _owner.CreateLocalLabel(_functionLabel + "_atomic_done");
+                _owner._text.DefineLabel(retry);
+                ArmInstrKind load = is64Bit
+                    ? SelectSize(size, ArmInstrKind.Ldaxrb, ArmInstrKind.Ldaxrh, ArmInstrKind.Ldaxr)
+                    : SelectSize(size, ArmInstrKind.Ldrexb, ArmInstrKind.Ldrexh, ArmInstrKind.Ldrex);
+                Emit(ArmInstruction.Binary(load, Reg(ToArm(result), width), memory));
+                MachineRegister stored = value;
+                if (isCompareExchange)
+                {
+                    Emit(ArmInstruction.Binary(ArmInstrKind.Cmp, Reg(ToArm(result), width), Reg(ToArm(expected), width)));
+                    EmitConditionalJump(ArmCondition.Ne, done);
+                }
+                else if (atomic.Operation != AtomicOperation.Exchange)
+                {
+                    stored = Scratch3;
+                    ArmInstrKind opcode = atomic.Operation switch
+                    {
+                        AtomicOperation.And => ArmInstrKind.And,
+                        AtomicOperation.Or => ArmInstrKind.Orr,
+                        AtomicOperation.Xor => ArmInstrKind.Eor,
+                        _ => ArmInstrKind.Add,
+                    };
+                    Emit(ArmInstruction.Ternary(opcode, Reg(ToArm(stored), width), Reg(ToArm(result), width), Reg(ToArm(value), width)));
+                }
+                ArmInstrKind store = is64Bit
+                    ? SelectSize(size, ArmInstrKind.Stlxrb, ArmInstrKind.Stlxrh, ArmInstrKind.Stlxr)
+                    : SelectSize(size, ArmInstrKind.Strexb, ArmInstrKind.Strexh, ArmInstrKind.Strex);
+                Emit(ArmInstruction.Ternary(store, Reg(ToArm(Scratch4), 4), Reg(ToArm(stored), width), memory));
+                if (is64Bit)
+                {
+                    EmitZeroTestJump(Scratch4, 4, nonZero: true, retry);
+                }
+                else
+                {
+                    Emit(ArmInstruction.Binary(ArmInstrKind.Cmp, Reg(ToArm(Scratch4), 4), ArmOperand.ImmediateOperand(0)));
+                    EmitConditionalJump(ArmCondition.Ne, retry);
+                }
+                _owner._text.DefineLabel(done);
+                if (!is64Bit && atomic.IsAcquire)
+                    EmitFence(atomic.Order);
+                InvalidateIntegerRepresentation(Scratch3);
+                InvalidateIntegerRepresentation(Scratch4);
+            }
+
+            SetIntegerRepresentation(result, IntegerRepresentationFact.ZeroExtended(size * 8));
+            if (instruction.Result is null)
+                return;
+            NormalizeIntegerRegister(result, type);
+            StoreWritableRegisterIfSpilled(instruction.Result, result);
+        }
+
+        private void EmitFence(MemoryOrder order)
+        {
+            const int InnerShareableLoad = 9, InnerShareable = 11;
+            bool isLoad = _owner._machineTarget.Is64Bit && order is MemoryOrder.Acquire or MemoryOrder.Consume;
+            Emit(ArmInstruction.Unary(ArmInstrKind.Dmb, ArmOperand.ImmediateOperand(isLoad ? InnerShareableLoad : InnerShareable)));
+        }
+
+        private static ArmInstrKind SelectSize(int size, ArmInstrKind whenByte, ArmInstrKind whenHalf, ArmInstrKind otherwise)
+            => size switch
+            {
+                1 => whenByte,
+                2 => whenHalf,
+                _ => otherwise,
+            };
+
         private void EmitStore(LirInstruction instruction)
         {
             if (instruction.Address is null || instruction.Operands.Length == 0)
@@ -3142,6 +3423,7 @@ public sealed class ArmCodeGenerator
                     Emit(ArmInstruction.Unary(_owner._machineTarget.Is64Bit ? ArmInstrKind.Blr : ArmInstrKind.Blx, Reg(ToArm(target), _owner._target.PointerSize)));
                 }
 
+                _owner.RecordUnwindCall(instruction, instruction.Target is null ? null : LabelOf(instruction.Target));
                 ClearCallerClobberedIntegerRepresentationFacts();
             }
             finally
@@ -3477,6 +3759,25 @@ public sealed class ArmCodeGenerator
             MachineRegister stackSource = MaterializeOperandStorageAddress(operand, Scratch1, instruction);
             MaterializeOutgoingArgumentAddress(instruction, Scratch0, placement.Locations[0]);
             CopyMemory(Scratch0, stackSource, value.Size);
+        }
+
+        // No value lives in a caller-saved register across an unwind, so any of them can hold the selector while the exception moves into its register
+        private void EmitLandingPad(LirInstruction instruction)
+        {
+            MachineRegister selector = CAbi.LandingPadSelectorRegister(_owner._target);
+            if (instruction.Result is not null && GetWritableRegister(instruction.Result, Scratch0) == selector)
+            {
+                MoveRegister(Scratch0, selector, 4);
+                selector = Scratch0;
+            }
+
+            EmitCallResult(instruction);
+            if (instruction.ParallelCopies is [LirParallelCopy copy])
+            {
+                MachineRegister destination = GetWritableRegister(copy.Destination, selector);
+                MoveRegister(destination, selector, 4);
+                StoreWritableRegisterIfSpilled(copy.Destination, destination);
+            }
         }
 
         private void EmitCallResult(LirInstruction instruction)
@@ -3871,22 +4172,24 @@ public sealed class ArmCodeGenerator
 
         private void LeaveFunction()
         {
-            if (_fallthroughBlock is not null && _totalFrameSize == 0)
+            bool isEpilogueNext = _fallthroughBlock is null && !_epilogueEmitted;
+            if (!isEpilogueNext && _totalFrameSize == 0)
             {
                 EmitReturnInstruction();
                 return;
             }
 
             _epilogueReferenced = true;
-            if (_fallthroughBlock is not null)
+            if (!isEpilogueNext)
                 EmitJump(_epilogueLabel);
         }
 
         public void EmitSharedEpilogue()
         {
-            if (!_epilogueReferenced)
+            if (!_epilogueReferenced || _epilogueEmitted)
                 return;
 
+            _epilogueEmitted = true;
             ClearIntegerRepresentationFacts();
             _owner._text.DefineLabel(_epilogueLabel);
             EmitEpilogue();
@@ -3949,6 +4252,11 @@ public sealed class ArmCodeGenerator
                 else
                     LoadArmRegister(register, offset, size);
             }
+
+            if (!store)
+                return;
+            foreach ((ArmRegister register, int offset, _) in saves)
+                RecordUnwindStep(UnwindStepKind.Save, FromArm(register), offset);
         }
 
         private void EmitParallelCopy(LirInstruction instruction)
@@ -5855,6 +6163,8 @@ public sealed class ArmCodeGenerator
 
         private MachineRegister FromArm(ArmRegister register)
         {
+            if (ArmRegisters.IsVector(register))
+                return (_owner._machineTarget.Is64Bit ? MachineRegister.V0 : MachineRegister.F0) + (register - ArmRegister.V0);
             if (_owner._machineTarget.Is64Bit)
             {
                 if (register == ArmRegister.Sp)
@@ -5906,6 +6216,9 @@ public sealed class ArmCodeGenerator
         {
             Name = name;
         }
+
+        /// <summary>Gives the place of a label in the finished code</summary>
+        public int GetOffset(string label) => _labels[label];
 
         public void DefineLabel(string label)
         {

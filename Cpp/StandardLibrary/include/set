@@ -1,0 +1,44 @@
+#pragma once
+
+#include <__tree>
+
+namespace std
+{
+template<class T, class Less = less<T>, class Allocator = allocator<T>>
+class set : public __tree<T, T, __identity_key, Less, Allocator, false>
+{
+    using Tree = __tree<T, T, __identity_key, Less, Allocator, false>;
+
+public:
+    using value_compare = Less;
+
+    set() = default;
+    using Tree::Tree;
+    using Tree::operator=;
+
+    value_compare value_comp() const { return this->key_comp(); }
+};
+
+template<class T, class Less = less<T>, class Allocator = allocator<T>>
+class multiset : public __tree<T, T, __identity_key, Less, Allocator, true>
+{
+    using Tree = __tree<T, T, __identity_key, Less, Allocator, true>;
+
+public:
+    using value_compare = Less;
+
+    multiset() = default;
+    using Tree::Tree;
+    using Tree::operator=;
+
+    value_compare value_comp() const { return this->key_comp(); }
+};
+
+template<class It, class L = less<__value_of<It>>, class A = allocator<__value_of<It>>> requires __input_iterator<It> set(It, It, L = L(), A = A()) -> set<__value_of<It>, L, A>;
+template<class T, class L = less<T>, class A = allocator<T>> set(initializer_list<T>, L = L(), A = A()) -> set<T, L, A>;
+template<class It, class L = less<__value_of<It>>, class A = allocator<__value_of<It>>> requires __input_iterator<It> multiset(It, It, L = L(), A = A()) -> multiset<__value_of<It>, L, A>;
+template<class T, class L = less<T>, class A = allocator<T>> multiset(initializer_list<T>, L = L(), A = A()) -> multiset<T, L, A>;
+
+template<class T, class L, class A> void swap(set<T, L, A>& left, set<T, L, A>& right) noexcept { left.swap(right); }
+template<class T, class L, class A> void swap(multiset<T, L, A>& left, multiset<T, L, A>& right) noexcept { left.swap(right); }
+}

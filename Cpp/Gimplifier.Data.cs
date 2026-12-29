@@ -18,6 +18,9 @@ internal sealed partial class Gimplifier
     private readonly HashSet<VariableSymbol> _unfinishedGlobals = [];
     private readonly Dictionary<(string Text, TypeSymbol Type), C.VariableSymbol> _strings = [];
     private readonly Dictionary<BoundTemporary, C.GimplePlace> _staticTemporaries = [];
+
+    // A function lowered in several variants has its static variables only once
+    private readonly Dictionary<VariableSymbol, C.VariableSymbol> _guards = [];
     private readonly Dictionary<TypeSymbol, C.FunctionSymbol> _destructorHelpers = [];
     private readonly List<BoundVariableDeclaration> _dynamicVariables = [];
 
@@ -152,7 +155,7 @@ internal sealed partial class Gimplifier
     private C.GimpleInitializer? GetStaticInitializer(BoundVariableDeclaration declaration)
         => declaration.Initializer is BoundExpression value
             ? GetStaticInitializer(declaration.Variable.Type, value)
-            : CreateZeroInitializer(Translate(declaration.Variable.Type));
+            : CreateZeroInitializer(declaration.Variable.Type.Type, Translate(declaration.Variable.Type));
 
     private C.GimpleInitializer CreateZeroInitializer(C.QualifiedType type)
         => C.GimpleTypes.IsAggregate(type) ? new C.GimpleInitializerList(null, type, []) : new C.GimpleExpressionInitializer(null, type, CreateZero(type));
@@ -169,7 +172,7 @@ internal sealed partial class Gimplifier
                 return GetStaticInitializer(type, initializer.Value!);
 
             case BoundZeroInitialization:
-                return CreateZeroInitializer(target);
+                return CreateZeroInitializer(type.Type, target);
 
             case BoundStringLiteral text:
                 return CreateString(text.Value, ((ArrayTypeSymbol)type.Type).ElementType.Unqualified, target);
@@ -180,6 +183,8 @@ internal sealed partial class Gimplifier
 
         if (IsAggregate(type.Type))
             return null;
+        if (type.Type is MemberPointerTypeSymbol pointer)
+            return GetStaticMemberPointer(pointer, value);
         if (value.ConstantValue is ConstantValue constant)
             return new C.GimpleExpressionInitializer(null, target, CreateConstant(constant, target));
         return type.Type is PointerTypeSymbol && EvaluatePointer(value) is StaticAddress address ? CreateAddress(address, target) : null;
@@ -236,7 +241,7 @@ internal sealed partial class Gimplifier
             if (!values.TryGetValue(member, out BoundAggregateElement element))
             {
                 if (!@class.IsUnion)
-                    items.Add(new C.GimpleInitializerListItem(null, default, CreateZeroInitializer(field.Type), -1));
+                    items.Add(new C.GimpleInitializerListItem(null, default, CreateZeroInitializer(member is FieldSymbol missing ? missing.Type.Type : (TypeSymbol)member, field.Type), -1));
                 continue;
             }
 
@@ -247,8 +252,8 @@ internal sealed partial class Gimplifier
             items.Add(new C.GimpleInitializerListItem(null, default, value, @class.IsUnion ? field.Ordinal : -1));
         }
 
-        // What an empty base takes to initialize is lost here, so it has to be nothing
-        if (aggregate.Elements.Any(static element => element.Member is ClassSymbol @class && @class.IsEmpty && element.Value is not (BoundZeroInitialization or BoundAggregate)))
+        // What an empty part takes to initialize is lost here, so it has to be nothing
+        if (aggregate.Elements.Any(static element => IsWithoutStorage(element.Member) && element.Value is not (BoundZeroInitialization or BoundAggregate)))
             return null;
         return new C.GimpleInitializerList(null, type, items.ToImmutable());
     }
@@ -256,16 +261,24 @@ internal sealed partial class Gimplifier
     private C.GimpleInitializerList? GetByteImage(C.QualifiedType type, BoundAggregate aggregate)
     {
         byte[] image = new byte[_target.SizeOf(type)];
-        return TryWrite(image, 0, type, aggregate)
-            ? new C.GimpleInitializerList(null, type, [.. image.Select(unit => new C.GimpleInitializerListItem(null, default, new C.GimpleExpressionInitializer(null, ByteType, CreateInteger(unit, ByteType)), -1))], isByteImage: true)
-            : null;
+        return TryWrite(image, 0, type, aggregate) ? CreateByteImage(type, image) : null;
     }
+
+    private C.GimpleInitializerList CreateByteImage(C.QualifiedType type, byte[] image)
+        => new(null, type, [.. image.Select(unit => new C.GimpleInitializerListItem(null, default, new C.GimpleExpressionInitializer(null, ByteType, CreateInteger(unit, ByteType)), -1))], isByteImage: true);
 
     private bool TryWrite(byte[] image, long offset, C.QualifiedType type, BoundExpression value)
     {
         switch (value)
         {
             case BoundZeroInitialization:
+                WriteNullMembers(image, offset, value.Type.Type, isComplete: true);
+                return true;
+
+            case BoundMemberPointer pointer:
+                if (pointer.Member is not FieldSymbol data)
+                    return false;
+                Write(image, offset, GetMemberOffset(pointer, data), 0, _target.PointerSize * 8, _target.PointerSize);
                 return true;
 
             case BoundDefaultMemberInitializer initializer:
@@ -300,7 +313,7 @@ internal sealed partial class Gimplifier
                 C.TagSymbol tag = ((C.TagType)type.Type).Symbol;
                 foreach (BoundAggregateElement item in aggregate.Elements)
                 {
-                    if (item.Member is ClassSymbol @class && @class.IsEmpty)
+                    if (IsWithoutStorage(item.Member))
                     {
                         if (item.Value is BoundZeroInitialization or BoundAggregate)
                             continue;
@@ -329,6 +342,12 @@ internal sealed partial class Gimplifier
 
         if (value.ConstantValue is not ConstantValue constant || IsAggregate(value.Type.Type))
             return false;
+
+        if (value.Type.Type is MemberPointerTypeSymbol)
+        {
+            WriteNullMembers(image, offset, value.Type.Type, isComplete: true);
+            return true;
+        }
 
         int width = _target.SizeOf(type);
         Int128 bits = !C.GimpleTypes.IsFloating(type)
@@ -365,6 +384,9 @@ internal sealed partial class Gimplifier
 
             case BoundStringLiteral text:
                 return new StaticAddress(GetStringLiteral(text), 0);
+
+            case BoundTypeInfo info when info.Operand is null:
+                return new StaticAddress(GetTypeInfo(info.OperandType), 0);
 
             case BoundFieldAccess access when !access.Field.Type.Type.IsReference && !access.Field.IsBitField:
                 return Move(EvaluatePlace(access.Receiver), ((ClassSymbol)access.Receiver.Type.Type).Layout!.GetPlacement(access.Field).ByteOffset);
@@ -426,12 +448,14 @@ internal sealed partial class Gimplifier
         }
     }
 
-    private static StaticAddress? Move(StaticAddress? address, long offset) => address is StaticAddress known ? known with { Offset = checked(known.Offset + offset) } : null;
+    private static StaticAddress? Move(StaticAddress? address, long? distance) => address is StaticAddress known && distance is long offset ? known with { Offset = checked(known.Offset + offset) } : null;
 
-    private static long GetConversionOffset(ConversionKind kind, TypeSymbol from, TypeSymbol to)
+    private static long? GetConversionOffset(ConversionKind kind, TypeSymbol from, TypeSymbol to)
     {
         var derived = (ClassSymbol)(kind == ConversionKind.DerivedToBase ? from : to);
-        long offset = GetBaseOffset(derived, FindBasePath(derived, (ClassSymbol)(kind == ConversionKind.DerivedToBase ? to : from)));
+        (ClassSymbol? virtualBase, long offset) = FindBase(derived, (ClassSymbol)(kind == ConversionKind.DerivedToBase ? to : from));
+        if (virtualBase is not null)
+            return null;
         return kind == ConversionKind.DerivedToBase ? offset : -offset;
     }
 
@@ -455,7 +479,7 @@ internal sealed partial class Gimplifier
 
                 // Every unit that sees an inline variable tries to initialize it
                 if (variable.IsInline && !IsInternal(variable))
-                    LowerGuarded(CreateGuard(variable), isThreadSafe: false, () => InitializeGlobal(declaration));
+                    LowerGuarded(GetGuard(variable), isThreadSafe: false, () => InitializeGlobal(declaration));
                 else
                     InitializeGlobal(declaration);
             }
@@ -471,11 +495,15 @@ internal sealed partial class Gimplifier
         RegisterDestructor(global.Place, variable.Type.Type);
     }
 
-    private C.VariableSymbol CreateGuard(VariableSymbol variable)
+    private C.VariableSymbol GetGuard(VariableSymbol variable)
     {
+        if (_guards.TryGetValue(variable, out C.VariableSymbol? guard))
+            return guard;
+
         bool isInternal = IsInternal(variable);
-        var guard = new C.VariableSymbol(_mangler.GetName("GV", variable), _types.Builtin(C.BuiltinTypeKind.LongLong), isInternal ? C.StorageClass.Static : C.StorageClass.None, null) { IsMergeable = !isInternal };
+        guard = new C.VariableSymbol(_mangler.GetName("GV", variable), _types.Builtin(C.BuiltinTypeKind.LongLong), isInternal ? C.StorageClass.Static : C.StorageClass.None, null) { IsMergeable = !isInternal };
         guard.MarkAddressTaken();
+        _guards.Add(variable, guard);
         AddGlobal(guard, CreateZeroInitializer(guard.Type));
         return guard;
     }
@@ -485,26 +513,36 @@ internal sealed partial class Gimplifier
     {
         C.GimpleLabel start = CreateLabel("initialize"), end = CreateLabel("initialized");
         C.GimpleValue address = AddressOf(CreateSymbolValue(guard), PointerTo(guard.Type));
-        C.QualifiedType flagType = isThreadSafe ? new C.QualifiedType(ByteType.Type, C.TypeQualifiers.Atomic) : ByteType;
-        C.GimplePlace flag = Dereference(address, flagType);
-        C.GimpleTemporaryValue state = CreateTemporary(ByteType);
-        Emit(C.GimpleAssignStatement.Single(state, flag));
+        C.GimpleValue state;
+        if (isThreadSafe)
+        {
+            state = _atomics.Load(Convert(address, C.AtomicEmitter.GetAddressType(ByteType)), ByteType, C.MemoryOrder.Acquire);
+        }
+        else
+        {
+            C.GimpleTemporaryValue flag = CreateTemporary(ByteType);
+            Emit(C.GimpleAssignStatement.Single(flag, Dereference(address, ByteType)));
+            state = flag;
+        }
         Emit(new C.GimpleCondStatement(C.GimpleTreeCode.EqExpr, state, CreateZero(ByteType), start, end));
         StartBlock(start);
         if (!isThreadSafe)
         {
-            Store(flag, CreateInteger(1, ByteType));
+            Store(Dereference(address, ByteType), CreateInteger(1, ByteType));
             initialize();
             StartBlock(end);
             return;
         }
 
         C.GimpleLabel acquired = CreateLabel("guard_acquired");
-        C.GimpleValue isFirst = EmitCall(GetRuntimeFunction("__cxa_guard_acquire", IntType, PointerTo(guard.Type)), address)!;
+        C.GimpleValue isFirst = EmitRuntimeCall(GetRuntimeFunction("__cxa_guard_acquire", IntType, PointerTo(guard.Type)), address)!;
         Emit(new C.GimpleCondStatement(C.GimpleTreeCode.NeExpr, isFirst, CreateZero(IntType), acquired, end));
         StartBlock(acquired);
+        var abort = new Cleanup(CleanupKind.Exception, () => EmitRuntimeCall(GetRuntimeFunction("__cxa_guard_abort", VoidType, PointerTo(guard.Type)), address));
+        _state.Cleanups.Add(abort);
         initialize();
-        EmitCall(GetRuntimeFunction("__cxa_guard_release", VoidType, PointerTo(guard.Type)), address);
+        _state.Cleanups.Remove(abort);
+        EmitRuntimeCall(GetRuntimeFunction("__cxa_guard_release", VoidType, PointerTo(guard.Type)), address);
         StartBlock(end);
     }
 
@@ -521,7 +559,7 @@ internal sealed partial class Gimplifier
 
         if (variable.IsThreadLocal)
             throw new LoweringException($"The initialization of the thread-local variable '{variable}' at run time is not supported yet.", declaration.Syntax);
-        LowerGuarded(CreateGuard(variable), isThreadSafe: true, () => InitializeGlobal(declaration));
+        LowerGuarded(GetGuard(variable), isThreadSafe: true, () => InitializeGlobal(declaration));
     }
 
     private C.GimplePlace LowerStaticTemporary(BoundTemporary temporary, VariableSymbol variable)
@@ -545,7 +583,7 @@ internal sealed partial class Gimplifier
         symbol.MarkAddressTaken();
         place = CreateSymbolValue(symbol);
         _staticTemporaries.Add(temporary, place);
-        AddGlobal(symbol, initializer ?? CreateZeroInitializer(type));
+        AddGlobal(symbol, initializer ?? CreateZeroInitializer(temporary.Type.Type, type));
         return place;
     }
 
@@ -559,7 +597,7 @@ internal sealed partial class Gimplifier
         C.QualifiedType handlerPointer = PointerTo(new C.QualifiedType(handlerType));
         C.FunctionSymbol register = GetRuntimeFunction("__cxa_atexit", IntType, handlerPointer, VoidPointerType, VoidPointerType);
         C.FunctionSymbol handler = GetDestructorHelper(type, handlerType);
-        EmitCall(register, AddressOf(CreateSymbolValue(handler), handlerPointer), AddressOf(place, VoidPointerType), CreateZero(VoidPointerType));
+        EmitRuntimeCall(register, AddressOf(CreateSymbolValue(handler), handlerPointer), AddressOf(place, VoidPointerType), CreateZero(VoidPointerType));
     }
 
     private C.FunctionSymbol GetDestructorHelper(TypeSymbol type, C.FunctionType handlerType)

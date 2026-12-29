@@ -86,6 +86,11 @@ public enum GimpleTreeCode : ushort
     AddrExpr,
     CondExpr,
     CallExpr,
+    // a * b + c rounded once, then with c, the product or both negated
+    FmaExpr,
+    FmsExpr,
+    FnmaExpr,
+    FnmsExpr,
 
     Count,
 }
@@ -358,6 +363,10 @@ public static class GimpleOperators
         classes[(int)GimpleTreeCode.AddrExpr] = GimpleTreeCodeClass.Expression;
         classes[(int)GimpleTreeCode.CondExpr] = GimpleTreeCodeClass.Expression;
         classes[(int)GimpleTreeCode.CallExpr] = GimpleTreeCodeClass.Expression;
+        classes[(int)GimpleTreeCode.FmaExpr] = GimpleTreeCodeClass.Expression;
+        classes[(int)GimpleTreeCode.FmsExpr] = GimpleTreeCodeClass.Expression;
+        classes[(int)GimpleTreeCode.FnmaExpr] = GimpleTreeCodeClass.Expression;
+        classes[(int)GimpleTreeCode.FnmsExpr] = GimpleTreeCodeClass.Expression;
 
         classes[(int)GimpleTreeCode.NegateExpr] = GimpleTreeCodeClass.Unary;
         classes[(int)GimpleTreeCode.BitNotExpr] = GimpleTreeCodeClass.Unary;
@@ -439,6 +448,10 @@ public static class GimpleOperators
         rhsClasses[(int)GimpleTreeCode.Constructor] = GimpleRhsClass.Single;
         rhsClasses[(int)GimpleTreeCode.ErrorMark] = GimpleRhsClass.Single;
         rhsClasses[(int)GimpleTreeCode.CondExpr] = GimpleRhsClass.Ternary;
+        rhsClasses[(int)GimpleTreeCode.FmaExpr] = GimpleRhsClass.Ternary;
+        rhsClasses[(int)GimpleTreeCode.FmsExpr] = GimpleRhsClass.Ternary;
+        rhsClasses[(int)GimpleTreeCode.FnmaExpr] = GimpleRhsClass.Ternary;
+        rhsClasses[(int)GimpleTreeCode.FnmsExpr] = GimpleRhsClass.Ternary;
         return rhsClasses;
     }
 

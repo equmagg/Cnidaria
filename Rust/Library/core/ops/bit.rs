@@ -103,6 +103,7 @@ macro_rules! shift_impls {
         $(
             impl Shl<$f> for $t {
                 type Output = $t;
+                #[track_caller]
                 fn shl(self, other: $f) -> $t {
                     self << other
                 }
@@ -110,18 +111,21 @@ macro_rules! shift_impls {
 
             impl Shr<$f> for $t {
                 type Output = $t;
+                #[track_caller]
                 fn shr(self, other: $f) -> $t {
                     self >> other
                 }
             }
 
             impl ShlAssign<$f> for $t {
+                #[track_caller]
                 fn shl_assign(&mut self, other: $f) {
                     *self <<= other;
                 }
             }
 
             impl ShrAssign<$f> for $t {
+                #[track_caller]
                 fn shr_assign(&mut self, other: $f) {
                     *self >>= other;
                 }

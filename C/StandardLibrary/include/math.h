@@ -115,6 +115,10 @@ double fdim(double left, double right);
 float fdimf(float left, float right);
 long double fdiml(long double left, long double right);
 
+double fma(double left, double right, double addend);
+float fmaf(float left, float right, float addend);
+long double fmal(long double left, long double right, long double addend);
+
 double pow(double left, double right);
 float powf(float left, float right);
 long double powl(long double left, long double right);

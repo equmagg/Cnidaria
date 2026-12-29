@@ -1,0 +1,37 @@
+#pragma once
+
+#include <stddef.h>
+
+namespace std
+{
+using ::ptrdiff_t;
+using ::size_t;
+
+template<class CharT> struct char_traits;
+template<class T> class allocator;
+
+using streamoff = long long;
+using streamsize = ptrdiff_t;
+using streampos = streamoff;
+
+class ios_base;
+template<class CharT, class Traits = char_traits<CharT>> class basic_ios;
+template<class CharT, class Traits = char_traits<CharT>> class basic_streambuf;
+template<class CharT, class Traits = char_traits<CharT>> class basic_istream;
+template<class CharT, class Traits = char_traits<CharT>> class basic_ostream;
+template<class CharT, class Traits = char_traits<CharT>> class basic_iostream;
+template<class CharT, class Traits = char_traits<CharT>, class Allocator = allocator<CharT>> class basic_stringbuf;
+template<class CharT, class Traits = char_traits<CharT>, class Allocator = allocator<CharT>> class basic_istringstream;
+template<class CharT, class Traits = char_traits<CharT>, class Allocator = allocator<CharT>> class basic_ostringstream;
+template<class CharT, class Traits = char_traits<CharT>, class Allocator = allocator<CharT>> class basic_stringstream;
+
+using ios = basic_ios<char>;
+using streambuf = basic_streambuf<char>;
+using istream = basic_istream<char>;
+using ostream = basic_ostream<char>;
+using iostream = basic_iostream<char>;
+using stringbuf = basic_stringbuf<char>;
+using istringstream = basic_istringstream<char>;
+using ostringstream = basic_ostringstream<char>;
+using stringstream = basic_stringstream<char>;
+}

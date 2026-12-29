@@ -1,0 +1,118 @@
+#pragma once
+
+#include <streambuf>
+
+namespace std
+{
+/// <summary>Keeps the state of a stream behind a pointer, so that the two halves of a stream for input and output can share it</summary>
+template<class CharT, class Traits>
+class basic_ios : public ios_base
+{
+    struct State : __ios_state
+    {
+        basic_streambuf<CharT, Traits>* buffer;
+        basic_ostream<CharT, Traits>* tie;
+        CharT fill;
+    };
+
+public:
+    using char_type = CharT;
+    using traits_type = Traits;
+    using int_type = typename Traits::int_type;
+    using pos_type = typename Traits::pos_type;
+    using off_type = typename Traits::off_type;
+
+    explicit basic_ios(basic_streambuf<CharT, Traits>* buffer) : ios_base(&_own) { init(buffer); }
+
+    explicit operator bool() const { return !fail(); }
+    bool operator!() const { return fail(); }
+    iostate rdstate() const { return _state->state; }
+    void clear(iostate state = goodbit)
+    {
+        _state->state = get().buffer == nullptr ? state | badbit : state;
+        if ((_state->state & _state->exceptions) != 0)
+            throw failure("basic_ios::clear");
+    }
+    void setstate(iostate state) { clear(_state->state | state); }
+    iostate exceptions() const { return _state->exceptions; }
+    void exceptions(iostate states)
+    {
+        _state->exceptions = states;
+        clear(_state->state);
+    }
+    bool good() const { return _state->state == goodbit; }
+    bool eof() const { return (_state->state & eofbit) != 0; }
+    bool fail() const { return (_state->state & (failbit | badbit)) != 0; }
+    bool bad() const { return (_state->state & badbit) != 0; }
+
+    basic_ostream<CharT, Traits>* tie() const { return get().tie; }
+    basic_ostream<CharT, Traits>* tie(basic_ostream<CharT, Traits>* stream) { return std::exchange(get().tie, stream); }
+    basic_streambuf<CharT, Traits>* rdbuf() const { return get().buffer; }
+    basic_streambuf<CharT, Traits>* rdbuf(basic_streambuf<CharT, Traits>* buffer)
+    {
+        basic_streambuf<CharT, Traits>* previous = std::exchange(get().buffer, buffer);
+        clear();
+        return previous;
+    }
+    CharT fill() const { return get().fill; }
+    CharT fill(CharT value) { return std::exchange(get().fill, value); }
+    CharT widen(char value) const { return static_cast<CharT>(value); }
+    char narrow(CharT value, char) const { return static_cast<char>(value); }
+
+    basic_ios& copyfmt(const basic_ios& other)
+    {
+        _state->flags = other._state->flags;
+        _state->precision = other._state->precision;
+        _state->width = other._state->width;
+        get().tie = other.get().tie;
+        get().fill = other.get().fill;
+        exceptions(other.exceptions());
+        return *this;
+    }
+
+protected:
+    basic_ios(basic_ios& other, __shared_state) noexcept : ios_base(other._state) {}
+
+    void init(basic_streambuf<CharT, Traits>* buffer)
+    {
+        _own.flags = skipws | dec;
+        _own.exceptions = goodbit;
+        _own.precision = 6;
+        _own.width = 0;
+        _own.buffer = buffer;
+        _own.tie = nullptr;
+        _own.fill = CharT(' ');
+        clear();
+    }
+
+private:
+    State& get() const noexcept { return *static_cast<State*>(_state); }
+
+    State _own;
+};
+
+inline ios_base& boolalpha(ios_base& stream) { stream.setf(ios_base::boolalpha); return stream; }
+inline ios_base& noboolalpha(ios_base& stream) { stream.unsetf(ios_base::boolalpha); return stream; }
+inline ios_base& showbase(ios_base& stream) { stream.setf(ios_base::showbase); return stream; }
+inline ios_base& noshowbase(ios_base& stream) { stream.unsetf(ios_base::showbase); return stream; }
+inline ios_base& showpoint(ios_base& stream) { stream.setf(ios_base::showpoint); return stream; }
+inline ios_base& noshowpoint(ios_base& stream) { stream.unsetf(ios_base::showpoint); return stream; }
+inline ios_base& showpos(ios_base& stream) { stream.setf(ios_base::showpos); return stream; }
+inline ios_base& noshowpos(ios_base& stream) { stream.unsetf(ios_base::showpos); return stream; }
+inline ios_base& skipws(ios_base& stream) { stream.setf(ios_base::skipws); return stream; }
+inline ios_base& noskipws(ios_base& stream) { stream.unsetf(ios_base::skipws); return stream; }
+inline ios_base& uppercase(ios_base& stream) { stream.setf(ios_base::uppercase); return stream; }
+inline ios_base& nouppercase(ios_base& stream) { stream.unsetf(ios_base::uppercase); return stream; }
+inline ios_base& unitbuf(ios_base& stream) { stream.setf(ios_base::unitbuf); return stream; }
+inline ios_base& nounitbuf(ios_base& stream) { stream.unsetf(ios_base::unitbuf); return stream; }
+inline ios_base& left(ios_base& stream) { stream.setf(ios_base::left, ios_base::adjustfield); return stream; }
+inline ios_base& right(ios_base& stream) { stream.setf(ios_base::right, ios_base::adjustfield); return stream; }
+inline ios_base& internal(ios_base& stream) { stream.setf(ios_base::internal, ios_base::adjustfield); return stream; }
+inline ios_base& dec(ios_base& stream) { stream.setf(ios_base::dec, ios_base::basefield); return stream; }
+inline ios_base& hex(ios_base& stream) { stream.setf(ios_base::hex, ios_base::basefield); return stream; }
+inline ios_base& oct(ios_base& stream) { stream.setf(ios_base::oct, ios_base::basefield); return stream; }
+inline ios_base& fixed(ios_base& stream) { stream.setf(ios_base::fixed, ios_base::floatfield); return stream; }
+inline ios_base& scientific(ios_base& stream) { stream.setf(ios_base::scientific, ios_base::floatfield); return stream; }
+inline ios_base& hexfloat(ios_base& stream) { stream.setf(ios_base::floatfield); return stream; }
+inline ios_base& defaultfloat(ios_base& stream) { stream.unsetf(ios_base::floatfield); return stream; }
+}

@@ -222,8 +222,8 @@ public static class Inliner
         var initialAnalysis = analyses.Get(current);
         if (initialAnalysis.HasControlFlowProblems)
             return current;
-        if (initialAnalysis.MarksNoReturn)
-            current = MarkNoReturnCalls(current, analyses, ref siteOrdinal);
+        if (initialAnalysis.RefinesCalls)
+            current = RefineCalls(current, analyses, ref siteOrdinal);
 
         var initialSize = initialAnalysis.EstimatedSize;
         var growth = 0;
@@ -271,7 +271,9 @@ public static class Inliner
             if (selectedSite is null || selectedCallee is null)
                 break;
 
-            current = InlineCallSite(current, selectedCallee, selectedSite.Value, siteOrdinal++);
+            current = InlineCallSite(current, selectedCallee, selectedSite.Value, analyses, siteOrdinal++);
+            if (selectedCallee.Symbol is FunctionSymbol inlined)
+                current.Symbol?.MergeFunctionSpecifiers(inlined.FunctionSpecifiers & FunctionSpecifiers.NoContraction);
             growth += selectedGrowth;
             inlinedSites++;
             CountInlinedCalls(selectedCallee, analyses.Get(selectedCallee), definitions, callCounts);
@@ -413,13 +415,17 @@ public static class Inliner
         GimpleFunctionDefinition caller,
         GimpleFunctionDefinition callee,
         InlineSite site,
+        FunctionAnalyses analyses,
         int siteOrdinal)
     {
         var callerBlocks = caller.Blocks.ToList();
         var callerTemporaries = caller.Temporaries.ToList();
-        var continuationLabel = new GimpleLabel(
+        var continuationLabel = site.Call.Unwind.Normal ?? new GimpleLabel(
             "inline_cont_" + siteOrdinal.ToString(CultureInfo.InvariantCulture),
             syntax: site.Statement.Syntax);
+        GimpleBasicBlock? landingPad = site.Call.Unwind.LandingPad is GimpleLabel pad
+            ? callerBlocks.Find(block => ReferenceEquals(block.Label, pad))
+            : null;
 
         var nextTemporaryOrdinal = callerTemporaries.Count == 0
             ? 0
@@ -431,6 +437,8 @@ public static class Inliner
             site.Call,
             site.ResultTarget,
             continuationLabel,
+            landingPad,
+            analyses,
             siteOrdinal,
             nextTemporaryOrdinal,
             callerTemporaries);
@@ -442,12 +450,12 @@ public static class Inliner
 
         before.Add(new GimpleGotoStatement(cloner.EntryLabel, site.Statement.Syntax));
         var replacement = new GimpleBasicBlock(originalBlock.Label, before.ToImmutableArray());
-        var continuation = new GimpleBasicBlock(continuationLabel, after);
 
         callerBlocks.RemoveAt(site.BlockIndex);
         callerBlocks.Insert(site.BlockIndex, replacement);
         callerBlocks.InsertRange(site.BlockIndex + 1, clonedBlocks);
-        callerBlocks.Insert(site.BlockIndex + 1 + clonedBlocks.Count, continuation);
+        if (landingPad is null)
+            callerBlocks.Insert(site.BlockIndex + 1 + clonedBlocks.Count, new GimpleBasicBlock(continuationLabel, after));
 
         return new GimpleFunctionDefinition(
             caller.Syntax,
@@ -614,19 +622,30 @@ public static class Inliner
         var reachableBlocks = 0;
         var hasAsmGoto = false;
         bool hasIndirectGoto = false;
-        var marksNoReturn = false;
+        bool refinesCalls = false;
+        bool canThrow = false;
+        var isExceptional = new bool[cfg.Blocks.Length];
         var callsNoReturn = new bool[cfg.Blocks.Length];
         var locals = new HashSet<Symbol>();
         var callees = ImmutableArray.CreateBuilder<FunctionSymbol>();
 
-        foreach (var block in cfg.RealBlocks)
+        foreach (ControlFlowBlock block in cfg.ReversePostOrder)
         {
-            if (!block.IsReachable)
+            if (block.IsExit)
                 continue;
 
-            reachableBlocks++;
-            estimatedSize += 2;
-            inlineCost += 2;
+            // Code only an exception reaches adds to the size of a copy but not to what running it costs
+            bool exceptional = block.Statements.Length != 0 && block.Statements[0] is GimpleLandingPadStatement ||
+                block.ImmediateDominator is ControlFlowBlock dominator && isExceptional[dominator.Ordinal];
+            isExceptional[block.Ordinal] = exceptional;
+            int blockCost = 0;
+            if (block.Predecessors.Length != 1 || block.Predecessors[0].Kind != ControlFlowEdgeKind.CallReturn)
+            {
+                estimatedSize += 2;
+                blockCost = 2;
+                if (!exceptional)
+                    reachableBlocks++;
+            }
 
             foreach (var statement in block.Statements)
             {
@@ -639,11 +658,13 @@ public static class Inliner
 
                 NodeCost cost = StatementCost(statement, locals);
                 estimatedSize += cost.Size;
-                inlineCost += cost.Cost;
+                blockCost += cost.Cost;
                 if (statement is GimpleAsmStatement { IsGoto: true })
                     hasAsmGoto = true;
                 if (statement is GimpleIndirectGotoStatement)
                     hasIndirectGoto = true;
+                if (statement is GimpleResumeStatement resume)
+                    canThrow |= !resume.Terminates;
                 if (statement is not GimpleCallStatement call)
                     continue;
                 if (TryResolveDirectCallee(call.Function, out var callee))
@@ -651,15 +672,22 @@ public static class Inliner
                 if (analyses.IsNoReturnCall(call))
                 {
                     callsNoReturn[block.Ordinal] = true;
-                    marksNoReturn |= !call.IsNoReturn;
+                    refinesCalls |= !call.IsNoReturn;
                 }
+                if (ReferenceEquals(call.Unwind, GimpleUnwind.Never))
+                    continue;
+                bool isNothrow = analyses.IsNothrowCall(call);
+                refinesCalls |= isNothrow && !ReferenceEquals(call.Unwind, GimpleUnwind.Caller);
+                canThrow |= !isNothrow && !StopsExceptions(block, call);
             }
 
             foreach (var successor in block.UniqueSuccessors)
             {
                 if (!successor.IsExit && successor.Dominates(block))
-                    inlineCost += 12;
+                    blockCost += 12;
             }
+            if (!exceptional)
+                inlineCost += blockCost;
         }
 
         return new FunctionAnalysis(
@@ -670,11 +698,19 @@ public static class Inliner
             hasIndirectGoto,
             cfg.Problems.Length != 0,
             ReachesExit(cfg, callsNoReturn),
-            marksNoReturn,
+            canThrow,
+            refinesCalls,
             callees.ToImmutable());
     }
 
-    private static GimpleFunctionDefinition MarkNoReturnCalls(GimpleFunctionDefinition function, FunctionAnalyses analyses, ref int siteOrdinal)
+    // The search for a handler goes on behind a landing pad that does not catch everything, even if it never resumes
+    private static bool StopsExceptions(ControlFlowBlock block, GimpleCallStatement call)
+        => ReferenceEquals(call.Unwind, GimpleUnwind.Terminate) ||
+            call.Unwind.LandingPad is not null &&
+            block.Successors.First(static edge => edge.Kind == ControlFlowEdgeKind.Unwind).Target.Statements[0] is GimpleLandingPadStatement pad && pad.CatchesAll;
+
+    // Calls that are found never to return or never to throw lose the successors they had for it
+    private static GimpleFunctionDefinition RefineCalls(GimpleFunctionDefinition function, FunctionAnalyses analyses, ref int siteOrdinal)
     {
         var blocks = ImmutableArray.CreateBuilder<GimpleBasicBlock>(function.Blocks.Length);
         foreach (GimpleBasicBlock block in function.Blocks)
@@ -684,17 +720,27 @@ public static class Inliner
             int start = 0;
             for (var i = 0; i < statements.Length; i++)
             {
-                if (statements[i] is not GimpleCallStatement call || call.IsNoReturn || !analyses.IsNoReturnCall(call))
+                if (statements[i] is not GimpleCallStatement call)
                     continue;
-                var marked = new GimpleCallStatement(call.Lhs, call.Function, call.Arguments, call.FunctionType, call.Type, call.Syntax,
-                    call.IsTailCall, isNoReturn: true, call.Virtual);
-                blocks.Add(new GimpleBasicBlock(label, ImmutableArray.Create(statements, start, i - start).Add(marked)));
+                bool returns = !call.IsNoReturn && !analyses.IsNoReturnCall(call);
+                bool nothrow = !ReferenceEquals(call.Unwind, GimpleUnwind.Caller) && !ReferenceEquals(call.Unwind, GimpleUnwind.Never) && analyses.IsNothrowCall(call);
+                if (nothrow)
+                {
+                    GimpleLabel? normal = call.Unwind.Normal;
+                    call = call.WithUnwind(GimpleUnwind.Never);
+                    statements = statements.SetItem(i, call);
+                    if (returns && normal is not null)
+                        statements = statements.Add(new GimpleGotoStatement(normal, call.Syntax));
+                }
+                if (returns || call.IsNoReturn)
+                    continue;
+                blocks.Add(new GimpleBasicBlock(label, ImmutableArray.Create(statements, start, i - start).Add(call.WithNoReturn())));
                 label = new GimpleLabel("inline_" + siteOrdinal++.ToString(CultureInfo.InvariantCulture) + "_unreachable", syntax: call.Syntax);
                 start = i + 1;
             }
 
             if (start == 0)
-                blocks.Add(block);
+                blocks.Add(statements == block.Statements ? block : new GimpleBasicBlock(label, statements));
             else if (start < statements.Length)
                 blocks.Add(new GimpleBasicBlock(label, ImmutableArray.Create(statements, start, statements.Length - start)));
         }
@@ -714,15 +760,13 @@ public static class Inliner
             var block = pending.Pop();
             if (block.IsExit)
                 return true;
-            if (callsNoReturn[block.Ordinal])
-                continue;
 
-            foreach (var successor in block.UniqueSuccessors)
+            foreach (ControlFlowEdge edge in block.Successors)
             {
-                if (!visited[successor.Ordinal])
+                if ((!callsNoReturn[block.Ordinal] || edge.Kind == ControlFlowEdgeKind.Unwind) && !visited[edge.Target.Ordinal])
                 {
-                    visited[successor.Ordinal] = true;
-                    pending.Push(successor);
+                    visited[edge.Target.Ordinal] = true;
+                    pending.Push(edge.Target);
                 }
             }
         }
@@ -739,6 +783,7 @@ public static class Inliner
             GimpleAssignStatement assign => AssignCost(assign, locals),
             GimpleCallStatement call => CallCost(call),
             GimpleGotoStatement => new NodeCost(0, 0),
+            GimpleLandingPadStatement => new NodeCost(0, 0),
             GimpleCondStatement conditional => ValueCost(conditional.Lhs) + ValueCost(conditional.Rhs) + new NodeCost(1, 2),
             GimpleSwitchStatement switchStatement => ValueCost(switchStatement.Expression) + new NodeCost(2, 3 + switchStatement.Cases.Length),
             GimpleReturnStatement returnStatement => returnStatement.Expression is null ? new NodeCost(0, 0) : ValueCost(returnStatement.Expression),
@@ -837,6 +882,8 @@ public static class Inliner
         private readonly GimpleCallStatement _call;
         private readonly GimplePlace? _resultTarget;
         private readonly GimpleLabel _continuationLabel;
+        private readonly GimpleBasicBlock? _landingPad;
+        private readonly FunctionAnalyses _analyses;
         private readonly int _siteOrdinal;
         private readonly List<GimpleTemporaryValue> _callerTemporaries;
         private readonly Dictionary<GimpleLabel, GimpleLabel> _labels = new();
@@ -844,6 +891,7 @@ public static class Inliner
         private readonly Dictionary<Symbol, Symbol> _symbols = new();
         private readonly HashSet<GimpleBasicBlock> _reachableBlocks = new();
         private int _nextTemporaryOrdinal;
+        private int _splitCalls;
 
         public GimpleLabel EntryLabel => _labels[_callee.EntryLabel];
 
@@ -853,6 +901,8 @@ public static class Inliner
             GimpleCallStatement call,
             GimplePlace? resultTarget,
             GimpleLabel continuationLabel,
+            GimpleBasicBlock? landingPad,
+            FunctionAnalyses analyses,
             int siteOrdinal,
             int nextTemporaryOrdinal,
             List<GimpleTemporaryValue> callerTemporaries)
@@ -862,6 +912,8 @@ public static class Inliner
             _call = call;
             _resultTarget = resultTarget;
             _continuationLabel = continuationLabel;
+            _landingPad = landingPad;
+            _analyses = analyses;
             _siteOrdinal = siteOrdinal;
             _nextTemporaryOrdinal = nextTemporaryOrdinal;
             _callerTemporaries = callerTemporaries;
@@ -877,6 +929,7 @@ public static class Inliner
                 if (!_reachableBlocks.Contains(block))
                     continue;
 
+                GimpleLabel label = _labels[block.Label];
                 var statements = ImmutableArray.CreateBuilder<GimpleStatement>();
                 if (ReferenceEquals(block.Label, _callee.EntryLabel))
                     AppendParameterBindings(statements);
@@ -897,7 +950,28 @@ public static class Inliner
                         continue;
                     }
 
-                    statements.Add(CloneStatement(statement));
+                    if (statement is GimpleResumeStatement resume && !resume.Terminates && _landingPad is not null)
+                    {
+                        // The exception enters the caller's landing pad behind the statement that would receive it
+                        var receiver = (GimpleLandingPadStatement)_landingPad.Statements[0];
+                        statements.Add(GimpleAssignStatement.Single(receiver.Exception, CloneValue(resume.Exception), resume.Syntax));
+                        statements.Add(GimpleAssignStatement.Single(receiver.Selector, CloneValue(resume.Selector), resume.Syntax));
+                        statements.Add(new GimpleGotoStatement(((GimpleGotoStatement)_landingPad.Statements[1]).Target, resume.Syntax));
+                        continue;
+                    }
+
+                    GimpleStatement cloned = CloneStatement(statement);
+                    statements.Add(cloned);
+                    if (cloned is GimpleCallStatement call && !call.IsTerminator && MayThrowToSite(call))
+                    {
+                        var normal = new GimpleLabel(
+                            "inline_" + _siteOrdinal.ToString(CultureInfo.InvariantCulture) + "_ret" + _splitCalls++.ToString(CultureInfo.InvariantCulture),
+                            syntax: call.Syntax);
+                        statements[^1] = call.WithUnwind(GimpleUnwind.To(_landingPad!.Label, normal));
+                        result.Add(new GimpleBasicBlock(label, statements.ToImmutable()));
+                        label = normal;
+                        statements.Clear();
+                    }
                 }
 
                 if (statements.Count == 0 || !statements[^1].IsTerminator)
@@ -907,10 +981,37 @@ public static class Inliner
                         statements.Add(new GimpleGotoStatement(_continuationLabel, block.Syntax));
                 }
 
-                result.Add(new GimpleBasicBlock(_labels[block.Label], statements.ToImmutable()));
+                result.Add(new GimpleBasicBlock(label, statements.ToImmutable()));
             }
 
             return result;
+        }
+
+        private bool MayThrowToSite(GimpleCallStatement call)
+            => _landingPad is not null && ReferenceEquals(call.Unwind, GimpleUnwind.Caller) && !_analyses.IsNothrowCall(call);
+
+        // An exception the copied body lets through goes where the replaced call would have sent it
+        private GimpleUnwind CloneUnwind(GimpleCallStatement call)
+        {
+            GimpleUnwind unwind = call.Unwind;
+            if (unwind.LandingPad is not null)
+                return GimpleUnwind.To(CloneLabel(unwind.LandingPad), unwind.Normal is null ? null : CloneLabel(unwind.Normal));
+            if (!ReferenceEquals(unwind, GimpleUnwind.Caller))
+                return unwind;
+            if (ReferenceEquals(_call.Unwind, GimpleUnwind.Terminate))
+                return _analyses.IsNothrowCall(call) ? GimpleUnwind.Never : GimpleUnwind.Terminate;
+            return call.IsNoReturn && MayThrowToSite(call) ? GimpleUnwind.To(_landingPad!.Label, normal: null) : unwind;
+        }
+
+        private GimpleLandingPadStatement CloneLandingPad(GimpleLandingPadStatement landingPad)
+        {
+            GimpleLandingPadStatement cloned = landingPad.WithResults(ClonePlace(landingPad.Exception), ClonePlace(landingPad.Selector));
+            if (_landingPad is not null)
+                return cloned.WithOuter((GimpleLandingPadStatement)_landingPad.Statements[0]);
+            // An exception this pad does not catch still has to enter it, as the resume behind it ends the program
+            return ReferenceEquals(_call.Unwind, GimpleUnwind.Terminate)
+                ? new GimpleLandingPadStatement(cloned.Exception, cloned.Selector, cloned.Clauses, hasCleanup: true, cloned.Syntax)
+                : cloned;
         }
 
         private void PrepareMaps()
@@ -967,7 +1068,7 @@ public static class Inliner
                         variable.Type,
                         variable.StorageClass,
                         variable.DeclaringSyntax,
-                        variable.ExplicitRegisterName);
+                        variable.ExplicitRegisterName) { Alignment = variable.Alignment };
                 }
             }
         }
@@ -1026,7 +1127,15 @@ public static class Inliner
                     call.Syntax,
                     call.IsTailCall,
                     call.IsNoReturn,
-                    call.Virtual),
+                    call.Virtual,
+                    CloneUnwind(call)),
+                GimpleLandingPadStatement landingPad => CloneLandingPad(landingPad),
+                GimpleResumeStatement resume => new GimpleResumeStatement(
+                    resume.Function,
+                    CloneValue(resume.Exception),
+                    CloneValue(resume.Selector),
+                    resume.Terminates || ReferenceEquals(_call.Unwind, GimpleUnwind.Terminate),
+                    resume.Syntax),
                 GimpleGotoStatement gotoStatement => new GimpleGotoStatement(CloneLabel(gotoStatement.Target), gotoStatement.Syntax),
                 GimpleCondStatement conditional => new GimpleCondStatement(
                     conditional.Code,
@@ -1414,6 +1523,7 @@ public static class Inliner
         private readonly Dictionary<FunctionSymbol, GimpleFunctionDefinition> _definitions;
         private readonly Dictionary<GimpleFunctionDefinition, FunctionAnalysis> _analyses = new();
         private readonly HashSet<FunctionSymbol> _noReturn = new();
+        private readonly HashSet<FunctionSymbol> _nothrow = new();
 
         public FunctionAnalyses(Dictionary<FunctionSymbol, GimpleFunctionDefinition> definitions)
             => _definitions = definitions;
@@ -1431,9 +1541,17 @@ public static class Inliner
 
         public void Complete(FunctionSymbol symbol, GimpleFunctionDefinition function)
         {
-            if (!Get(function).CanReturn)
+            FunctionAnalysis analysis = Get(function);
+            if (!analysis.CanReturn)
                 _noReturn.Add(symbol);
+            if (!analysis.CanThrow)
+                _nothrow.Add(symbol);
         }
+
+        public bool IsNothrowCall(GimpleCallStatement call)
+            => ReferenceEquals(call.Unwind, GimpleUnwind.Never) || TryResolveDirectCallee(call.Function, out FunctionSymbol symbol) &&
+               (symbol.IsIntrinsic || _definitions.TryGetValue(symbol, out GimpleFunctionDefinition? definition) &&
+                definition.Symbol is not null && _nothrow.Contains(definition.Symbol));
 
         public bool IsNoReturnCall(GimpleCallStatement call)
         {
@@ -1458,7 +1576,9 @@ public static class Inliner
         public bool HasIndirectGoto { get; }
         public bool HasControlFlowProblems { get; }
         public bool CanReturn { get; }
-        public bool MarksNoReturn { get; }
+        public bool CanThrow { get; }
+        /// <summary>Gets whether calls are known not to return or not to throw that do not say so yet</summary>
+        public bool RefinesCalls { get; }
         public ImmutableArray<FunctionSymbol> Callees { get; }
 
         public FunctionAnalysis(
@@ -1469,7 +1589,8 @@ public static class Inliner
             bool hasIndirectGoto,
             bool hasControlFlowProblems,
             bool canReturn,
-            bool marksNoReturn,
+            bool canThrow,
+            bool refinesCalls,
             ImmutableArray<FunctionSymbol> callees)
         {
             EstimatedSize = estimatedSize;
@@ -1479,7 +1600,8 @@ public static class Inliner
             HasIndirectGoto = hasIndirectGoto;
             HasControlFlowProblems = hasControlFlowProblems;
             CanReturn = canReturn;
-            MarksNoReturn = marksNoReturn;
+            CanThrow = canThrow;
+            RefinesCalls = refinesCalls;
             Callees = callees;
         }
     }

@@ -1,0 +1,428 @@
+#pragma once
+
+#include <__algorithm_base>
+#include <__functional_base>
+#include <__memory_base>
+
+namespace std
+{
+struct __list_link
+{
+    __list_link* next;
+    __list_link* previous;
+
+    /// <summary>Puts a chain of links, from this one to another, in front of a position</summary>
+    void insert_before(__list_link* position, __list_link* last) noexcept
+    {
+        previous = position->previous;
+        previous->next = this;
+        last->next = position;
+        position->previous = last;
+    }
+    void insert_before(__list_link* position) noexcept { insert_before(position, this); }
+
+    /// <summary>Takes a chain of links, from this one to another, out of its list</summary>
+    void remove(__list_link* last) noexcept
+    {
+        previous->next = last->next;
+        last->next->previous = previous;
+    }
+};
+
+template<class T>
+struct __list_node : __list_link
+{
+    union { T value; };
+
+    __list_node() noexcept {}
+    ~__list_node() {}
+};
+
+template<class T, bool IsConst>
+class __list_iterator
+{
+    template<class U, class A> friend class list;
+    friend class __list_iterator<T, true>;
+
+public:
+    using iterator_category = bidirectional_iterator_tag;
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using pointer = conditional_t<IsConst, const T*, T*>;
+    using reference = conditional_t<IsConst, const T&, T&>;
+
+    __list_iterator() noexcept : _link(nullptr) {}
+    __list_iterator(const __list_iterator<T, false>& other) noexcept requires IsConst : _link(other._link) {}
+
+    reference operator*() const noexcept { return static_cast<__list_node<T>*>(_link)->value; }
+    pointer operator->() const noexcept { return std::addressof(**this); }
+    __list_iterator& operator++() noexcept
+    {
+        _link = _link->next;
+        return *this;
+    }
+    __list_iterator& operator--() noexcept
+    {
+        _link = _link->previous;
+        return *this;
+    }
+    __list_iterator operator++(int) noexcept
+    {
+        __list_iterator previous = *this;
+        _link = _link->next;
+        return previous;
+    }
+    __list_iterator operator--(int) noexcept
+    {
+        __list_iterator previous = *this;
+        _link = _link->previous;
+        return previous;
+    }
+    friend bool operator==(const __list_iterator& left, const __list_iterator& right) noexcept { return left._link == right._link; }
+
+private:
+    explicit __list_iterator(__list_link* link) noexcept : _link(link) {}
+
+    __list_link* _link;
+};
+
+template<class T, class Allocator = allocator<T>>
+class list
+{
+    using Link = __list_link;
+    using Node = __list_node<T>;
+    using NodeAllocator = typename allocator_traits<Allocator>::template rebind_alloc<Node>;
+    using Memory = allocator_traits<NodeAllocator>;
+
+public:
+    using value_type = T;
+    using allocator_type = Allocator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T&;
+    using const_reference = const T&;
+    using pointer = T*;
+    using const_pointer = const T*;
+    using iterator = __list_iterator<T, false>;
+    using const_iterator = __list_iterator<T, true>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    list() : list(Allocator()) {}
+    explicit list(const Allocator& allocator) noexcept : _head{&_head, &_head}, _size(0), _allocator(allocator) {}
+    explicit list(size_t count, const Allocator& allocator = Allocator()) : list(allocator) { resize(count); }
+    list(size_t count, const T& value, const Allocator& allocator = Allocator()) : list(allocator) { insert(end(), count, value); }
+    template<class It> requires __input_iterator<It>
+    list(It first, It last, const Allocator& allocator = Allocator()) : list(allocator) { insert(end(), first, last); }
+    list(initializer_list<T> items, const Allocator& allocator = Allocator()) : list(items.begin(), items.end(), allocator) {}
+    list(const list& other) : list(other.begin(), other.end(), Allocator(Memory::select_on_container_copy_construction(other._allocator))) {}
+    list(const list& other, const Allocator& allocator) : list(other.begin(), other.end(), allocator) {}
+    list(list&& other) noexcept : list(other.get_allocator()) { take(other); }
+    ~list() { clear(); }
+
+    list& operator=(const list& other)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (Memory::propagate_on_container_copy_assignment::value)
+        {
+            if (_allocator != other._allocator)
+                clear();
+            _allocator = other._allocator;
+        }
+
+        assign(other.begin(), other.end());
+        return *this;
+    }
+
+    list& operator=(list&& other) noexcept(Memory::propagate_on_container_move_assignment::value || Memory::is_always_equal::value)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (!Memory::propagate_on_container_move_assignment::value && !Memory::is_always_equal::value)
+        {
+            if (_allocator != other._allocator)
+            {
+                assign(std::make_move_iterator(other.begin()), std::make_move_iterator(other.end()));
+                return *this;
+            }
+        }
+
+        clear();
+        if constexpr (Memory::propagate_on_container_move_assignment::value)
+            _allocator = std::move(other._allocator);
+        take(other);
+        return *this;
+    }
+
+    list& operator=(initializer_list<T> items)
+    {
+        assign(items.begin(), items.end());
+        return *this;
+    }
+
+    void assign(size_t count, const T& value)
+    {
+        list items(count, value, get_allocator());
+        clear();
+        take(items);
+    }
+    template<class It> requires __input_iterator<It>
+    void assign(It first, It last)
+    {
+        iterator target = begin();
+        for (; first != last && target != end(); ++first, (void)++target)
+            *target = *first;
+        if (first == last)
+            erase(target, end());
+        else
+            insert(end(), first, last);
+    }
+    void assign(initializer_list<T> items) { assign(items.begin(), items.end()); }
+    allocator_type get_allocator() const noexcept { return allocator_type(_allocator); }
+
+    // Elements
+    iterator begin() noexcept { return iterator(_head.next); }
+    const_iterator begin() const noexcept { return const_iterator(_head.next); }
+    iterator end() noexcept { return iterator(&_head); }
+    const_iterator end() const noexcept { return const_iterator(const_cast<Link*>(&_head)); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+
+    size_t size() const noexcept { return _size; }
+    size_t max_size() const noexcept { return Memory::max_size(_allocator); }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+    T& front() { return *begin(); }
+    const T& front() const { return *begin(); }
+    T& back() { return static_cast<Node*>(_head.previous)->value; }
+    const T& back() const { return static_cast<const Node*>(_head.previous)->value; }
+
+    // Changes
+    template<class... Args>
+    iterator emplace(const_iterator position, Args&&... args)
+    {
+        Node* node = std::__create_node(_allocator, std::forward<Args>(args)...);
+        node->insert_before(position._link);
+        ++_size;
+        return iterator(node);
+    }
+    template<class... Args> T& emplace_back(Args&&... args) { return *emplace(end(), std::forward<Args>(args)...); }
+    template<class... Args> T& emplace_front(Args&&... args) { return *emplace(begin(), std::forward<Args>(args)...); }
+    void push_back(const T& value) { emplace(end(), value); }
+    void push_back(T&& value) { emplace(end(), std::move(value)); }
+    void push_front(const T& value) { emplace(begin(), value); }
+    void push_front(T&& value) { emplace(begin(), std::move(value)); }
+    void pop_back() { erase(--end()); }
+    void pop_front() { erase(begin()); }
+
+    iterator insert(const_iterator position, const T& value) { return emplace(position, value); }
+    iterator insert(const_iterator position, T&& value) { return emplace(position, std::move(value)); }
+    iterator insert(const_iterator position, size_t count, const T& value)
+    {
+        iterator first(position._link);
+        for (; count != 0; --count)
+            first = emplace(first, value);
+        return first;
+    }
+    template<class It> requires __input_iterator<It>
+    iterator insert(const_iterator position, It first, It last)
+    {
+        if (first == last)
+            return iterator(position._link);
+        iterator result = emplace(position, *first);
+        while (++first != last)
+            emplace(position, *first);
+        return result;
+    }
+    iterator insert(const_iterator position, initializer_list<T> items) { return insert(position, items.begin(), items.end()); }
+
+    iterator erase(const_iterator position)
+    {
+        Link* next = position._link->next;
+        position._link->remove(position._link);
+        destroy(static_cast<Node*>(position._link));
+        --_size;
+        return iterator(next);
+    }
+    iterator erase(const_iterator first, const_iterator last)
+    {
+        while (first != last)
+            first = erase(first);
+        return iterator(last._link);
+    }
+
+    void clear() noexcept
+    {
+        for (Link* link = _head.next; link != &_head;)
+        {
+            Link* next = link->next;
+            destroy(static_cast<Node*>(link));
+            link = next;
+        }
+
+        _head.next = _head.previous = &_head;
+        _size = 0;
+    }
+
+    void resize(size_t count)
+    {
+        while (_size > count)
+            pop_back();
+        while (_size < count)
+            emplace_back();
+    }
+    void resize(size_t count, const T& value)
+    {
+        while (_size > count)
+            pop_back();
+        insert(end(), count - _size, value);
+    }
+
+    void swap(list& other) noexcept
+    {
+        list items(std::move(other));
+        other.take(*this);
+        take(items);
+        if constexpr (Memory::propagate_on_container_swap::value)
+            std::swap(_allocator, other._allocator);
+    }
+
+    // Operations on whole lists
+    void splice(const_iterator position, list& other)
+    {
+        if (!other.empty())
+            move_nodes(position._link, other, other._head.next, other._head.previous, other._size);
+    }
+    void splice(const_iterator position, list&& other) { splice(position, other); }
+    void splice(const_iterator position, list& other, const_iterator item)
+    {
+        if (position != item && position._link != item._link->next)
+            move_nodes(position._link, other, item._link, item._link, 1);
+    }
+    void splice(const_iterator position, list&& other, const_iterator item) { splice(position, other, item); }
+    void splice(const_iterator position, list& other, const_iterator first, const_iterator last)
+    {
+        if (first != last)
+            move_nodes(position._link, other, first._link, last._link->previous, this == &other ? 0 : static_cast<size_t>(std::distance(first, last)));
+    }
+    void splice(const_iterator position, list&& other, const_iterator first, const_iterator last) { splice(position, other, first, last); }
+
+    // The value can be one of the elements, so they are kept until the end
+    size_t remove(const T& value) { return remove_if([&](const T& item) { return item == value; }); }
+    template<class Predicate>
+    size_t remove_if(Predicate predicate)
+    {
+        list removed(get_allocator());
+        for (const_iterator current = begin(); current != end();)
+        {
+            const_iterator item = current++;
+            if (predicate(*item))
+                removed.splice(removed.end(), *this, item);
+        }
+
+        return removed._size;
+    }
+
+    size_t unique() { return unique(equal_to<>()); }
+    template<class Equal>
+    size_t unique(Equal equal)
+    {
+        const size_t size = _size;
+        if (size == 0)
+            return 0;
+        for (iterator current = begin(), next = std::next(current); next != end(); next = std::next(current))
+        {
+            if (equal(*current, *next))
+                erase(next);
+            else
+                current = next;
+        }
+
+        return size - _size;
+    }
+
+    void merge(list& other) { merge(other, less<>()); }
+    void merge(list&& other) { merge(other, less<>()); }
+    template<class Less> void merge(list&& other, Less less) { merge(other, less); }
+    template<class Less>
+    void merge(list& other, Less less)
+    {
+        if (this == &other)
+            return;
+        for (iterator current = begin(); current != end() && !other.empty(); ++current)
+        {
+            iterator last = other.begin();
+            while (last != other.end() && less(*last, *current))
+                ++last;
+            splice(current, other, other.begin(), last);
+        }
+
+        splice(end(), other);
+    }
+
+    void sort() { sort(less<>()); }
+    template<class Less>
+    void sort(Less less)
+    {
+        if (_size < 2)
+            return;
+        list half(get_allocator());
+        half.splice(half.end(), *this, begin(), std::next(begin(), static_cast<ptrdiff_t>(_size / 2)));
+        half.sort(std::ref(less));
+        sort(std::ref(less));
+
+        // Equal elements of the first half have to stay in front
+        half.merge(*this, std::ref(less));
+        take(half);
+    }
+
+    void reverse() noexcept
+    {
+        Link* link = &_head;
+        do
+        {
+            std::swap(link->next, link->previous);
+            link = link->previous;
+        }
+        while (link != &_head);
+    }
+
+private:
+    void destroy(Node* node) noexcept
+    {
+        Memory::destroy(_allocator, std::addressof(node->value));
+        std::destroy_at(node);
+        Memory::deallocate(_allocator, node, 1);
+    }
+
+    // Fills this list, which is empty
+    void take(list& other) noexcept { splice(end(), other); }
+
+    void move_nodes(Link* position, list& other, Link* first, Link* last, size_t count) noexcept
+    {
+        first->remove(last);
+        first->insert_before(position, last);
+        other._size -= count;
+        _size += count;
+    }
+
+    Link _head;
+    size_t _size;
+    [[no_unique_address]] NodeAllocator _allocator;
+};
+
+template<class It, class A = allocator<__value_of<It>>> list(It, It, A = A()) -> list<__value_of<It>, A>;
+
+template<class T, class A> bool operator==(const list<T, A>& left, const list<T, A>& right) { return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin()); }
+template<class T, class A> __synth_three_way_result<T> operator<=>(const list<T, A>& left, const list<T, A>& right)
+{
+    return std::lexicographical_compare_three_way(left.begin(), left.end(), right.begin(), right.end(), __synth_three_way());
+}
+template<class T, class A> void swap(list<T, A>& left, list<T, A>& right) noexcept { left.swap(right); }
+template<class T, class A, class Predicate> size_t erase_if(list<T, A>& items, Predicate predicate) { return items.remove_if(predicate); }
+template<class T, class A, class U> size_t erase(list<T, A>& items, const U& value) { return items.remove_if([&](const auto& item) { return item == value; }); }
+}

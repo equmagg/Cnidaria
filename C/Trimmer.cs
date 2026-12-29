@@ -113,8 +113,9 @@ internal static class Trimmer
             _userUnitCount = userUnitCount;
             _entry = entry;
             _options = options;
+            var personalities = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < units.Length; i++)
-                Index(i, new Pass(units[i], annotations[i], unitOptions[i], Schedule, MarkExternal));
+                Index(i, new Pass(units[i], annotations[i], unitOptions[i], Schedule, MarkExternal, personalities));
         }
 
         public LinkedPass(
@@ -128,8 +129,9 @@ internal static class Trimmer
             _userUnitCount = userUnitCount;
             _entry = entry;
             _options = options;
+            var personalities = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < units.Length; i++)
-                Index(i, new Pass(units[i], unitOptions[i], Schedule, MarkExternal));
+                Index(i, new Pass(units[i], unitOptions[i], Schedule, MarkExternal, personalities));
         }
 
         private void Index(int index, Pass pass)
@@ -231,6 +233,9 @@ internal static class Trimmer
         private readonly TrimmingOptions _options;
         private readonly Action<Pass>? _schedule;
         private readonly Action<string>? _markExternal;
+
+        // Only the unwind tables refer to these, so the unwinder keeps them for every unit of a link
+        private readonly HashSet<string> _personalities;
         private readonly Dictionary<FunctionSymbol, List<GimpleFunctionDefinition>> _functionsBySymbol = new();
         private readonly Dictionary<string, List<GimpleFunctionDefinition>> _functionsByName = new(StringComparer.Ordinal);
         private readonly Dictionary<Symbol, List<GimpleVariableDeclaration>> _globalsBySymbol = new();
@@ -245,8 +250,10 @@ internal static class Trimmer
             GimpleTree tree,
             TrimmingOptions options,
             Action<Pass>? schedule = null,
-            Action<string>? markExternal = null)
+            Action<string>? markExternal = null,
+            HashSet<string>? personalities = null)
         {
+            _personalities = personalities ?? new HashSet<string>(StringComparer.Ordinal);
             _controlFlowGraph = null;
             _tree = tree;
             _fileScopeLinkage = FileScopeLinkageMap.Create(tree.SemanticModel);
@@ -261,8 +268,10 @@ internal static class Trimmer
             ImmutableArray<GimpleFunctionAnnotations> gimpleFunctions,
             TrimmingOptions options,
             Action<Pass>? schedule = null,
-            Action<string>? markExternal = null)
+            Action<string>? markExternal = null,
+            HashSet<string>? personalities = null)
         {
+            _personalities = personalities ?? new HashSet<string>(StringComparer.Ordinal);
             _controlFlowGraph = controlFlowGraph;
             _tree = controlFlowGraph.GimpleTree;
             _fileScopeLinkage = FileScopeLinkageMap.Create(_tree.SemanticModel);
@@ -293,6 +302,8 @@ internal static class Trimmer
                     {
                         Add(_functionsBySymbol, function.Symbol, function);
                         Add(_functionsByName, function.Symbol.Name, function);
+                        if (function.Symbol.Personality is not null)
+                            _personalities.Add(function.Symbol.Personality);
                     }
 
                     continue;
@@ -344,7 +355,7 @@ internal static class Trimmer
                 {
                     if (function.Symbol is null ||
                         _options.RootSymbols.Contains(function.Symbol.Name) ||
-                        (_options.PreserveExternallyVisibleSymbols && !function.Symbol.IsMergeable && !_fileScopeLinkage.IsInternal(function.Symbol)))
+                        (_options.PreserveExternallyVisibleSymbols && (!function.Symbol.IsMergeable || _personalities.Contains(function.Symbol.Name)) && !_fileScopeLinkage.IsInternal(function.Symbol)))
                     {
                         MarkFunction(function);
                     }
@@ -389,6 +400,8 @@ internal static class Trimmer
                     references.Clear();
                     names.Clear();
                     CollectFunctionReferences(function, references, names);
+                    if (UnwindTables.IsUnwinder(function.Symbol?.Name))
+                        names.UnionWith(_personalities);
                     MarkReferences(references, names);
                 }
 
@@ -750,6 +763,20 @@ internal static class SymbolCollector
 
             case GimpleIndirectGotoStatement indirectGoto:
                 Collect(indirectGoto.Target, symbols, names);
+                break;
+
+            case GimpleLandingPadStatement landingPad:
+                foreach (GimpleCatchClause clause in landingPad.Clauses)
+                {
+                    if (clause.Type is not null)
+                        symbols.Add(clause.Type);
+                }
+                break;
+
+            case GimpleResumeStatement resume:
+                Collect(resume.Function, symbols, names);
+                Collect(resume.Exception, symbols, names);
+                Collect(resume.Selector, symbols, names);
                 break;
 
             case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:

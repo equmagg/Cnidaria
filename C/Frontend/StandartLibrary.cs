@@ -12,17 +12,23 @@ public static class StandardHeaders
     public const string BuiltinVaArgName = "__builtin_va_arg";
     public const string PrintfIntrinsicName = "__printf"; // classified as intrinsic for Register Bytecode only
     public const string HeapMapIntrinsicName = "__heap_map"; // classified as intrinsic for Register Bytecode only
+    public const string UnwindQueryIntrinsicName = "__unwind_query"; // classified as intrinsic for Register Bytecode only
+    public const string UnwindLandIntrinsicName = "__unwind_land"; // classified as intrinsic for Register Bytecode only
 
+    internal static string AssertH { get; } = ReadEmbeddedText("include/assert.h");
     internal static string CtypeH { get; } = ReadEmbeddedText("include/ctype.h");
     internal static string ErrnoH { get; } = ReadEmbeddedText("include/errno.h");
     internal static string FcntlH { get; } = ReadEmbeddedText("include/fcntl.h");
+    internal static string FloatH { get; } = ReadEmbeddedText("include/float.h");
     internal static string MathH { get; } = ReadEmbeddedText("include/math.h");
     internal static string LimitsH { get; } = ReadEmbeddedText("include/limits.h");
+    internal static string StdatomicH { get; } = ReadEmbeddedText("include/stdatomic.h");
     internal static string StdargH { get; } = ReadEmbeddedText("include/stdarg.h");
     internal static string StdboolH { get; } = ReadEmbeddedText("include/stdbool.h");
     internal static string StddefH { get; } = ReadEmbeddedText("include/stddef.h");
     internal static string StdintH { get; } = ReadEmbeddedText("include/stdint.h");
     internal static string StdioH { get; } = ReadEmbeddedText("include/stdio.h");
+    internal static string DecimalInternalH { get; } = ReadEmbeddedText("src/stdlib/decimal-internal.h");
     internal static string ScanfInternalH { get; } = ReadEmbeddedText("src/stdio/scanf-internal.h");
     internal static string StdlibH { get; } = ReadEmbeddedText("include/stdlib.h");
     internal static string TimeH { get; } = ReadEmbeddedText("include/time.h");
@@ -48,6 +54,9 @@ public static class StandardHeaders
     internal static string SysWaitH { get; } = ReadEmbeddedText("include/sys/wait.h");
     internal static string SysUioH { get; } = ReadEmbeddedText("include/sys/uio.h");
     internal static string SysMmanH { get; } = ReadEmbeddedText("include/sys/mman.h");
+    internal static string ElfH { get; } = ReadEmbeddedText("include/elf.h");
+    internal static string LinkH { get; } = ReadEmbeddedText("include/link.h");
+    internal static string UnwindH { get; } = ReadEmbeddedText("include/unwind.h");
     internal static string PollH { get; } = ReadEmbeddedText("include/poll.h");
     internal static string PthreadH { get; } = ReadEmbeddedText("include/pthread.h");
     internal static string SchedH { get; } = ReadEmbeddedText("include/sched.h");
@@ -74,14 +83,17 @@ public static class StandardHeaders
     public static ImmutableArray<IncludeFile> CreateFiles()
     {
         return ImmutableArray.Create(
+            new IncludeFile("assert.h", AssertH),
             new IncludeFile("ctype.h", CtypeH),
             new IncludeFile("errno.h", ErrnoH),
             new IncludeFile("fcntl.h", FcntlH),
+            new IncludeFile("float.h", FloatH),
             new IncludeFile("limits.h", LimitsH),
             new IncludeFile("math.h", MathH),
             new IncludeFile("signal.h", SignalH),
             new IncludeFile("time.h", TimeH),
             new IncludeFile("stdarg.h", StdargH),
+            new IncludeFile("stdatomic.h", StdatomicH),
             new IncludeFile("stdbool.h", StdboolH),
             new IncludeFile("stddef.h", StddefH),
             new IncludeFile("stdint.h", StdintH),
@@ -91,6 +103,9 @@ public static class StandardHeaders
             new IncludeFile("sys/stat.h", SysStatH),
             new IncludeFile("sys/time.h", SysTimeH),
             new IncludeFile("sys/ioctl.h", SysIoctlH),
+            new IncludeFile("elf.h", ElfH),
+            new IncludeFile("link.h", LinkH),
+            new IncludeFile("unwind.h", UnwindH),
             new IncludeFile("termios.h", TermiosH),
             new IncludeFile("sys/types.h", SysTypesH),
             new IncludeFile("unistd.h", UnistdH),
@@ -122,7 +137,10 @@ public static class StandardHeaders
     }
 
     public static IIncludeResolver CreateResolver()
-        => new InMemoryIncludeResolver(CreateFiles().Add(new IncludeFile("C/StandardLibrary/src/stdio/scanf-internal.h", ScanfInternalH)));
+        => new InMemoryIncludeResolver([
+            .. CreateFiles(),
+            new IncludeFile("C/StandardLibrary/src/stdio/scanf-internal.h", ScanfInternalH),
+            new IncludeFile("C/StandardLibrary/src/stdlib/decimal-internal.h", DecimalInternalH)]);
 
     public static IReadOnlyDictionary<string, string> CreateFileMap()
     {
@@ -157,8 +175,10 @@ public static class StandardLibrarySources
 {
     public static ImmutableArray<SourceFile> CreateFiles()
         => ImmutableArray.Create(
+            CreateFile("src/atomic/atomic.c"),
             CreateFile("src/ctype/ctype.c"),
             CreateFile("src/io/io.c"),
+            CreateFile("src/io/host.c"),
             CreateFile("src/math/math.c"),
             CreateFile("src/math/power.c"),
             CreateFile("src/startup/libc.c"),
@@ -172,6 +192,7 @@ public static class StandardLibrarySources
             CreateFile("src/stdio/vscanf.c"),
             CreateFile("src/stdio/vfscanf.c"),
             CreateFile("src/stdio/vsscanf.c"),
+            CreateFile("src/stdlib/decimal.c"),
             CreateFile("src/stdlib/stdlib.c"),
             CreateFile("src/string/string.c"),
             CreateFile("src/termios/termios.c"),
@@ -180,6 +201,9 @@ public static class StandardLibrarySources
 
     /// <summary>Routines the code generators call on their own, private to every image that uses them</summary>
     internal static SourceFile CompilerSupport { get; } = CreateFile("src/softfloat/softfloat.c");
+
+    /// <summary>The stack unwinder, private to every image with functions that catch or clean up after exceptions</summary>
+    internal static SourceFile Unwinder { get; } = CreateFile("src/unwind/unwind.c");
 
     private static SourceFile CreateFile(string path)
         => new SourceFile("C/StandardLibrary/" + path, StandardHeaders.ReadEmbeddedText(path));

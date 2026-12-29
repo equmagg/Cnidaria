@@ -657,6 +657,18 @@ internal static class ArmInstructionForms
                 uint word = 0x0800FC00 | ((uint)System.Numerics.BitOperations.Log2((uint)size) << 30) | (load ? 0x005F0000u : 0);
                 ArmOperandSpec data = G(0, Math.Max(size, 4));
                 Def(opcode, 64, word, load ? new[] { data, Mem(0, 0, 0) } : new[] { G(16, 4), data, Mem(0, 0, 0) });
+                ArmInstrKind ordered = load ? size == 1 ? ArmInstrKind.Ldarb : size == 2 ? ArmInstrKind.Ldarh : ArmInstrKind.Ldar
+                    : size == 1 ? ArmInstrKind.Stlrb : size == 2 ? ArmInstrKind.Stlrh : ArmInstrKind.Stlr;
+                Def(ordered, 64, 0x089FFC00 | (word & 0xC0000000) | (load ? 1u << 22 : 0), data, Mem(0, 0, 0));
+            }
+            foreach (int size in new[] { 1, 2, 4 })
+            {
+                uint width = size switch { 1 => 2u << 21, 2 => 3u << 21, _ => 0 };
+                ArmOperandSpec place = Mem(0, 0, 0) with { BaseMask = 15u << 16 };
+                if (load)
+                    A32(size == 1 ? ArmInstrKind.Ldrexb : size == 2 ? ArmInstrKind.Ldrexh : ArmInstrKind.Ldrex, 0x01900F9F | width, R(12), place);
+                else
+                    A32(size == 1 ? ArmInstrKind.Strexb : size == 2 ? ArmInstrKind.Strexh : ArmInstrKind.Strex, 0x01800F90 | width, R(12), R(0), place);
             }
             ArmOperandSpec list = new ArmOperandSpec { Encoding = ArmOperandEncoding.RegisterList };
             A32(load ? ArmInstrKind.Pop : ArmInstrKind.Push, load ? 0x08BD0000u : 0x092D0000u, list);

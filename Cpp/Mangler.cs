@@ -7,6 +7,12 @@ using System.Text;
 
 namespace Cnidaria.Cpp;
 
+///<summary>Gives how far a pointer moves: a fixed distance and one that a table has at an offset, unless that is zero</summary>
+internal readonly record struct CallOffset(long Fixed, long Entry)
+{
+    public bool IsZero => Fixed == 0 && Entry == 0;
+}
+
 ///<summary>Gives declarations the names the linker knows them by, as the Itanium C++ ABI spells them</summary>
 internal sealed class Mangler
 {
@@ -104,12 +110,18 @@ internal sealed class Mangler
                     break;
 
                 case TemplateArgumentKind.Address:
-                    Append(argument.Type.Type is PointerTypeSymbol ? "XadL_Z" : "L_Z");
+                    // A pointer to a member that was made to fit another class is spelled as a cast
+                    var member = argument.Type.Type as MemberPointerTypeSymbol;
+                    bool isAddress = member is not null || argument.Type.Type is PointerTypeSymbol;
+                    if (member is not null && !ReferenceEquals(member.ClassType, Binder.GetMemberClass((TypedSymbol)argument.Symbol!)))
+                        Append("Xcv").AppendType(argument.Type).Append("adL_Z");
+                    else
+                        Append(isAddress ? "XadL_Z" : "L_Z");
                     if (argument.Symbol is FunctionSymbol function)
                         AppendEncoding(function, null);
                     else
                         AppendName(argument.Symbol!);
-                    Append(argument.Type.Type is PointerTypeSymbol ? "EE" : "E");
+                    Append(isAddress ? "EE" : "E");
                     break;
 
                 case TemplateArgumentKind.Template:
@@ -168,6 +180,8 @@ internal sealed class Mangler
             Append("N");
             if (symbol is FunctionSymbol function)
             {
+                if (function.HasExplicitObject)
+                    Append("H");
                 AppendQualifiers(function.FunctionType.Qualifiers);
                 AppendReferenceQualifier(function.FunctionType.ReferenceQualifier);
             }
@@ -203,6 +217,11 @@ internal sealed class Mangler
 
                 case NamespaceSymbol @namespace when @namespace.IsUnnamed:
                     Append("12_GLOBAL__N_1");
+                    break;
+
+                case ClassSymbol @class when @class.CallOperator is FunctionSymbol function:
+                    Append("Ul").AppendParameters(function.FunctionType);
+                    Append(@class.ClosureOrdinal == 0 ? "E_" : string.Create(CultureInfo.InvariantCulture, $"E{@class.ClosureOrdinal - 1}_"));
                     break;
 
                 case TypeSymbol type when type.Name.Length == 0:
@@ -309,6 +328,10 @@ internal sealed class Mangler
                     Append("P").AppendType(pointer.PointeeType);
                     break;
 
+                case MemberPointerTypeSymbol member:
+                    Append("M").AppendType(new QualifiedType(member.ClassType)).AppendType(member.MemberType);
+                    break;
+
                 case ReferenceTypeSymbol reference:
                     Append(reference.IsRValue ? "O" : "R").AppendType(reference.ReferredType);
                     break;
@@ -412,6 +435,7 @@ internal sealed class Mangler
     public string GetName(VariableSymbol variable)
         => variable.ContainingSymbol is null or NamespaceSymbol
             && !variable.HasInternalLinkage
+            && variable.TemplateArguments.IsEmpty
             && (variable.Linkage == LanguageLinkage.C || variable.ContainingSymbol is null || (variable.ContainingSymbol is NamespaceSymbol @namespace && @namespace.IsGlobal))
             ? variable.Name
             : new Writer(this).Append("_Z").AppendName(variable).ToString();
@@ -421,23 +445,39 @@ internal sealed class Mangler
 
     public string GetTableName(ClassSymbol @class) => new Writer(this).Append("_ZTV").AppendType(new QualifiedType(@class)).ToString();
 
+    /// <summary>Names the list of tables the constructors of the base classes use, or a table made for one of them</summary>
+    public string GetTableListName(ClassSymbol @class) => new Writer(this).Append("_ZTT").AppendType(new QualifiedType(@class)).ToString();
+
+    public string GetConstructionTableName(ClassSymbol @class, Subobject part)
+    {
+        Writer writer = new Writer(this).Append("_ZTC").AppendType(new QualifiedType(@class));
+        writer.Append(string.Create(CultureInfo.InvariantCulture, $"{part.Offset}_"));
+        return writer.AppendType(new QualifiedType(part.Class)).ToString();
+    }
+
+    public string GetTypeInfoName(TypeSymbol type) => new Writer(this).Append("_ZTI").AppendType(new QualifiedType(type)).ToString();
+
     /// <summary>Names the function that moves 'this', and the result if it has to, for a table of a base class</summary>
-    public string GetThunkName(FunctionSymbol function, string? variant, long thisOffset, long resultOffset)
+    public string GetThunkName(FunctionSymbol function, string? variant, CallOffset thisOffset, CallOffset resultOffset)
     {
         var writer = new Writer(this);
         writer.Append("_ZT");
-        if (resultOffset != 0)
+        if (!resultOffset.IsZero)
             writer.Append("c");
         writer.Append(FormatOffset(thisOffset));
-        if (resultOffset != 0)
+        if (!resultOffset.IsZero)
             writer.Append(FormatOffset(resultOffset));
         return writer.AppendEncoding(function, variant).ToString();
     }
 
     public static bool IsMain(FunctionSymbol function) => function.Name == "main" && function.ContainingSymbol is NamespaceSymbol @namespace && @namespace.IsGlobal;
 
-    private static string FormatOffset(long offset)
-        => string.Create(CultureInfo.InvariantCulture, $"h{(offset < 0 ? "n" : string.Empty)}{Math.Abs(offset)}_");
+    private static string FormatOffset(CallOffset offset)
+    {
+        return offset.Entry == 0 ? $"h{Format(offset.Fixed)}_" : $"v{Format(offset.Fixed)}_{Format(offset.Entry)}_";
+
+        static string Format(long value) => string.Create(CultureInfo.InvariantCulture, $"{(value < 0 ? "n" : string.Empty)}{Math.Abs(value)}");
+    }
 
     private static bool IsStd(Symbol symbol) => symbol is NamespaceSymbol @namespace && @namespace.IsStd;
 
@@ -458,6 +498,8 @@ internal sealed class Mangler
         Symbol local = symbol;
         while (!ReferenceEquals(local.ContainingSymbol, function))
             local = local.ContainingSymbol!;
+        if (local is ClassSymbol @class && @class.IsClosure)
+            return string.Empty;
 
         if (!_discriminators.TryGetValue(local, out int ordinal))
         {

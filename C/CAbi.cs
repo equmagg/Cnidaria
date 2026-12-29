@@ -1044,6 +1044,15 @@ internal static class CAbi
     public static int ReturnRegisterByteOffset(AbiSegment segment, int ordinal)
         => segment.UsesArm32VfpSlots && segment.Size <= 4 && (ordinal & 1) != 0 ? 4 : 0;
 
+    /// <summary>Gets the register a landing pad gets the selector of the clause that matched in, behind the one with the exception</summary>
+    public static MachineRegister LandingPadSelectorRegister(TargetInfo target)
+        => target switch
+        {
+            _ when target.IsX86 => target.PointerSize == 4 || target.OperatingSystem == OperatingSystemKind.Windows ? MachineRegister.X2 : MachineRegister.X3,
+            _ when target.IsArm => MachineRegister.X1,
+            _ => MachineRegister.X11,
+        };
+
     public static MachineRegister ReturnRegister(AbiSegment segment, int ordinal)
     {
         if (ordinal >= 0 && ordinal < segment.ReturnRegisters.Length)

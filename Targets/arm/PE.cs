@@ -50,7 +50,7 @@ internal static class ArmPortableExecutableWriter
         if ((imageBase & 65535) != 0 || obj.Target.Is32Bit && imageBase > uint.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(imageBase));
 
-        var imports = PeImport.Merge(PeImportTable.Kernel32Imports.Concat(obj.Imports).Concat(additionalImports ?? Array.Empty<PeImport>()));
+        var imports = PeImport.Merge(PeImportTable.GetSystemImports(obj.Target.Is64Bit).Concat(obj.Imports).Concat(additionalImports ?? Array.Empty<PeImport>()));
         var dataImports = imports.Where(static import => import.IsData).Select(static import => import.SymbolName).ToHashSet(StringComparer.Ordinal);
         foreach (var relocation in obj.DataSections.SelectMany(static section => section.Relocations))
         {

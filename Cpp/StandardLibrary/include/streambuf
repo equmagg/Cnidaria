@@ -1,0 +1,224 @@
+#pragma once
+
+#include <iosfwd>
+#include <stdexcept>
+#include <string_view>
+
+namespace std
+{
+/// <summary>Holds what does not depend on the characters of a stream</summary>
+struct __ios_state
+{
+    unsigned int flags;
+    unsigned int state;
+    unsigned int exceptions;
+    streamsize precision;
+    streamsize width;
+};
+
+/// <summary>Chooses the constructors of a stream that uses the state of another one</summary>
+struct __shared_state {};
+
+class ios_base
+{
+public:
+    class failure : public runtime_error
+    {
+    public:
+        using runtime_error::runtime_error;
+    };
+
+    using fmtflags = unsigned int;
+    static constexpr fmtflags boolalpha = 1 << 0;
+    static constexpr fmtflags dec = 1 << 1;
+    static constexpr fmtflags hex = 1 << 2;
+    static constexpr fmtflags oct = 1 << 3;
+    static constexpr fmtflags fixed = 1 << 4;
+    static constexpr fmtflags scientific = 1 << 5;
+    static constexpr fmtflags left = 1 << 6;
+    static constexpr fmtflags right = 1 << 7;
+    static constexpr fmtflags internal = 1 << 8;
+    static constexpr fmtflags showbase = 1 << 9;
+    static constexpr fmtflags showpoint = 1 << 10;
+    static constexpr fmtflags showpos = 1 << 11;
+    static constexpr fmtflags skipws = 1 << 12;
+    static constexpr fmtflags unitbuf = 1 << 13;
+    static constexpr fmtflags uppercase = 1 << 14;
+    static constexpr fmtflags basefield = dec | hex | oct;
+    static constexpr fmtflags floatfield = fixed | scientific;
+    static constexpr fmtflags adjustfield = left | right | internal;
+
+    using iostate = unsigned int;
+    static constexpr iostate goodbit = 0;
+    static constexpr iostate badbit = 1 << 0;
+    static constexpr iostate eofbit = 1 << 1;
+    static constexpr iostate failbit = 1 << 2;
+
+    using openmode = unsigned int;
+    static constexpr openmode app = 1 << 0;
+    static constexpr openmode ate = 1 << 1;
+    static constexpr openmode binary = 1 << 2;
+    static constexpr openmode in = 1 << 3;
+    static constexpr openmode out = 1 << 4;
+    static constexpr openmode trunc = 1 << 5;
+
+    enum seekdir { beg, cur, end };
+
+    ios_base(const ios_base&) = delete;
+    ios_base& operator=(const ios_base&) = delete;
+    virtual ~ios_base() {}
+
+    fmtflags flags() const { return _state->flags; }
+    fmtflags flags(fmtflags flags)
+    {
+        const fmtflags previous = _state->flags;
+        _state->flags = flags;
+        return previous;
+    }
+    fmtflags setf(fmtflags flags) { return this->flags(_state->flags | flags); }
+    fmtflags setf(fmtflags flags, fmtflags mask) { return this->flags((_state->flags & ~mask) | (flags & mask)); }
+    void unsetf(fmtflags mask) { _state->flags &= ~mask; }
+    streamsize precision() const { return _state->precision; }
+    streamsize precision(streamsize precision)
+    {
+        const streamsize previous = _state->precision;
+        _state->precision = precision;
+        return previous;
+    }
+    streamsize width() const { return _state->width; }
+    streamsize width(streamsize width)
+    {
+        const streamsize previous = _state->width;
+        _state->width = width;
+        return previous;
+    }
+
+    // Nothing is held back from the streams of C
+    static bool sync_with_stdio(bool = true) { return true; }
+
+protected:
+    explicit ios_base(__ios_state* state) noexcept : _state(state) {}
+
+    __ios_state* _state;
+};
+
+template<class CharT, class Traits>
+class basic_streambuf
+{
+public:
+    using char_type = CharT;
+    using traits_type = Traits;
+    using int_type = typename Traits::int_type;
+    using pos_type = typename Traits::pos_type;
+    using off_type = typename Traits::off_type;
+
+    virtual ~basic_streambuf() {}
+
+    basic_streambuf* pubsetbuf(CharT* buffer, streamsize size) { return setbuf(buffer, size); }
+    pos_type pubseekoff(off_type offset, ios_base::seekdir origin, ios_base::openmode which = ios_base::in | ios_base::out) { return seekoff(offset, origin, which); }
+    pos_type pubseekpos(pos_type position, ios_base::openmode which = ios_base::in | ios_base::out) { return seekpos(position, which); }
+    int pubsync() { return sync(); }
+
+    streamsize in_avail() { return _next < _inputEnd ? _inputEnd - _next : showmanyc(); }
+    int_type sgetc() { return _next < _inputEnd ? Traits::to_int_type(*_next) : underflow(); }
+    int_type sbumpc() { return _next < _inputEnd ? Traits::to_int_type(*_next++) : uflow(); }
+    int_type snextc() { return Traits::eq_int_type(sbumpc(), Traits::eof()) ? Traits::eof() : sgetc(); }
+    streamsize sgetn(CharT* target, streamsize count) { return xsgetn(target, count); }
+    int_type sputbackc(CharT value) { return _input < _next && Traits::eq(_next[-1], value) ? Traits::to_int_type(*--_next) : pbackfail(Traits::to_int_type(value)); }
+    int_type sungetc() { return _input < _next ? Traits::to_int_type(*--_next) : pbackfail(); }
+    int_type sputc(CharT value)
+    {
+        if (_put == _outputEnd)
+            return overflow(Traits::to_int_type(value));
+        *_put++ = value;
+        return Traits::to_int_type(value);
+    }
+    streamsize sputn(const CharT* text, streamsize count) { return xsputn(text, count); }
+
+protected:
+    basic_streambuf() noexcept : _input(nullptr), _next(nullptr), _inputEnd(nullptr), _output(nullptr), _put(nullptr), _outputEnd(nullptr) {}
+    basic_streambuf(const basic_streambuf&) = default;
+    basic_streambuf& operator=(const basic_streambuf&) = default;
+
+    CharT* eback() const { return _input; }
+    CharT* gptr() const { return _next; }
+    CharT* egptr() const { return _inputEnd; }
+    void gbump(int count) { _next += count; }
+    void setg(CharT* start, CharT* next, CharT* end)
+    {
+        _input = start;
+        _next = next;
+        _inputEnd = end;
+    }
+    CharT* pbase() const { return _output; }
+    CharT* pptr() const { return _put; }
+    CharT* epptr() const { return _outputEnd; }
+    void pbump(int count) { _put += count; }
+    void setp(CharT* start, CharT* end)
+    {
+        _output = _put = start;
+        _outputEnd = end;
+    }
+
+    virtual basic_streambuf* setbuf(CharT*, streamsize) { return this; }
+    virtual pos_type seekoff(off_type, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out) { return pos_type(-1); }
+    virtual pos_type seekpos(pos_type, ios_base::openmode = ios_base::in | ios_base::out) { return pos_type(-1); }
+    virtual int sync() { return 0; }
+    virtual streamsize showmanyc() { return 0; }
+    virtual int_type underflow() { return Traits::eof(); }
+    virtual int_type uflow() { return Traits::eq_int_type(underflow(), Traits::eof()) ? Traits::eof() : Traits::to_int_type(*_next++); }
+    virtual int_type pbackfail(int_type = Traits::eof()) { return Traits::eof(); }
+    virtual int_type overflow(int_type = Traits::eof()) { return Traits::eof(); }
+
+    virtual streamsize xsgetn(CharT* target, streamsize count)
+    {
+        streamsize done = 0;
+        while (done < count)
+        {
+            if (const streamsize ready = std::min<streamsize>(_inputEnd - _next, count - done); ready > 0)
+            {
+                Traits::copy(target + done, _next, static_cast<size_t>(ready));
+                _next += ready;
+                done += ready;
+                continue;
+            }
+
+            const int_type value = uflow();
+            if (Traits::eq_int_type(value, Traits::eof()))
+                break;
+            target[done++] = Traits::to_char_type(value);
+        }
+
+        return done;
+    }
+
+    virtual streamsize xsputn(const CharT* text, streamsize count)
+    {
+        streamsize done = 0;
+        while (done < count)
+        {
+            if (const streamsize room = std::min<streamsize>(_outputEnd - _put, count - done); room > 0)
+            {
+                Traits::copy(_put, text + done, static_cast<size_t>(room));
+                _put += room;
+                done += room;
+                continue;
+            }
+
+            if (Traits::eq_int_type(overflow(Traits::to_int_type(text[done])), Traits::eof()))
+                break;
+            ++done;
+        }
+
+        return done;
+    }
+
+private:
+    CharT* _input;
+    CharT* _next;
+    CharT* _inputEnd;
+    CharT* _output;
+    CharT* _put;
+    CharT* _outputEnd;
+};
+}

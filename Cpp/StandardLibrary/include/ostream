@@ -1,0 +1,301 @@
+#pragma once
+
+#include <ios>
+#include <stdint.h>
+#include <stdio.h>
+#include <string>
+
+namespace std
+{
+template<class CharT, class Traits>
+class basic_ostream : public basic_ios<CharT, Traits>
+{
+    using Buffer = basic_streambuf<CharT, Traits>;
+
+public:
+    /// <summary>Prepares a stream for output, and flushes one that wants it afterwards</summary>
+    class sentry
+    {
+    public:
+        explicit sentry(basic_ostream& stream) : _stream(stream)
+        {
+            if (stream.good() && stream.tie() != nullptr)
+                stream.tie()->flush();
+            if (!stream.good())
+                stream.setstate(ios_base::failbit);
+            _isReady = stream.good();
+        }
+        ~sentry()
+        {
+            // The state tells about a failure, which must not leave as an exception here
+            try
+            {
+                if ((_stream.flags() & ios_base::unitbuf) != 0 && _stream.good())
+                    _stream.flush();
+            }
+            catch (...)
+            {
+            }
+        }
+        sentry(const sentry&) = delete;
+        sentry& operator=(const sentry&) = delete;
+        explicit operator bool() const { return _isReady; }
+
+    private:
+        basic_ostream& _stream;
+        bool _isReady;
+    };
+
+    explicit basic_ostream(Buffer* buffer) : basic_ios<CharT, Traits>(buffer) {}
+
+    basic_ostream& operator<<(basic_ostream& (*function)(basic_ostream&)) { return function(*this); }
+    basic_ostream& operator<<(basic_ios<CharT, Traits>& (*function)(basic_ios<CharT, Traits>&))
+    {
+        function(*this);
+        return *this;
+    }
+    basic_ostream& operator<<(ios_base& (*function)(ios_base&))
+    {
+        function(*this);
+        return *this;
+    }
+
+    basic_ostream& operator<<(bool value) { return (this->flags() & ios_base::boolalpha) != 0 ? write_text(value ? "true" : "false") : write_integer(static_cast<unsigned long>(value), false); }
+    basic_ostream& operator<<(short value) { return write_signed<unsigned short>(value); }
+    basic_ostream& operator<<(unsigned short value) { return write_integer(static_cast<unsigned long>(value), false); }
+    basic_ostream& operator<<(int value) { return write_signed<unsigned int>(value); }
+    basic_ostream& operator<<(unsigned int value) { return write_integer(static_cast<unsigned long>(value), false); }
+    basic_ostream& operator<<(long value) { return write_signed<unsigned long>(value); }
+    basic_ostream& operator<<(unsigned long value) { return write_integer(value, false); }
+    basic_ostream& operator<<(long long value) { return write_signed<unsigned long long>(value); }
+    basic_ostream& operator<<(unsigned long long value) { return write_integer(value, false); }
+    basic_ostream& operator<<(float value) { return write_floating(value); }
+    basic_ostream& operator<<(double value) { return write_floating(value); }
+    basic_ostream& operator<<(long double value) { return write_floating(static_cast<double>(value)); }
+    basic_ostream& operator<<(nullptr_t) { return write_text("nullptr"); }
+    basic_ostream& operator<<(const void* value)
+    {
+        const ios_base::fmtflags flags = this->flags();
+        this->flags((flags & ~(ios_base::basefield | ios_base::uppercase)) | ios_base::hex | ios_base::showbase);
+        write_integer(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(value)), false);
+        this->flags(flags);
+        return *this;
+    }
+    basic_ostream& operator<<(Buffer* source)
+    {
+        const sentry ready(*this);
+        bool hasWritten = false;
+        if (ready && source != nullptr)
+        {
+            for (auto value = source->sgetc(); !Traits::eq_int_type(value, Traits::eof()); value = source->snextc())
+            {
+                if (Traits::eq_int_type(this->rdbuf()->sputc(Traits::to_char_type(value)), Traits::eof()))
+                    break;
+                hasWritten = true;
+            }
+        }
+
+        if (!hasWritten)
+            this->setstate(source == nullptr ? ios_base::badbit : ios_base::failbit);
+        return *this;
+    }
+
+    basic_ostream& put(CharT value) { return write(&value, 1); }
+    basic_ostream& write(const CharT* text, streamsize count)
+    {
+        const sentry ready(*this);
+        if (ready && this->rdbuf()->sputn(text, count) != count)
+            this->setstate(ios_base::badbit);
+        return *this;
+    }
+    basic_ostream& flush()
+    {
+        if (this->rdbuf() != nullptr && this->rdbuf()->pubsync() == -1)
+            this->setstate(ios_base::badbit);
+        return *this;
+    }
+
+    streampos tellp() { return this->fail() ? streampos(-1) : this->rdbuf()->pubseekoff(0, ios_base::cur, ios_base::out); }
+    basic_ostream& seekp(streampos position)
+    {
+        if (!this->fail() && this->rdbuf()->pubseekpos(position, ios_base::out) == streampos(-1))
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+    basic_ostream& seekp(streamoff offset, ios_base::seekdir origin)
+    {
+        if (!this->fail() && this->rdbuf()->pubseekoff(offset, origin, ios_base::out) == streampos(-1))
+            this->setstate(ios_base::failbit);
+        return *this;
+    }
+
+    /// <summary>Writes text with the padding the width asks for, which for internal adjustment goes behind a prefix</summary>
+    template<class C>
+    basic_ostream& __write_padded(const C* text, size_t size, size_t prefix = 0)
+    {
+        const sentry ready(*this);
+        if (!ready)
+            return *this;
+
+        const size_t width = this->width() > 0 ? static_cast<size_t>(this->width()) : 0;
+        const size_t padding = width > size ? width - size : 0;
+        const ios_base::fmtflags adjustment = this->flags() & ios_base::adjustfield;
+        const size_t before = adjustment == ios_base::left ? size : adjustment == ios_base::internal ? prefix : 0;
+        this->width(0);
+        if (!put_text(text, before) || !put_fill(padding) || !put_text(text + before, size - before))
+            this->setstate(ios_base::badbit);
+        return *this;
+    }
+
+protected:
+    basic_ostream(basic_ios<CharT, Traits>& other, __shared_state state) : basic_ios<CharT, Traits>(other, state) {}
+
+private:
+    template<class C>
+    bool put_text(const C* text, size_t size)
+    {
+        if constexpr (is_same_v<C, CharT>)
+        {
+            return size == 0 || this->rdbuf()->sputn(text, static_cast<streamsize>(size)) == static_cast<streamsize>(size);
+        }
+        else
+        {
+            for (; size != 0; --size, ++text)
+            {
+                if (Traits::eq_int_type(this->rdbuf()->sputc(this->widen(*text)), Traits::eof()))
+                    return false;
+            }
+
+            return true;
+        }
+    }
+
+    bool put_fill(size_t count)
+    {
+        const CharT fill = this->fill();
+        for (; count != 0; --count)
+        {
+            if (Traits::eq_int_type(this->rdbuf()->sputc(fill), Traits::eof()))
+                return false;
+        }
+
+        return true;
+    }
+
+    basic_ostream& write_text(const char* text) { return __write_padded(text, strlen(text)); }
+
+    // Numbers in other bases show the bits of the type
+    template<class Number, class T>
+    basic_ostream& write_signed(T value)
+    {
+        using Wide = conditional_t<(sizeof(T) > sizeof(long)), unsigned long long, unsigned long>;
+        const ios_base::fmtflags base = this->flags() & ios_base::basefield;
+        const bool isNegative = value < 0 && base != ios_base::hex && base != ios_base::oct;
+        const Number bits = static_cast<Number>(value);
+        return write_integer(static_cast<Wide>(isNegative ? static_cast<Number>(0 - bits) : bits), isNegative, true);
+    }
+
+    template<class Number>
+    basic_ostream& write_integer(Number value, bool isNegative, bool isSigned = false)
+    {
+        const ios_base::fmtflags flags = this->flags();
+        const ios_base::fmtflags base = flags & ios_base::basefield;
+        const bool isUpper = (flags & ios_base::uppercase) != 0;
+        char buffer[sizeof(Number) * 3 + 3];
+        char* end = buffer + sizeof(buffer);
+        char* start;
+        size_t prefix = 0;
+        if (base == ios_base::hex)
+        {
+            start = std::__write_digits(end, value, 16, isUpper ? "0123456789ABCDEF" : "0123456789abcdef");
+            if ((flags & ios_base::showbase) != 0 && value != 0)
+            {
+                *--start = isUpper ? 'X' : 'x';
+                *--start = '0';
+                prefix = 2;
+            }
+        }
+        else if (base == ios_base::oct)
+        {
+            start = std::__write_digits(end, value, 8);
+            if ((flags & ios_base::showbase) != 0 && value != 0)
+                *--start = '0';
+        }
+        else
+        {
+            start = std::__write_digits(end, value);
+            if (isNegative || (isSigned && (flags & ios_base::showpos) != 0))
+            {
+                *--start = isNegative ? '-' : '+';
+                prefix = 1;
+            }
+        }
+
+        return __write_padded(start, static_cast<size_t>(end - start), prefix);
+    }
+
+    basic_ostream& write_floating(double value)
+    {
+        const ios_base::fmtflags flags = this->flags();
+        const ios_base::fmtflags kind = flags & ios_base::floatfield;
+        char format[8];
+        char* next = format;
+        *next++ = '%';
+        if ((flags & ios_base::showpos) != 0)
+            *next++ = '+';
+        if ((flags & ios_base::showpoint) != 0)
+            *next++ = '#';
+        if (kind != ios_base::floatfield)
+        {
+            *next++ = '.';
+            *next++ = '*';
+        }
+
+        const char letter = kind == ios_base::fixed ? 'f' : kind == ios_base::scientific ? 'e' : kind == 0 ? 'g' : 'a';
+        *next++ = (flags & ios_base::uppercase) != 0 ? static_cast<char>(letter - 'a' + 'A') : letter;
+        *next = '\0';
+
+        char buffer[64];
+        const int precision = static_cast<int>(this->precision());
+        const auto print = [&](char* target, size_t size) { return kind == ios_base::floatfield ? snprintf(target, size, format, value) : snprintf(target, size, format, precision, value); };
+        const size_t size = static_cast<size_t>(print(buffer, sizeof(buffer)));
+        const size_t prefix = buffer[0] == '-' || buffer[0] == '+' ? 1 : 0;
+        if (size < sizeof(buffer))
+            return __write_padded(buffer, size, prefix);
+
+        string text(size, '\0');
+        print(text.data(), size + 1);
+        return __write_padded(text.data(), size, prefix);
+    }
+};
+
+template<class C, class T> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, C value) { return stream.__write_padded(&value, 1); }
+template<class C, class T> requires (!is_same_v<C, char>) basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, char value) { return stream.__write_padded(&value, 1); }
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>& stream, signed char value) { return stream << static_cast<char>(value); }
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>& stream, unsigned char value) { return stream << static_cast<char>(value); }
+template<class C, class T> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, const C* text) { return stream.__write_padded(text, T::length(text)); }
+template<class C, class T> requires (!is_same_v<C, char>) basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, const char* text) { return stream.__write_padded(text, strlen(text)); }
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>& stream, const signed char* text) { return stream << reinterpret_cast<const char*>(text); }
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>& stream, const unsigned char* text) { return stream << reinterpret_cast<const char*>(text); }
+
+// Characters of other kinds would come out as numbers, and pointers to them as addresses
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, wchar_t) = delete;
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, char8_t) = delete;
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, char16_t) = delete;
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, char32_t) = delete;
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, const wchar_t*) = delete;
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, const char8_t*) = delete;
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, const char16_t*) = delete;
+template<class T> basic_ostream<char, T>& operator<<(basic_ostream<char, T>&, const char32_t*) = delete;
+
+template<class S, class T> requires (!is_lvalue_reference_v<S> && is_base_of_v<ios_base, S> && requires(S& stream, const T& value) { stream << value; })
+S&& operator<<(S&& stream, const T& value)
+{
+    stream << value;
+    return std::move(stream);
+}
+
+template<class C, class T> basic_ostream<C, T>& endl(basic_ostream<C, T>& stream) { return stream.put(stream.widen('\n')).flush(); }
+template<class C, class T> basic_ostream<C, T>& ends(basic_ostream<C, T>& stream) { return stream.put(C()); }
+template<class C, class T> basic_ostream<C, T>& flush(basic_ostream<C, T>& stream) { return stream.flush(); }
+}

@@ -1,0 +1,373 @@
+#pragma once
+
+#include <iterator>
+#include <limits>
+#include <new>
+#include <string.h>
+#include <utility>
+
+namespace std
+{
+template<class T, class... Args>
+constexpr T* construct_at(T* place, Args&&... args) noexcept(is_nothrow_constructible_v<T, Args...>)
+{
+    return ::new (static_cast<void*>(place)) T(std::forward<Args>(args)...);
+}
+
+template<class It> constexpr void destroy(It first, It last);
+template<class T>
+constexpr void destroy_at(T* place)
+{
+    if constexpr (is_array_v<T>)
+        std::destroy(std::begin(*place), std::end(*place));
+    else
+        place->~T();
+}
+
+template<class It>
+constexpr void destroy(It first, It last)
+{
+    if constexpr (!is_trivially_destructible_v<__value_of<It>>)
+    {
+        for (; first != last; ++first)
+            std::destroy_at(std::addressof(*first));
+    }
+}
+
+template<class It, class Size>
+constexpr It destroy_n(It first, Size count)
+{
+    for (; count > 0; --count, (void)++first)
+        std::destroy_at(std::addressof(*first));
+    return first;
+}
+
+template<class T>
+class allocator
+{
+public:
+    using value_type = T;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using propagate_on_container_move_assignment = true_type;
+
+    constexpr allocator() noexcept = default;
+    constexpr allocator(const allocator&) noexcept = default;
+    template<class U> constexpr allocator(const allocator<U>&) noexcept {}
+    allocator& operator=(const allocator&) = default;
+
+    [[nodiscard]] T* allocate(size_t count)
+    {
+        static_assert(sizeof(T) != 0, "Memory for an incomplete type cannot be allocated.");
+        if (count > static_cast<size_t>(-1) / sizeof(T))
+            throw bad_array_new_length();
+        if constexpr (alignof(T) > alignof(max_align_t))
+            return static_cast<T*>(::operator new(count * sizeof(T), align_val_t(alignof(T))));
+        else
+            return static_cast<T*>(::operator new(count * sizeof(T)));
+    }
+
+    void deallocate(T* memory, size_t)
+    {
+        if constexpr (alignof(T) > alignof(max_align_t))
+            ::operator delete(memory, align_val_t(alignof(T)));
+        else
+            ::operator delete(memory);
+    }
+
+    template<class U> friend constexpr bool operator==(const allocator&, const allocator<U>&) noexcept { return true; }
+};
+
+template<class A> struct allocator_traits;
+template<template<class, class...> class A, class T, class... Rest, class U>
+A<U, Rest...> __rebind(const A<T, Rest...>&, type_identity<U>);
+
+template<class A, class U> struct __rebind_allocator { using type = decltype(std::__rebind(declval<const A&>(), type_identity<U>())); };
+template<class A, class U> requires requires { typename A::template rebind<U>::other; }
+struct __rebind_allocator<A, U> { using type = typename A::template rebind<U>::other; };
+
+template<class A>
+struct allocator_traits
+{
+private:
+    template<class B> struct pointer_of { using type = typename B::value_type*; };
+    template<class B> requires requires { typename B::pointer; } struct pointer_of<B> { using type = typename B::pointer; };
+    template<class B> struct copies : false_type {};
+    template<class B> requires requires { typename B::propagate_on_container_copy_assignment; } struct copies<B> : B::propagate_on_container_copy_assignment {};
+    template<class B> struct moves : false_type {};
+    template<class B> requires requires { typename B::propagate_on_container_move_assignment; } struct moves<B> : B::propagate_on_container_move_assignment {};
+    template<class B> struct swaps : false_type {};
+    template<class B> requires requires { typename B::propagate_on_container_swap; } struct swaps<B> : B::propagate_on_container_swap {};
+    template<class B> struct equals : bool_constant<is_empty_v<B>> {};
+    template<class B> requires requires { typename B::is_always_equal; } struct equals<B> : B::is_always_equal {};
+
+public:
+    using allocator_type = A;
+    using value_type = typename A::value_type;
+    using pointer = typename pointer_of<A>::type;
+    using const_pointer = const value_type*;
+    using void_pointer = void*;
+    using const_void_pointer = const void*;
+    using difference_type = ptrdiff_t;
+    using size_type = size_t;
+    using propagate_on_container_copy_assignment = bool_constant<copies<A>::value>;
+    using propagate_on_container_move_assignment = bool_constant<moves<A>::value>;
+    using propagate_on_container_swap = bool_constant<swaps<A>::value>;
+    using is_always_equal = bool_constant<equals<A>::value>;
+    template<class U> using rebind_alloc = typename __rebind_allocator<A, U>::type;
+    template<class U> using rebind_traits = allocator_traits<rebind_alloc<U>>;
+
+    [[nodiscard]] static constexpr pointer allocate(A& allocator, size_t count) { return allocator.allocate(count); }
+    static constexpr void deallocate(A& allocator, pointer memory, size_t count) { allocator.deallocate(memory, count); }
+
+    template<class T, class... Args>
+    static constexpr void construct(A& allocator, T* place, Args&&... args)
+    {
+        if constexpr (requires { allocator.construct(place, std::forward<Args>(args)...); })
+            allocator.construct(place, std::forward<Args>(args)...);
+        else
+            std::construct_at(place, std::forward<Args>(args)...);
+    }
+
+    template<class T>
+    static constexpr void destroy(A& allocator, T* place)
+    {
+        if constexpr (requires { allocator.destroy(place); })
+            allocator.destroy(place);
+        else
+            std::destroy_at(place);
+    }
+
+    static constexpr size_t max_size(const A& allocator) noexcept
+    {
+        if constexpr (requires { allocator.max_size(); })
+            return allocator.max_size();
+        else
+            return static_cast<size_t>(numeric_limits<ptrdiff_t>::max()) / sizeof(value_type);
+    }
+
+    static constexpr A select_on_container_copy_construction(const A& allocator)
+    {
+        if constexpr (requires { allocator.select_on_container_copy_construction(); })
+            return allocator.select_on_container_copy_construction();
+        else
+            return allocator;
+    }
+};
+
+template<class A> concept __allocator = requires(A& allocator, size_t count) { typename A::value_type; allocator.allocate(count); };
+
+/// <summary>Tests for objects a copy of their bytes can stand in for, with nothing left to destroy</summary>
+template<class T> constexpr bool __is_relocatable = is_trivially_move_constructible_v<T> && is_trivially_destructible_v<T>;
+
+template<class A, class T>
+void __destroy_range(A& allocator, T* first, T* last)
+{
+    if constexpr (!is_trivially_destructible_v<T>)
+    {
+        for (; first != last; ++first)
+            allocator_traits<A>::destroy(allocator, first);
+    }
+}
+
+template<class A, class It, class T>
+T* __construct_copies(A& allocator, It first, It last, T* target)
+{
+    if constexpr (__is_contiguous<It> && is_same_v<__value_of<It>, T> && is_trivially_copy_constructible_v<T>)
+    {
+        const size_t count = static_cast<size_t>(last - first);
+        if (count != 0)
+            memmove(static_cast<void*>(target), std::to_address(first), count * sizeof(T));
+        return target + count;
+    }
+    else
+    {
+        T* current = target;
+        try
+        {
+            for (; first != last; ++first, (void)++current)
+                allocator_traits<A>::construct(allocator, current, *first);
+        }
+        catch (...)
+        {
+            std::__destroy_range(allocator, target, current);
+            throw;
+        }
+
+        return current;
+    }
+}
+
+/// <summary>Moves objects to new memory and ends those in the old, which stay as they are when that throws</summary>
+template<class A, class T>
+void __relocate(A& allocator, T* first, T* last, T* target)
+{
+    if constexpr (__is_relocatable<T>)
+    {
+        if (first != last)
+            memcpy(static_cast<void*>(target), first, static_cast<size_t>(last - first) * sizeof(T));
+    }
+    else if constexpr (is_nothrow_move_constructible_v<T>)
+    {
+        for (; first != last; ++first, ++target)
+        {
+            allocator_traits<A>::construct(allocator, target, std::move(*first));
+            allocator_traits<A>::destroy(allocator, first);
+        }
+    }
+    else
+    {
+        if constexpr (is_copy_constructible_v<T>)
+            std::__construct_copies(allocator, first, last, target);
+        else
+            std::__construct_copies(allocator, std::make_move_iterator(first), std::make_move_iterator(last), target);
+        std::__destroy_range(allocator, first, last);
+    }
+}
+
+/// <summary>Makes a node of a container with its value</summary>
+template<class A, class... Args>
+auto __create_node(A& allocator, Args&&... args)
+{
+    using Memory = allocator_traits<A>;
+    auto node = Memory::allocate(allocator, 1);
+    try
+    {
+        std::construct_at(node);
+        Memory::construct(allocator, std::addressof(node->value), std::forward<Args>(args)...);
+    }
+    catch (...)
+    {
+        Memory::deallocate(allocator, node, 1);
+        throw;
+    }
+
+    return node;
+}
+
+/// <summary>Makes objects one behind the other while there are more, and ends them all when one throws</summary>
+template<class It, class Make>
+It __construct_range(It first, Make make)
+{
+    It current = first;
+    try
+    {
+        while (make(current))
+            ++current;
+    }
+    catch (...)
+    {
+        std::destroy(first, current);
+        throw;
+    }
+
+    return current;
+}
+
+template<class It, class Out>
+Out uninitialized_copy(It first, It last, Out target)
+{
+    using T = __value_of<Out>;
+    if constexpr (is_pointer_v<Out>)
+    {
+        allocator<T> allocator;
+        return std::__construct_copies(allocator, first, last, target);
+    }
+    else
+    {
+        return std::__construct_range(target, [&](Out& current)
+        {
+            if (first == last)
+                return false;
+            std::construct_at(std::addressof(*current), *first);
+            ++first;
+            return true;
+        });
+    }
+}
+
+template<class It, class Size, class Out>
+Out uninitialized_copy_n(It first, Size count, Out target)
+{
+    return std::__construct_range(target, [&](Out& current)
+    {
+        if (count <= 0)
+            return false;
+        std::construct_at(std::addressof(*current), *first);
+        ++first;
+        --count;
+        return true;
+    });
+}
+
+template<class It, class Out>
+Out uninitialized_move(It first, It last, Out target) { return std::uninitialized_copy(std::make_move_iterator(first), std::make_move_iterator(last), target); }
+
+template<class It, class T>
+void uninitialized_fill(It first, It last, const T& value)
+{
+    std::__construct_range(first, [&](It& current)
+    {
+        if (current == last)
+            return false;
+        std::construct_at(std::addressof(*current), value);
+        return true;
+    });
+}
+
+template<class It, class Size, class T>
+It uninitialized_fill_n(It first, Size count, const T& value)
+{
+    return std::__construct_range(first, [&](It& current)
+    {
+        if (count <= 0)
+            return false;
+        std::construct_at(std::addressof(*current), value);
+        --count;
+        return true;
+    });
+}
+
+template<class It>
+void uninitialized_default_construct(It first, It last)
+{
+    std::__construct_range(first, [&](It& current)
+    {
+        if (current == last)
+            return false;
+        ::new (static_cast<void*>(std::addressof(*current))) __value_of<It>;
+        return true;
+    });
+}
+
+template<class It>
+void uninitialized_value_construct(It first, It last)
+{
+    std::__construct_range(first, [&](It& current)
+    {
+        if (current == last)
+            return false;
+        std::construct_at(std::addressof(*current));
+        return true;
+    });
+}
+
+struct allocator_arg_t { explicit allocator_arg_t() = default; };
+inline constexpr allocator_arg_t allocator_arg{};
+template<class T, class A> constexpr bool uses_allocator_v = false;
+template<class T, class A> requires requires { typename T::allocator_type; }
+constexpr bool uses_allocator_v<T, A> = is_convertible_v<A, typename T::allocator_type>;
+template<class T, class A> struct uses_allocator : bool_constant<uses_allocator_v<T, A>> {};
+
+// Finds the key in what associative containers hold
+struct __identity_key
+{
+    template<class T> constexpr const T& operator()(const T& value) const noexcept { return value; }
+};
+struct __first_key
+{
+    template<class K, class V> constexpr const K& operator()(const pair<K, V>& value) const noexcept { return value.first; }
+};
+template<class It> using __key_of = remove_const_t<typename __value_of<It>::first_type>;
+template<class It> using __mapped_of = typename __value_of<It>::second_type;
+}

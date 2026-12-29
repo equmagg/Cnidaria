@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Cnidaria.Arm;
 using Cnidaria.RiscV;
 using Cnidaria.X86;
@@ -110,13 +111,15 @@ public sealed class StaticLinkerOptions
         InliningOptions? inlining = null,
         TrimmingOptions? trimming = null,
         GimplePipelineOptions? gimple = null,
-        IEnumerable<TranslationUnit>? libraryTranslationUnits = null)
+        IEnumerable<TranslationUnit>? libraryTranslationUnits = null,
+        CancellationToken cancellationToken = default)
     {
         CompilationOptions = new CompilationOptions(
             target ?? throw new ArgumentNullException(nameof(target)),
             inlining,
             trimming,
-            gimple);
+            gimple,
+            cancellationToken);
         IncludeFiles = includeFiles?.ToImmutableArray() ?? ImmutableArray<IncludeFile>.Empty;
         IncludeSearchPaths = includeSearchPaths?.ToImmutableArray() ?? ImmutableArray<string>.Empty;
         IncludeResolver = includeResolver;
@@ -223,7 +226,7 @@ public static class StaticLinker
             var program = RegisterBytecodeCodeGenerator.Generate(units, options.EmitStartup ? options.EntryFunctionName : null);
             return Success(program, selected, diagnostics);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException)
         {
             diagnostics.Add(CodeGenerationError(selected[0].Source.FilePath, exception));
             return Failure<RegisterBytecodeProgram>(diagnostics);
@@ -248,8 +251,8 @@ public static class StaticLinker
         if (HasErrors(diagnostics))
             return Failure<X86Program>(diagnostics);
 
-        var userObjects = GenerateX86Objects(inputs.UserUnits, primaryIndex, options, diagnostics);
-        var libraryObjects = GenerateX86Objects(inputs.LibraryUnits, -1, options, diagnostics);
+        var userObjects = GenerateX86Objects(inputs.UserUnits, primaryIndex, options, NeedsUnwindTables(inputs, options), diagnostics);
+        var libraryObjects = GenerateX86Objects(inputs.LibraryUnits, -1, options, NeedsUnwindTables(inputs, options), diagnostics);
         if (HasErrors(diagnostics))
             return Failure<X86Program>(diagnostics);
 
@@ -273,9 +276,9 @@ public static class StaticLinker
         try
         {
             var program = X86ObjectComposer.Compose(selected[0].Object, selected.Skip(1).Select(static item => item.Object).ToArray());
-            return Success(HideSymbols(program, CompilerSupportSymbols(selected, GetX86Definitions)), selected, diagnostics);
+            return Success(FinishSymbols(program, GetHiddenSymbols(selected, options, GetX86Definitions)), selected, diagnostics);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException)
         {
             diagnostics.Add(LinkerError(exception.Message));
             return Failure<X86Program>(diagnostics);
@@ -300,8 +303,8 @@ public static class StaticLinker
         if (HasErrors(diagnostics))
             return Failure<RiscVProgram>(diagnostics);
 
-        var userObjects = GenerateRiscVObjects(inputs.UserUnits, primaryIndex, options, diagnostics);
-        var libraryObjects = GenerateRiscVObjects(inputs.LibraryUnits, -1, options, diagnostics);
+        var userObjects = GenerateRiscVObjects(inputs.UserUnits, primaryIndex, options, NeedsUnwindTables(inputs, options), diagnostics);
+        var libraryObjects = GenerateRiscVObjects(inputs.LibraryUnits, -1, options, NeedsUnwindTables(inputs, options), diagnostics);
         if (HasErrors(diagnostics))
             return Failure<RiscVProgram>(diagnostics);
 
@@ -325,9 +328,9 @@ public static class StaticLinker
         try
         {
             var program = RiscVObjectComposer.Compose(selected[0].Object, selected.Skip(1).Select(static item => item.Object).ToArray());
-            return Success(HideSymbols(program, CompilerSupportSymbols(selected, GetRiscVDefinitions)), selected, diagnostics);
+            return Success(FinishSymbols(program, GetHiddenSymbols(selected, options, GetRiscVDefinitions)), selected, diagnostics);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException)
         {
             diagnostics.Add(LinkerError(exception.Message));
             return Failure<RiscVProgram>(diagnostics);
@@ -352,8 +355,8 @@ public static class StaticLinker
         if (HasErrors(diagnostics))
             return Failure<ArmProgram>(diagnostics);
 
-        var userObjects = GenerateArmObjects(inputs.UserUnits, primaryIndex, options, diagnostics);
-        var libraryObjects = GenerateArmObjects(inputs.LibraryUnits, -1, options, diagnostics);
+        var userObjects = GenerateArmObjects(inputs.UserUnits, primaryIndex, options, NeedsUnwindTables(inputs, options), diagnostics);
+        var libraryObjects = GenerateArmObjects(inputs.LibraryUnits, -1, options, NeedsUnwindTables(inputs, options), diagnostics);
         if (HasErrors(diagnostics))
             return Failure<ArmProgram>(diagnostics);
 
@@ -377,9 +380,9 @@ public static class StaticLinker
         try
         {
             var program = ArmObjectComposer.Compose(selected[0].Object, selected.Skip(1).Select(static item => item.Object).ToArray());
-            return Success(HideSymbols(program, CompilerSupportSymbols(selected, GetArmDefinitions)), selected, diagnostics);
+            return Success(FinishSymbols(program, GetHiddenSymbols(selected, options, GetArmDefinitions)), selected, diagnostics);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException)
         {
             diagnostics.Add(LinkerError(exception.Message));
             return Failure<ArmProgram>(diagnostics);
@@ -411,7 +414,7 @@ public static class StaticLinker
                 librarySources.AddRange(StandardLibrarySources.CreateFiles());
             librarySources.Add(StandardLibrarySources.CompilerSupport);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException)
         {
             diagnostics.Add(new LinkerDiagnostic(
                 DiagnosticSeverity.Error,
@@ -420,6 +423,8 @@ public static class StaticLinker
         }
 
         var libraryPrepared = GimplifyUnits(librarySources.ToImmutable(), options, diagnostics);
+        if (userPrepared.Any(UsesUnwinder) || libraryPrepared.Any(UsesUnwinder))
+            libraryPrepared = libraryPrepared.AddRange(GimplifyUnits([StandardLibrarySources.Unwinder], options, diagnostics));
         var trimming = options.CompilationOptions.Trimming;
         if (!HasErrors(diagnostics) && trimming.Enabled && (libraryPrepared.Length != 0 || !trimming.PreserveExternallyVisibleSymbols))
         {
@@ -485,6 +490,10 @@ public static class StaticLinker
             slots[i].Gimple = trimmed[i];
     }
 
+    private static bool UsesUnwinder(PreparedUnit unit)
+        => unit.SemanticModel.Compilation.GlobalScope.LookupOrdinary(UnwindTables.UnwinderName) is not null
+            || unit.Gimple.Members.Any(static member => member is GimpleFunctionDefinition function && function.Symbol?.Personality is not null);
+
     private static bool DefinesFunction(GimpleTree tree, string name)
         => tree.Members.Any(member => member is GimpleFunctionDefinition { Symbol: FunctionSymbol symbol } && symbol.Name == name);
 
@@ -527,10 +536,11 @@ public static class StaticLinker
         {
             // External definitions must survive until references from other units are known.
             compilationOptions = new CompilationOptions(compilationOptions.Target, compilationOptions.Inlining,
-                new TrimmingOptions(rootSymbols: compilationOptions.Trimming.RootSymbols), compilationOptions.Gimple);
+                new TrimmingOptions(rootSymbols: compilationOptions.Trimming.RootSymbols), compilationOptions.Gimple, compilationOptions.CancellationToken);
         }
         foreach (var source in sources)
         {
+            compilationOptions.CancellationToken.ThrowIfCancellationRequested();
             if (source is GimpleTranslationUnit lowered)
             {
                 GimpleTree prepared = lowered.Tree;
@@ -551,7 +561,7 @@ public static class StaticLinker
                     var gimple = new GimpleTree(model, prepared.Members, prepared.Diagnostics, prepared.HasInliningApplied);
                     units.Add(new PreparedUnit(source, model, FileScopeLinkageMap.Create(gimple), gimple));
                 }
-                catch (Exception exception)
+                catch (Exception exception) when (exception is not OperationCanceledException)
                 {
                     diagnostics.Add(new LinkerDiagnostic(DiagnosticSeverity.Error, LinkerStage.Lowering, exception.Message, source.FilePath));
                 }
@@ -569,13 +579,14 @@ public static class StaticLinker
                     options.IncludeResolver,
                     options.PredefinedMacros,
                     PreprocessorEnvironment.ForTarget(options.CompilationOptions.Target),
-                    options.IncludeStandardHeaders);
+                    options.IncludeStandardHeaders,
+                    compilationOptions.CancellationToken);
                 compilation = Compilation.Create(
                     new[] { tree },
                     source.FilePath,
                     compilationOptions);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new LinkerDiagnostic(
                     DiagnosticSeverity.Error,
@@ -599,7 +610,7 @@ public static class StaticLinker
                     unitHasErrors |= diagnostic.Severity == DiagnosticSeverity.Error;
                 }
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new LinkerDiagnostic(
                     DiagnosticSeverity.Error,
@@ -618,7 +629,7 @@ public static class StaticLinker
                 semanticModel = compilation.GetSemanticModel(tree);
                 linkage = FileScopeLinkageMap.Create(semanticModel);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new LinkerDiagnostic(
                     DiagnosticSeverity.Error,
@@ -632,7 +643,7 @@ public static class StaticLinker
             {
                 units.Add(new PreparedUnit(source, semanticModel, linkage, semanticModel.GetGimpleTree()));
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new LinkerDiagnostic(
                     DiagnosticSeverity.Error,
@@ -659,7 +670,7 @@ public static class StaticLinker
                     unit.Linkage,
                     GimplePipeline.Run(unit.Gimple)));
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new LinkerDiagnostic(
                     DiagnosticSeverity.Error,
@@ -720,7 +731,7 @@ public static class StaticLinker
                 if (unit.Lir.Problems.Length == 0)
                     lowered.Add(unit);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new LinkerDiagnostic(DiagnosticSeverity.Error, LinkerStage.Lowering,
                     exception.Message, unit.Source.FilePath));
@@ -758,10 +769,16 @@ public static class StaticLinker
         return primary >= 0 ? primary : 0;
     }
 
+    // Exceptions of others can pass through a shared library that has none itself
+    private static bool NeedsUnwindTables(CompiledInputs inputs, StaticLinkerOptions options)
+        => UnwindTables.IsSupported(options.CompilationOptions.Target) &&
+           (inputs.HasUnwinder || (!options.EmitStartup && options.CompilationOptions.Target.OperatingSystem is OperatingSystemKind.Linux or OperatingSystemKind.Windows));
+
     private static ImmutableArray<ObjectUnit<X86Program>> GenerateX86Objects(
         ImmutableArray<CompiledUnit> units,
         int primaryIndex,
         StaticLinkerOptions options,
+        bool emitUnwindTables,
         ImmutableArray<LinkerDiagnostic>.Builder diagnostics)
     {
         var result = ImmutableArray.CreateBuilder<ObjectUnit<X86Program>>(units.Length);
@@ -777,11 +794,12 @@ public static class StaticLinker
                         EntryFunctionName = options.EntryFunctionName,
                         IndirectExternalData = options.IndirectExternalData,
                         CLibraryStartup = options.CLibraryStartup,
+                        EmitUnwindTables = emitUnwindTables,
                         PositionIndependentCode = options.PositionIndependentCode,
                     });
                 result.Add(new ObjectUnit<X86Program>(units[i], program));
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(CodeGenerationError(units[i].Source.FilePath, exception));
             }
@@ -793,6 +811,7 @@ public static class StaticLinker
         ImmutableArray<CompiledUnit> units,
         int primaryIndex,
         StaticLinkerOptions options,
+        bool emitUnwindTables,
         ImmutableArray<LinkerDiagnostic>.Builder diagnostics)
     {
         var result = ImmutableArray.CreateBuilder<ObjectUnit<RiscVProgram>>(units.Length);
@@ -807,10 +826,11 @@ public static class StaticLinker
                         EmitStartup = options.EmitStartup && i == primaryIndex,
                         EntryFunctionName = options.EntryFunctionName,
                         CLibraryStartup = options.CLibraryStartup,
+                        EmitUnwindTables = emitUnwindTables,
                     });
                 result.Add(new ObjectUnit<RiscVProgram>(units[i], program));
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(CodeGenerationError(units[i].Source.FilePath, exception));
             }
@@ -822,6 +842,7 @@ public static class StaticLinker
         ImmutableArray<CompiledUnit> units,
         int primaryIndex,
         StaticLinkerOptions options,
+        bool emitUnwindTables,
         ImmutableArray<LinkerDiagnostic>.Builder diagnostics)
     {
         var result = ImmutableArray.CreateBuilder<ObjectUnit<ArmProgram>>(units.Length);
@@ -836,10 +857,11 @@ public static class StaticLinker
                         EmitStartup = options.EmitStartup && i == primaryIndex,
                         EntryFunctionName = options.EntryFunctionName,
                         CLibraryStartup = options.CLibraryStartup,
+                        EmitUnwindTables = emitUnwindTables,
                     });
                 result.Add(new ObjectUnit<ArmProgram>(units[i], program));
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(CodeGenerationError(units[i].Source.FilePath, exception));
             }
@@ -1065,7 +1087,8 @@ public static class StaticLinker
         if (unit.Linkage.IsInternal(symbol))
             return;
         if (symbol is FunctionSymbol { IntrinsicKind: RuntimeIntrinsicKind.BuiltinVaStart or RuntimeIntrinsicKind.BuiltinVaArg or RuntimeIntrinsicKind.CStringWrite or
-            RuntimeIntrinsicKind.HeapMap or RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore })
+            RuntimeIntrinsicKind.HeapMap or RuntimeIntrinsicKind.UnwindQuery or RuntimeIntrinsicKind.UnwindLand or RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore or
+            >= RuntimeIntrinsicKind.AtomicLoad })
             return;
         references.Add(symbol.Name);
     }
@@ -1136,35 +1159,109 @@ public static class StaticLinker
         return references.ToImmutable();
     }
 
-    private static ImmutableHashSet<string> CompilerSupportSymbols<TProgram>(
+    private static ImmutableHashSet<string> GetHiddenSymbols<TProgram>(
         ImmutableArray<ObjectUnit<TProgram>> objects,
+        StaticLinkerOptions options,
         Func<TProgram, ImmutableHashSet<string>> getDefinitions)
         where TProgram : class
-        => objects
-            .Where(static item => ReferenceEquals(item.Unit.Source, StandardLibrarySources.CompilerSupport))
-            .SelectMany(item => getDefinitions(item.Object))
-            .ToImmutableHashSet(StringComparer.Ordinal);
+    {
+        var hidden = ImmutableHashSet.CreateBuilder<string>(StringComparer.Ordinal);
+        foreach (ObjectUnit<TProgram> item in objects)
+        {
+            if (ReferenceEquals(item.Unit.Source, StandardLibrarySources.CompilerSupport) || ReferenceEquals(item.Unit.Source, StandardLibrarySources.Unwinder))
+                hidden.UnionWith(getDefinitions(item.Object));
+            if (options.EmitStartup)
+                continue;
 
-    private static X86Program HideSymbols(X86Program program, ImmutableHashSet<string> hidden)
-        => hidden.IsEmpty ? program : new X86Program(program.Target, program.Text, program.DataSections,
-            program.Symbols.Select(symbol => symbol.Binding == X86ObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
-                ? new X86ObjectSymbol(symbol.Name, symbol.SectionName, symbol.Offset, symbol.Size, X86ObjectSymbolBinding.Local, symbol.Kind)
-                : symbol).ToImmutableArray(),
-            program.EntrySymbol, program.Imports);
+            // A shared library must not offer its copy of a language's library to programs that have another one
+            if (options.LibraryTranslationUnits.Contains(item.Unit.Source))
+                hidden.UnionWith(getDefinitions(item.Object));
+            foreach (GimpleNode member in item.Unit.Gimple.InputTree.Members)
+            {
+                if (member is GimpleFunctionDefinition function && function.Symbol is not null && function.Symbol.IsMergeable)
+                    hidden.Add(function.Symbol.Name);
+                else if (member is GimpleGlobalDeclaration global)
+                    hidden.UnionWith(global.Declarators.Where(static declaration => declaration.Symbol is VariableSymbol variable && variable.IsMergeable).Select(static declaration => declaration.Symbol!.Name));
+            }
+        }
 
-    private static RiscVProgram HideSymbols(RiscVProgram program, ImmutableHashSet<string> hidden)
-        => hidden.IsEmpty ? program : new RiscVProgram(program.Target, program.Text, program.DataSections,
-            program.Symbols.Select(symbol => symbol.Binding == RVObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
+        return hidden.ToImmutable();
+    }
+
+    private static X86Program FinishSymbols(X86Program program, ImmutableHashSet<string> hidden)
+    {
+        ImmutableArray<X86DataSection> dataSections = program.DataSections;
+        IEnumerable<X86ObjectSymbol> symbols = program.Symbols.Select(Finish);
+        if (dataSections.FirstOrDefault(static section => section.Name == UnwindTables.FrameSectionName) is X86DataSection frames)
+        {
+            var functions = frames.Relocations.Where(static relocation => relocation.Kind == X86ObjectRelocationKind.PcRelative32).ToDictionary(static relocation => relocation.Offset);
+            UnwindSection header = UnwindTables.CreateHeader(frames.Data, program.Target.Endianness, field => (functions[field].SymbolName, checked((int)functions[field].Addend)));
+            dataSections = dataSections
+                .Replace(frames, new X86DataSection(frames.Name, frames.Kind, frames.Alignment, frames.Data.AddRange(new byte[UnwindTables.TerminatorLength]), 0, frames.Relocations))
+                .Add(new X86DataSection(header.Name, X86ObjectSectionKind.Rodata, 4, [.. header.Bytes], 0,
+                    [.. header.References.Select(reference => new X86ObjectRelocation(header.Name, reference.Offset, reference.Label, reference.Addend, X86ObjectRelocationKind.PcRelative32))]));
+            symbols = symbols
+                .Where(static symbol => symbol.Name != UnwindTables.HeaderName)
+                .Concat(UnwindTables.HeaderSymbols.Select(static symbol => new X86ObjectSymbol(symbol.Name, symbol.Section, 0, 0, X86ObjectSymbolBinding.Local, X86ObjectSymbolKind.Object)));
+        }
+
+        return new X86Program(program.Target, program.Text, dataSections, [.. symbols], program.EntrySymbol, program.Imports);
+
+        X86ObjectSymbol Finish(X86ObjectSymbol symbol)
+            => symbol.Binding == X86ObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
+                ? new X86ObjectSymbol(symbol.Name, symbol.SectionName, symbol.Offset, symbol.Size, X86ObjectSymbolBinding.Local, symbol.Kind) { IsEven = symbol.IsEven }
+                : symbol;
+    }
+
+    private static RiscVProgram FinishSymbols(RiscVProgram program, ImmutableHashSet<string> hidden)
+    {
+        ImmutableArray<RVDataSection> dataSections = program.DataSections;
+        IEnumerable<RVObjectSymbol> symbols = program.Symbols.Select(Finish);
+        if (dataSections.FirstOrDefault(static section => section.Name == UnwindTables.FrameSectionName) is RVDataSection frames)
+        {
+            var functions = frames.Relocations.ToDictionary(static relocation => relocation.Offset);
+            UnwindSection header = UnwindTables.CreateHeader(frames.Data, program.Target.Endianness, field => (functions[field].SymbolName, checked((int)functions[field].Addend)));
+            dataSections = dataSections
+                .Replace(frames, new RVDataSection(frames.Name, frames.Kind, frames.Alignment, frames.Data.AddRange(new byte[UnwindTables.TerminatorLength]), 0, frames.Relocations))
+                .Add(new RVDataSection(header.Name, RVObjectSectionKind.Rodata, 4, [.. header.Bytes], 0,
+                    [.. header.References.Select(reference => new RVObjectRelocation(header.Name, reference.Offset, reference.Label, reference.Addend, RVObjectRelocationKind.PcRelative32))]));
+            symbols = symbols
+                .Where(static symbol => symbol.Name != UnwindTables.HeaderName)
+                .Concat(UnwindTables.HeaderSymbols.Select(static symbol => new RVObjectSymbol(symbol.Name, symbol.Section, 0, 0, RVObjectSymbolBinding.Local, RVObjectSymbolKind.Object)));
+        }
+
+        return new RiscVProgram(program.Target, program.Text, dataSections, [.. symbols], program.EntrySymbol);
+
+        RVObjectSymbol Finish(RVObjectSymbol symbol)
+            => symbol.Binding == RVObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
                 ? new RVObjectSymbol(symbol.Name, symbol.SectionName, symbol.Offset, symbol.Size, RVObjectSymbolBinding.Local, symbol.Kind)
-                : symbol).ToImmutableArray(),
-            program.EntrySymbol);
+                : symbol;
+    }
 
-    private static ArmProgram HideSymbols(ArmProgram program, ImmutableHashSet<string> hidden)
-        => hidden.IsEmpty ? program : new ArmProgram(program.Target, program.Text, program.DataSections,
-            program.Symbols.Select(symbol => symbol.Binding == ArmObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
+    private static ArmProgram FinishSymbols(ArmProgram program, ImmutableHashSet<string> hidden)
+    {
+        ImmutableArray<ArmDataSection> dataSections = program.DataSections;
+        IEnumerable<ArmObjectSymbol> symbols = program.Symbols.Select(Finish);
+        if (dataSections.FirstOrDefault(static section => section.Name == UnwindTables.FrameSectionName) is ArmDataSection frames)
+        {
+            var functions = frames.Relocations.ToDictionary(static relocation => relocation.Offset);
+            UnwindSection header = UnwindTables.CreateHeader(frames.Data, program.Target.Endianness, field => (functions[field].SymbolName, checked((int)functions[field].Addend)));
+            dataSections = dataSections
+                .Replace(frames, new ArmDataSection(frames.Name, frames.Kind, frames.Alignment, frames.Data.AddRange(new byte[UnwindTables.TerminatorLength]), 0, frames.Relocations))
+                .Add(new ArmDataSection(header.Name, ArmObjectSectionKind.Rodata, 4, [.. header.Bytes], 0,
+                    [.. header.References.Select(reference => new ArmObjectRelocation(header.Name, reference.Offset, reference.Label, reference.Addend, ArmObjectRelocationKind.PcRelative32))]));
+            symbols = symbols
+                .Where(static symbol => symbol.Name != UnwindTables.HeaderName)
+                .Concat(UnwindTables.HeaderSymbols.Select(static symbol => new ArmObjectSymbol(symbol.Name, symbol.Section, 0, 0, ArmObjectSymbolBinding.Local, ArmObjectSymbolKind.Object)));
+        }
+
+        return new ArmProgram(program.Target, program.Text, dataSections, [.. symbols], program.EntrySymbol, program.Imports);
+
+        ArmObjectSymbol Finish(ArmObjectSymbol symbol)
+            => symbol.Binding == ArmObjectSymbolBinding.Global && hidden.Contains(symbol.Name)
                 ? new ArmObjectSymbol(symbol.Name, symbol.SectionName, symbol.Offset, symbol.Size, ArmObjectSymbolBinding.Local, symbol.Kind)
-                : symbol).ToImmutableArray(),
-            program.EntrySymbol, program.Imports);
+                : symbol;
+    }
 
     private static ImmutableHashSet<string> GetX86Definitions(X86Program program)
         => program.Symbols
@@ -1257,7 +1354,7 @@ public static class StaticLinker
 
         foreach (var symbol in undefinedSymbols.OrderBy(static name => name, StringComparer.Ordinal))
         {
-            if (options.AllowedUndefinedSymbols.Contains(symbol))
+            if (options.AllowedUndefinedSymbols.Contains(symbol) || symbol == UnwindTables.HeaderName)
                 continue;
             if (options.CompilationOptions.Target.OperatingSystem == OperatingSystemKind.Windows &&
                 symbol.StartsWith("__imp_", StringComparison.Ordinal))
@@ -1378,7 +1475,7 @@ public static class StaticLinker
             if (ReferenceEquals(left.Type, right.Type))
                 return true;
             if (left.Type.Kind != right.Type.Kind)
-                return false;
+                return IsEnumWithItsInteger(left.Type, right.Type) || IsEnumWithItsInteger(right.Type, left.Type);
 
             var pair = new TypePair(left.Type, right.Type);
             if (!_activePairs.Add(pair))
@@ -1406,6 +1503,10 @@ public static class StaticLinker
                 _activePairs.Remove(pair);
             }
         }
+
+        // Other languages give the enumerations of a shared header their integer type
+        private static bool IsEnumWithItsInteger(CType left, CType right)
+            => left is EnumType && right is BuiltinType integer && integer.BuiltinKind is BuiltinTypeKind.Int or BuiltinTypeKind.UnsignedInt;
 
         private bool AreCompatibleFunctions(FunctionType left, FunctionType right)
         {
@@ -1602,6 +1703,8 @@ public static class StaticLinker
 
     private readonly struct CompiledInputs
     {
+        public bool HasUnwinder
+            => UserUnits.Concat(LibraryUnits).Any(static unit => unit.Lir.Functions.Any(static function => UnwindTables.IsUnwinder(function.Symbol?.Name)));
         public ImmutableArray<CompiledUnit> UserUnits { get; }
         public ImmutableArray<CompiledUnit> LibraryUnits { get; }
 

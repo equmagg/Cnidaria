@@ -58,7 +58,7 @@ public sealed class Compilation
     public static Compilation Create(string text, C.CompilationOptions? options = null, C.PreprocessorOptions? preprocessorOptions = null)
     {
         options ??= new C.CompilationOptions();
-        return Create([SyntaxTree.ParseText(text, preprocessorOptions ?? CreatePreprocessorOptions(null, options.Target))], options);
+        return Create([SyntaxTree.ParseText(text, preprocessorOptions ?? CreatePreprocessorOptions(null, options.Target, cancellationToken: options.CancellationToken))], options);
     }
 
     /// <summary>Creates options that find the headers of the C++ library and, behind them, those of the C library</summary>
@@ -68,14 +68,16 @@ public sealed class Compilation
         IEnumerable<C.IncludeFile>? includeFiles = null,
         IEnumerable<string>? includeSearchPaths = null,
         C.IIncludeResolver? includeResolver = null,
-        IReadOnlyDictionary<string, string>? predefinedMacros = null)
+        IReadOnlyDictionary<string, string>? predefinedMacros = null,
+        CancellationToken cancellationToken = default)
         => new(
             filePath,
             C.PreprocessorEnvironment.ForTarget(target),
             predefinedMacros,
             includeSearchPaths,
             includeResolver,
-            [.. includeFiles ?? [], .. StandardLibrary.Headers]);
+            [.. includeFiles ?? [], .. StandardLibrary.Headers],
+            cancellationToken: cancellationToken);
 
     public SemanticModel GetSemanticModel(SyntaxTree syntaxTree)
     {
@@ -228,6 +230,7 @@ public sealed class SemanticModel
     {
         BoundSymbolExpression name => name.Symbol,
         BoundFieldAccess access => access.Field,
+        BoundMemberPointer pointer => pointer.Member,
         BoundCall call => call.Function,
         BoundConstruction construction => construction.Constructor,
         _ => null,
@@ -298,9 +301,35 @@ internal static class NameLookup
             return found;
 
         var result = new List<Symbol>();
-        foreach (BaseClass @base in @class.Bases)
-            AddDistinct(result, LookupMember(@base.Type, name, filter));
+        if (@class.VirtualBases.IsEmpty)
+        {
+            foreach (BaseClass @base in @class.Bases)
+                AddDistinct(result, LookupMember(@base.Type, name, filter));
+            return [.. result];
+        }
+
+        // A class hides the names of its virtual bases even from a class that reaches them another way too
+        var declarations = new Dictionary<ClassSymbol, ImmutableArray<Symbol>>();
+        Collect(@class);
+        foreach ((ClassSymbol owner, ImmutableArray<Symbol> symbols) in declarations)
+        {
+            if (!declarations.Keys.Any(other => other.IsDerivedFrom(owner)) || @class.CountSubobjects(owner) > 1)
+                AddDistinct(result, symbols);
+        }
+
         return [.. result];
+
+        void Collect(ClassSymbol current)
+        {
+            foreach (BaseClass @base in current.Bases)
+            {
+                ImmutableArray<Symbol> symbols = Select(@base.Type.Scope.LookupLocal(name), filter);
+                if (symbols.IsEmpty)
+                    Collect(@base.Type);
+                else
+                    declarations.TryAdd(@base.Type, symbols);
+            }
+        }
     }
 
     private static ImmutableArray<Symbol> LookupNamespace(

@@ -309,6 +309,7 @@ namespace Cnidaria.Cs
             BindingContext context,
             DiagnosticBag diagnostics)
         {
+            context.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             var syntax = (ExpressionSyntax)lambda.Syntax;
 
             if (!TryGetDelegateInvokeMethod(targetType, out var delegateType, out var invoke))

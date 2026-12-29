@@ -77,3 +77,9 @@ impl<T: Clone> Clone for ManuallyDrop<T> {
 }
 
 impl<T: Copy> Copy for ManuallyDrop<T> {}
+
+impl<T: crate::fmt::Debug> crate::fmt::Debug for ManuallyDrop<T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("ManuallyDrop").field("value", &self.value).finish()
+    }
+}

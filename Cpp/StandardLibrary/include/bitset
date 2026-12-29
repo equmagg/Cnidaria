@@ -1,0 +1,249 @@
+#pragma once
+
+#include <bit>
+#include <string>
+
+namespace std
+{
+template<size_t N>
+class bitset
+{
+    using Word = unsigned long;
+    static constexpr size_t WordBits = sizeof(Word) * 8;
+    static constexpr size_t WordCount = N == 0 ? 1 : (N + WordBits - 1) / WordBits;
+    static constexpr Word LastMask = N == 0 ? 0 : N % WordBits == 0 ? ~Word(0) : (Word(1) << N % WordBits) - 1;
+
+public:
+    class reference
+    {
+        friend class bitset;
+
+    public:
+        constexpr reference(const reference&) noexcept = default;
+        constexpr reference& operator=(bool value) noexcept
+        {
+            _bits->set(_index, value);
+            return *this;
+        }
+        constexpr reference& operator=(const reference& other) noexcept { return *this = static_cast<bool>(other); }
+        constexpr operator bool() const noexcept { return _bits->get(_index); }
+        constexpr bool operator~() const noexcept { return !*this; }
+        constexpr reference& flip() noexcept { return *this = !*this; }
+
+    private:
+        constexpr reference(bitset* bits, size_t index) noexcept : _bits(bits), _index(index) {}
+
+        bitset* _bits;
+        size_t _index;
+    };
+
+    constexpr bitset() noexcept : _words{} {}
+    constexpr bitset(unsigned long long value) noexcept : _words{}
+    {
+        for (size_t i = 0; i < WordCount && i * WordBits < 64; ++i)
+            _words[i] = static_cast<Word>(value >> i * WordBits);
+        _words[WordCount - 1] &= LastMask;
+    }
+    template<class C, class T, class A>
+    explicit bitset(const basic_string<C, T, A>& text, size_t position = 0, size_t count = static_cast<size_t>(-1), C zero = C('0'), C one = C('1')) : _words{} { parse(basic_string_view<C, T>(text).substr(position, count), zero, one); }
+    template<class C>
+    constexpr explicit bitset(const C* text, size_t count = static_cast<size_t>(-1), C zero = C('0'), C one = C('1')) : _words{} { parse(count == static_cast<size_t>(-1) ? basic_string_view<C>(text) : basic_string_view<C>(text, count), zero, one); }
+
+    constexpr bitset& operator&=(const bitset& other) noexcept
+    {
+        for (size_t i = 0; i < WordCount; ++i)
+            _words[i] &= other._words[i];
+        return *this;
+    }
+    constexpr bitset& operator|=(const bitset& other) noexcept
+    {
+        for (size_t i = 0; i < WordCount; ++i)
+            _words[i] |= other._words[i];
+        return *this;
+    }
+    constexpr bitset& operator^=(const bitset& other) noexcept
+    {
+        for (size_t i = 0; i < WordCount; ++i)
+            _words[i] ^= other._words[i];
+        return *this;
+    }
+    constexpr bitset& operator<<=(size_t count) noexcept
+    {
+        const size_t words = count / WordBits, bits = count % WordBits;
+        for (size_t i = WordCount; i-- > 0;)
+        {
+            const Word high = i >= words ? _words[i - words] : 0;
+            const Word low = i > words ? _words[i - words - 1] : 0;
+            _words[i] = bits == 0 ? high : high << bits | low >> (WordBits - bits);
+        }
+
+        _words[WordCount - 1] &= LastMask;
+        return *this;
+    }
+    constexpr bitset& operator>>=(size_t count) noexcept
+    {
+        const size_t words = count / WordBits, bits = count % WordBits;
+        for (size_t i = 0; i < WordCount; ++i)
+        {
+            const Word low = words < WordCount - i ? _words[i + words] : 0;
+            const Word high = words + 1 < WordCount - i ? _words[i + words + 1] : 0;
+            _words[i] = bits == 0 ? low : low >> bits | high << (WordBits - bits);
+        }
+
+        return *this;
+    }
+    constexpr bitset operator<<(size_t count) const noexcept { return bitset(*this) <<= count; }
+    constexpr bitset operator>>(size_t count) const noexcept { return bitset(*this) >>= count; }
+    constexpr bitset operator~() const noexcept { return bitset(*this).flip(); }
+
+    constexpr bitset& set() noexcept
+    {
+        for (Word& word : _words)
+            word = ~Word(0);
+        _words[WordCount - 1] &= LastMask;
+        return *this;
+    }
+    constexpr bitset& set(size_t index, bool value = true)
+    {
+        check(index);
+        const Word mask = Word(1) << index % WordBits;
+        Word& word = _words[index / WordBits];
+        word = value ? word | mask : word & ~mask;
+        return *this;
+    }
+    constexpr bitset& reset() noexcept
+    {
+        for (Word& word : _words)
+            word = 0;
+        return *this;
+    }
+    constexpr bitset& reset(size_t index) { return set(index, false); }
+    constexpr bitset& flip() noexcept
+    {
+        for (Word& word : _words)
+            word = ~word;
+        _words[WordCount - 1] &= LastMask;
+        return *this;
+    }
+    constexpr bitset& flip(size_t index) { return set(index, !test(index)); }
+
+    constexpr bool operator[](size_t index) const { return get(index); }
+    constexpr reference operator[](size_t index) { return reference(this, index); }
+    constexpr bool test(size_t index) const
+    {
+        check(index);
+        return get(index);
+    }
+    constexpr size_t size() const noexcept { return N; }
+    constexpr size_t count() const noexcept
+    {
+        size_t result = 0;
+        for (Word word : _words)
+            result += static_cast<size_t>(std::popcount(word));
+        return result;
+    }
+    constexpr bool any() const noexcept { return *this != bitset(); }
+    constexpr bool none() const noexcept { return !any(); }
+    constexpr bool all() const noexcept { return *this == bitset().set(); }
+    constexpr bool operator==(const bitset& other) const noexcept
+    {
+        for (size_t i = 0; i < WordCount; ++i)
+        {
+            if (_words[i] != other._words[i])
+                return false;
+        }
+
+        return true;
+    }
+
+    constexpr unsigned long long to_ullong() const
+    {
+        unsigned long long result = 0;
+        for (size_t i = 0; i < WordCount; ++i)
+        {
+            if (i * WordBits < 64)
+                result |= static_cast<unsigned long long>(_words[i]) << i * WordBits;
+            else if (_words[i] != 0)
+                __throw_out_of_range("bitset::to_ullong");
+        }
+
+        return result;
+    }
+    constexpr unsigned long to_ulong() const
+    {
+        const unsigned long long result = to_ullong();
+        if (result != static_cast<unsigned long>(result))
+            __throw_out_of_range("bitset::to_ulong");
+        return static_cast<unsigned long>(result);
+    }
+    template<class C = char, class T = char_traits<C>, class A = allocator<C>>
+    basic_string<C, T, A> to_string(C zero = C('0'), C one = C('1')) const
+    {
+        basic_string<C, T, A> result(N, zero);
+        for (size_t i = 0; i < N; ++i)
+        {
+            if (get(i))
+                result[N - 1 - i] = one;
+        }
+
+        return result;
+    }
+
+    friend constexpr bitset operator&(const bitset& left, const bitset& right) noexcept { return bitset(left) &= right; }
+    friend constexpr bitset operator|(const bitset& left, const bitset& right) noexcept { return bitset(left) |= right; }
+    friend constexpr bitset operator^(const bitset& left, const bitset& right) noexcept { return bitset(left) ^= right; }
+
+private:
+    constexpr bool get(size_t index) const noexcept { return (_words[index / WordBits] >> index % WordBits & 1) != 0; }
+    static constexpr void check(size_t index)
+    {
+        if (index >= N)
+            __throw_out_of_range("bitset");
+    }
+
+    template<class C, class T>
+    constexpr void parse(basic_string_view<C, T> text, C zero, C one)
+    {
+        const size_t size = std::min(N, text.size());
+        for (size_t i = 0; i < size; ++i)
+        {
+            const C value = text[size - 1 - i];
+            if (value == one)
+                set(i);
+            else if (value != zero)
+                __throw_invalid_argument("bitset");
+        }
+    }
+
+    friend struct hash<bitset>;
+    Word _words[WordCount];
+};
+
+template<class C, class T, size_t N> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, const bitset<N>& bits) { return stream << bits.template to_string<C, T, allocator<C>>(); }
+
+template<class C, class T, size_t N> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, bitset<N>& bits)
+{
+    const typename basic_istream<C, T>::sentry ready(stream);
+    basic_string<C, T> text;
+    if (ready)
+    {
+        stream.__read_word([&](C value)
+        {
+            if (text.size() >= N || (value != C('0') && value != C('1')))
+                return false;
+            text.push_back(value);
+            return true;
+        });
+    }
+
+    if (!text.empty())
+        bits = bitset<N>(text);
+    return stream;
+}
+
+template<size_t N>
+struct hash<bitset<N>>
+{
+    size_t operator()(const bitset<N>& bits) const noexcept { return std::__hash_bytes(bits._words, sizeof(bits._words)); }
+};
+}

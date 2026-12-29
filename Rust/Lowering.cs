@@ -25,7 +25,38 @@ internal sealed class Lowerer
         internal IEnumerable<LocalSymbol> Flags() => Children.SelectMany(c => c.Path.Flags()).Prepend(Flag).OfType<LocalSymbol>();
         internal DropPath Drop() => new(Flag, Moved, Children.Select(c => new DropChild(c.Step.Variant, c.Step.Index, c.Path.Drop())).ToImmutableArray());
     }
-    private sealed class DropScope { internal readonly List<Action<List<BoundStatement>>> Drops = new(); }
+    private sealed class PendingDrop(Action<List<BoundStatement>> emit)
+    {
+        private CleanupNode? _cleanup;
+        internal void Emit(List<BoundStatement> statements) => emit(statements);
+        internal CleanupNode Cleanup(CleanupNode? outer)
+        {
+            if (_cleanup is null || !ReferenceEquals(_cleanup.Outer, outer))
+            {
+                var statements = new List<BoundStatement>();
+                emit(statements);
+                _cleanup = new CleanupNode(statements.ToImmutableArray(), outer);
+            }
+            return _cleanup;
+        }
+    }
+    private sealed class DropScope(DropScope? outer)
+    {
+        internal readonly List<PendingDrop> Drops = new();
+        internal PendingDrop Add(Action<List<BoundStatement>> emit)
+        {
+            var drop = new PendingDrop(emit);
+            Drops.Add(drop);
+            return drop;
+        }
+        // What a panic runs while the first drops of this scope are pending
+        internal CleanupNode? Cleanup(int count)
+        {
+            CleanupNode? cleanup = outer?.Cleanup(outer.Drops.Count);
+            for (int i = 0; i < count; i++) cleanup = Drops[i].Cleanup(cleanup);
+            return cleanup;
+        }
+    }
 
     private readonly Compilation _compilation;
     private readonly TypeSystem _types;
@@ -57,6 +88,7 @@ internal sealed class Lowerer
 
     private BoundFunction Function(BoundFunction function)
     {
+        _compilation.Options.CancellationToken.ThrowIfCancellationRequested();
         _function = function.Symbol;
         _environment = _binder.EnvironmentOf(function.Symbol);
         _ordinal = 0;
@@ -281,28 +313,42 @@ internal sealed class Lowerer
 
     private DropScope Push()
     {
-        var scope = new DropScope();
+        var scope = new DropScope(_scopes.LastOrDefault());
         _scopes.Add(scope);
         return scope;
     }
     private void Exit(DropScope scope, List<BoundStatement> statements)
     {
-        for (int i = scope.Drops.Count - 1; i >= 0; i--) scope.Drops[i](statements);
+        Drop(scope, scope.Drops.Count, statements);
         _scopes.RemoveAt(_scopes.Count - 1);
     }
+    // The statements after the jump that has to follow are on another path and need a Mark of their own
     private void Unwind(int depth, List<BoundStatement> statements)
     {
-        for (int s = _scopes.Count - 1; s >= depth; s--)
-            for (int i = _scopes[s].Drops.Count - 1; i >= 0; i--) _scopes[s].Drops[i](statements);
+        for (int s = _scopes.Count - 1; s >= depth; s--) Drop(_scopes[s], _scopes[s].Drops.Count, statements);
     }
+    private void Drop(DropScope scope, int count, List<BoundStatement> statements)
+    {
+        for (int i = count - 1; i >= 0; i--)
+        {
+            Mark(scope.Cleanup(i), statements);
+            scope.Drops[i].Emit(statements);
+        }
+    }
+    private CleanupNode? Cleanup() => _scopes.LastOrDefault() is DropScope scope ? scope.Cleanup(scope.Drops.Count) : null;
+    private void Mark(List<BoundStatement> statements) => Mark(Cleanup(), statements);
+    private void Mark(CleanupNode? cleanup, List<BoundStatement> statements) => statements.Add(new BoundCleanupStatement(_function.Declaration, cleanup));
     private bool Unwinds(int depth) => _scopes.Skip(depth).Any(s => s.Drops.Count != 0);
     private void Own(VariableSymbol variable, bool initialized, DropScope scope, List<BoundStatement> statements)
     {
         if (!NeedsDrop(variable.Type)) return;
         MovePath? path = _roots.GetValueOrDefault(variable);
         if (path is not null) DeclareFlags(path, initialized, statements);
-        scope.Drops.Add(s => s.Add(new BoundDropStatement(variable.Declaration!, Read(variable), path?.Drop() ?? DropPath.Owned)));
+        AddDrop(variable, scope);
+        Mark(statements);
     }
+    private PendingDrop AddDrop(VariableSymbol variable, DropScope scope)
+        => scope.Add(s => s.Add(new BoundDropStatement(variable.Declaration!, Read(variable), _roots.GetValueOrDefault(variable)?.Drop() ?? DropPath.Owned)));
     private void DeclareFlags(MovePath path, bool owned, List<BoundStatement> statements)
     {
         foreach (LocalSymbol flag in path.Flags()) statements.Add(Declare(flag, Literal(flag.Declaration!, _types.Bool, owned)));
@@ -355,15 +401,54 @@ internal sealed class Lowerer
             BoundUnaryExpression unary => new BoundUnaryExpression(unary.Syntax, unary.Type, unary.Operator, Rewrite(unary.Operand), unary.ValueCategory, unary.IsRawBorrow),
             BoundConversionExpression conversion => new BoundConversionExpression(conversion.Syntax, conversion.Type, conversion.Conversion, Rewrite(conversion.Operand)),
             BoundAssignmentExpression assignment => Assignment(assignment),
-            BoundCallExpression call => new BoundCallExpression(call.Syntax, call.Type, Rewrite(call.Target), call.Arguments.Select(Rewrite).ToImmutableArray()),
+            BoundCallExpression call => new BoundCallExpression(call.Syntax, call.Type, Rewrite(call.Target), Operands(call.Arguments, Rewrite)),
             BoundFieldExpression field => new BoundFieldExpression(field.Syntax, field.Type, PlaceOperand(field.Receiver), field.Field, field.TupleIndex, field.ValueCategory),
             BoundIndexExpression index => new BoundIndexExpression(index.Syntax, index.Type, PlaceOperand(index.Receiver), Rewrite(index.Index), index.ValueCategory),
-            BoundTupleExpression tuple => new BoundTupleExpression(tuple.Syntax, tuple.Type, tuple.Elements.Select(Rewrite).ToImmutableArray()),
-            BoundArrayExpression array => new BoundArrayExpression(array.Syntax, array.Type, array.Elements.Select(Rewrite).ToImmutableArray(), array.RepeatCount),
+            BoundTupleExpression tuple => new BoundTupleExpression(tuple.Syntax, tuple.Type, Operands(tuple.Elements, Rewrite)),
+            BoundArrayExpression array => new BoundArrayExpression(array.Syntax, array.Type, Operands(array.Elements, Rewrite), array.RepeatCount),
             BoundConstructionExpression construction => Construction(construction),
             _ => throw new LoweringException(expression.Syntax, $"Lowering is not implemented for '{expression.Kind}'.")
         };
     }
+    // A value whose expression can still be left while the operands after it are evaluated waits in a temporary that is dropped then
+    private ImmutableArray<BoundExpression> Operands(ImmutableArray<BoundExpression> operands, Func<BoundExpression, BoundExpression> rewrite)
+    {
+        int last = operands.Length - 1;
+        while (last >= 0 && IsInert(operands[last])) last--;
+        DropScope scope = _scopes[^1];
+        var held = new List<PendingDrop>();
+        var values = ImmutableArray.CreateBuilder<BoundExpression>(operands.Length);
+        for (int i = 0; i < operands.Length; i++)
+        {
+            BoundExpression value = rewrite(operands[i]);
+            if (i < last && NeedsDrop(value.Type))
+            {
+                LocalSymbol temporary = Temp(value.Syntax, value.Type);
+                held.Add(AddDrop(temporary, scope));
+                value = new BoundTemporaryExpression(value.Syntax, temporary, value, Cleanup());
+            }
+            if (i == last && held.Count != 0)
+            {
+                scope.Drops.RemoveAll(held.Contains);
+                value = new BoundCleanupExpression(value, Cleanup());
+            }
+            values.Add(value);
+        }
+        return values.MoveToImmutable();
+    }
+    // Evaluation neither panics nor jumps
+    private static bool IsInert(BoundExpression expression) => expression.ConstantValue.HasValue || expression switch
+    {
+        BoundLiteralExpression or BoundVariableExpression or BoundFunctionReference or BoundConstantReference or BoundGenericConstantExpression => true,
+        BoundUnaryExpression unary => unary.Operator is SyntaxKind.AmpersandToken or SyntaxKind.AmpersandAmpersandToken or SyntaxKind.StarToken && IsInert(unary.Operand),
+        BoundFieldExpression field => IsInert(field.Receiver),
+        BoundConversionExpression conversion => IsInert(conversion.Operand),
+        BoundTupleExpression tuple => tuple.Elements.All(IsInert),
+        BoundArrayExpression array => array.Elements.All(IsInert),
+        BoundClosureExpression closure => closure.Captures.All(IsInert),
+        BoundConstructionExpression construction => construction.Fields.All(f => IsInert(f.Value)) && (construction.Base is null || IsInert(construction.Base)),
+        _ => false
+    };
     private BoundExpression Move(BoundExpression expression)
     {
         if (PathOf(expression, out VariableSymbol root, out ImmutableArray<Step> steps))
@@ -378,8 +463,9 @@ internal sealed class Lowerer
         var path = new MovePath(expression.Type);
         Path(path, projections.Select(StepOf)).Moved = true;
         _roots[temporary] = path;
-        Own(temporary, true, _scopes[^1], []);
-        BoundExpression place = new BoundTemporaryExpression(expression.Syntax, temporary, Rewrite(expression));
+        BoundExpression value = Rewrite(expression);
+        AddDrop(temporary, _scopes[^1]);
+        BoundExpression place = new BoundTemporaryExpression(expression.Syntax, temporary, value, Cleanup());
         foreach (BoundExpression projection in projections) place = Reproject(projection, place);
         return place;
     }
@@ -399,8 +485,9 @@ internal sealed class Lowerer
                 _extendFlags.Add(Declare(flag, Literal(expression.Syntax, _types.Bool, false)));
             }
         }
-        scope.Drops.Add(s => s.Add(new BoundDropStatement(expression.Syntax, Read(temporary), _roots.GetValueOrDefault(temporary)?.Drop() ?? DropPath.Owned)));
-        return new BoundTemporaryExpression(expression.Syntax, temporary, Rewrite(expression), flag);
+        BoundExpression value = Rewrite(expression);
+        AddDrop(temporary, scope);
+        return new BoundTemporaryExpression(expression.Syntax, temporary, value, Cleanup(), flag);
     }
     // The operands of extending borrows in a let initializer live as long as its block; those under an if or a match only when evaluated
     private Dictionary<BoundExpression, bool> Extending(BoundExpression initializer)
@@ -485,6 +572,7 @@ internal sealed class Lowerer
             }
             return;
         }
+        var outer = (_extended, _extendScope, _extendFlags);
         (_extended, _extendScope, _extendFlags) = (Extending(let.Initializer), scope, new List<BoundStatement>());
         if (IsSimple(let))
         {
@@ -492,7 +580,7 @@ internal sealed class Lowerer
             statements.AddRange(_extendFlags);
             statements.Add(new BoundLetStatement(let.Syntax, let.Pattern, value, null));
             Own(let.Pattern.Variable!, true, scope, statements);
-            (_extended, _extendScope) = (new(), null);
+            (_extended, _extendScope, _extendFlags) = outer;
             return;
         }
         var initializer = new List<BoundStatement>();
@@ -500,7 +588,7 @@ internal sealed class Lowerer
         (BoundExpression scrutinee, MovePath? source) = Scrutinee(let.Initializer, [let.Pattern], borrows ? scope : temporaries, initializer);
         statements.AddRange(_extendFlags);
         statements.AddRange(initializer);
-        (_extended, _extendScope) = (new(), null);
+        (_extended, _extendScope, _extendFlags) = outer;
         if (let.Else is null)
         {
             Destructure(let.Pattern, scrutinee, source, null, scope, statements);
@@ -510,6 +598,7 @@ internal sealed class Lowerer
         LabelSymbol fail = Label(let.Syntax), done = Label(let.Syntax);
         Test(let.Pattern, scrutinee, fail, statements);
         var otherwise = new List<BoundStatement> { new BoundLabelStatement(let.Syntax, fail) };
+        Mark(otherwise);
         Unwind(_scopes.Count - 1, otherwise);
         otherwise.Add(Statement(Rewrite(let.Else)));
         Bind(let.Pattern, scrutinee, statements);
@@ -517,6 +606,7 @@ internal sealed class Lowerer
         statements.Add(new BoundGotoStatement(let.Syntax, done));
         statements.AddRange(otherwise);
         statements.Add(new BoundLabelStatement(let.Syntax, done));
+        Mark(statements);
     }
     private (BoundExpression Value, MovePath? Source) Scrutinee(BoundExpression expression, IEnumerable<BoundPattern> patterns, DropScope scope, List<BoundStatement> statements)
     {
@@ -631,12 +721,12 @@ internal sealed class Lowerer
         stubs.Add((stub, scope.Drops.Count));
         return stub;
     }
-    private static void Stubs(DropScope scope, List<(LabelSymbol Label, int Count)> stubs, LabelSymbol target, List<BoundStatement> statements)
+    private void Stubs(DropScope scope, List<(LabelSymbol Label, int Count)> stubs, LabelSymbol target, List<BoundStatement> statements)
     {
         foreach ((LabelSymbol label, int count) in stubs)
         {
             statements.Add(new BoundLabelStatement(label.Declaration!, label));
-            for (int i = count - 1; i >= 0; i--) scope.Drops[i](statements);
+            Drop(scope, count, statements);
             statements.Add(new BoundGotoStatement(label.Declaration!, target));
         }
     }
@@ -644,7 +734,9 @@ internal sealed class Lowerer
     {
         bool and = binary.Operator == SyntaxKind.AmpersandAmpersandToken;
         var then = new BoundBlockExpression(binary.Syntax, _types.Bool, [], and ? binary.Right : Literal(binary.Syntax, _types.Bool, true), []);
-        return Conditional(new BoundIfExpression(binary.Syntax, _types.Bool, binary.Left, then, and ? Literal(binary.Syntax, _types.Bool, false) : binary.Right));
+        // A block ends the temporaries of the right operand on the path that evaluates it
+        BoundExpression otherwise = and ? Literal(binary.Syntax, _types.Bool, false) : new BoundBlockExpression(binary.Syntax, _types.Bool, [], binary.Right, []);
+        return Conditional(new BoundIfExpression(binary.Syntax, _types.Bool, binary.Left, then, otherwise));
     }
     private BoundExpression Loop(BoundLoopExpression loop)
     {
@@ -696,7 +788,12 @@ internal sealed class Lowerer
             limit = sequence.Length is ulong length ? Literal(loop.Syntax, _types.Usize, new BigInteger(length)) : new BoundGenericConstantExpression(loop.Syntax, _types.Usize, count);
             item = new BoundIndexExpression(loop.Syntax, sequence.ElementType, array, Read(index), ValueCategory.MutablePlace);
             if (reference) item = new BoundUnaryExpression(loop.Syntax, loop.Pattern.InputType, SyntaxKind.AmpersandToken, item);
-            else if (NeedsDrop(sequence.ElementType)) rest.Drops.Add(s => DropRest(loop.Syntax, array, index, limit, s));
+            else if (NeedsDrop(sequence.ElementType))
+            {
+                rest.Add(s => s.Add(new BoundDropStatement(loop.Syntax, array, DropPath.Owned, start: new BoundBinaryExpression(loop.Syntax, _types.Usize, SyntaxKind.PlusToken,
+                    Read(index), Literal(loop.Syntax, _types.Usize, BigInteger.One)))));
+                Mark(statements);
+            }
         }
         statements.Add(new BoundLabelStatement(loop.Syntax, test));
         statements.Add(new BoundGotoStatement(loop.Syntax, end, new BoundBinaryExpression(loop.Syntax, _types.Bool,
@@ -721,21 +818,9 @@ internal sealed class Lowerer
         statements.Add(new BoundGotoStatement(loop.Syntax, test));
         statements.Add(new BoundLabelStatement(loop.Syntax, end));
         _scopes.RemoveAt(_scopes.Count - 1);
+        Mark(statements);
         _targets.Remove(loop.Label);
         return Sequence(loop.Syntax, _types.Unit, statements);
-    }
-    private void DropRest(SyntaxNode syntax, BoundExpression array, LocalSymbol index, BoundExpression limit, List<BoundStatement> statements)
-    {
-        LocalSymbol next = Temp(syntax, _types.Usize);
-        LabelSymbol head = Label(syntax), done = Label(syntax);
-        statements.Add(Declare(next, new BoundBinaryExpression(syntax, _types.Usize, SyntaxKind.PlusToken, Read(index), Literal(syntax, _types.Usize, BigInteger.One))));
-        statements.Add(new BoundLabelStatement(syntax, head));
-        statements.Add(new BoundGotoStatement(syntax, done, new BoundBinaryExpression(syntax, _types.Bool, SyntaxKind.LessThanToken, Read(next), limit), false));
-        var element = (SequenceTypeSymbol)array.Type;
-        statements.Add(new BoundDropStatement(syntax, new BoundIndexExpression(syntax, element.ElementType, array, Read(next), ValueCategory.MutablePlace), DropPath.Owned));
-        statements.Add(Statement(Assign(next, new BoundBinaryExpression(syntax, _types.Usize, SyntaxKind.PlusToken, Read(next), Literal(syntax, _types.Usize, BigInteger.One)))));
-        statements.Add(new BoundGotoStatement(syntax, head));
-        statements.Add(new BoundLabelStatement(syntax, done));
     }
     // A closure body owns its by-value captures only when called by value, so their drops are marked for that instance alone
     private BoundClosureExpression Closure(BoundClosureExpression closure)
@@ -757,12 +842,9 @@ internal sealed class Lowerer
         VariableSymbol[] owned = symbol.Captures.Where((c, i) => symbol.CaptureModes[i] == CaptureMode.Value && NeedsDrop(c.Type)).ToArray();
         foreach (VariableSymbol capture in owned)
             if (_roots.TryGetValue(capture, out MovePath? path)) DeclareFlags(path, true, statements);
-        if (owned.Length != 0)
-            scope.Drops.Add(s =>
-            {
-                foreach (VariableSymbol capture in owned)
-                    s.Add(new BoundDropStatement(closure.Syntax, Read(capture), _roots.GetValueOrDefault(capture)?.Drop() ?? DropPath.Owned, capture: true));
-            });
+        foreach (VariableSymbol capture in owned.Reverse())
+            scope.Add(s => s.Add(new BoundDropStatement(closure.Syntax, Read(capture), _roots.GetValueOrDefault(capture)?.Drop() ?? DropPath.Owned, capture: true)));
+        Mark(statements);
         foreach (VariableSymbol parameter in closure.ParameterVariables) Own(parameter, true, scope, statements);
         for (int i = 0; i < closure.Parameters.Length; i++)
             if (closure.Parameters[i].Variable != closure.ParameterVariables[i])
@@ -782,12 +864,14 @@ internal sealed class Lowerer
             BoundExpression? value = Settle(control.Value is null ? null : Rewrite(control.Value), statements);
             Unwind(0, statements);
             statements.Add(Statement(new BoundControlFlowExpression(control.Kind, control.Syntax, control.Type, null, value)));
+            Mark(statements);
             return Sequence(control.Syntax, _types.Never, statements);
         }
         var target = _targets[control.Target!];
         if (control.Value is not null) StoreResult(control.Value, target.Result, statements);
         Unwind(control.Kind == BoundNodeKind.Break ? target.Depth : target.ContinueDepth, statements);
         statements.Add(new BoundGotoStatement(control.Syntax, control.Kind == BoundNodeKind.Break ? target.Break : target.Continue));
+        Mark(statements);
         return Sequence(control.Syntax, _types.Never, statements);
     }
     private BoundExpression Assignment(BoundAssignmentExpression assignment)
@@ -797,7 +881,8 @@ internal sealed class Lowerer
         {
             if (!NeedsDrop(assignment.Target.Type))
                 return new BoundAssignmentExpression(assignment.Syntax, assignment.Type, assignment.Operator, Rewrite(assignment.Target), Rewrite(assignment.Value));
-            BoundExpression value = Capture(assignment.Value, statements);
+            LocalSymbol value = Temp(assignment.Value.Syntax, assignment.Value.Type);
+            statements.Add(Declare(value, Rewrite(assignment.Value)));
             BoundExpression place;
             MovePath? path = null;
             if (PathOf(assignment.Target, out VariableSymbol root, out ImmutableArray<Step> steps))
@@ -805,10 +890,21 @@ internal sealed class Lowerer
                 place = assignment.Target;
                 if (_roots.TryGetValue(root, out MovePath? tracked)) path = Path(tracked, steps);
             }
-            else place = Capture(assignment.Target, statements, preservePlace: true);
+            else
+            {
+                DropScope scope = _scopes[^1];
+                PendingDrop held = AddDrop(value, scope);
+                Mark(statements);
+                place = Capture(assignment.Target, statements, preservePlace: true);
+                scope.Drops.Remove(held);
+            }
+            // The place gets its new value even when dropping the old one panics
+            var replacement = new List<BoundStatement> { Statement(new BoundAssignmentExpression(assignment.Syntax, assignment.Type, SyntaxKind.EqualsToken, place, Read(value))) };
+            if (path is not null) SetFlags(path, true, replacement);
+            Mark(new CleanupNode(replacement.ToImmutableArray(), Cleanup()), statements);
             statements.Add(new BoundDropStatement(assignment.Syntax, place, path?.Drop() ?? DropPath.Owned));
-            statements.Add(Statement(new BoundAssignmentExpression(assignment.Syntax, assignment.Type, SyntaxKind.EqualsToken, place, value)));
-            if (path is not null) SetFlags(path, true, statements);
+            Mark(statements);
+            statements.AddRange(replacement);
             return Sequence(assignment.Syntax, _types.Unit, statements);
         }
         BoundExpression operand = Capture(assignment.Value, statements);
@@ -828,23 +924,28 @@ internal sealed class Lowerer
     }
     private BoundExpression Construction(BoundConstructionExpression construction)
     {
-        ImmutableArray<BoundFieldInitializer> fields = construction.Fields.Select(f => new BoundFieldInitializer(f.Field, Rewrite(f.Value))).ToImmutableArray();
         BoundExpression? updated = construction.Base;
+        ImmutableArray<BoundExpression> operands = construction.Fields.Select(f => f.Value).ToImmutableArray();
+        ImmutableArray<BoundExpression> values = Operands(updated is null ? operands : operands.Add(updated), o => ReferenceEquals(o, updated) ? Base(o) : Rewrite(o));
+        BoundExpression result = new BoundConstructionExpression(construction.Syntax, (NamedTypeSymbol)construction.Type, construction.Variant,
+            construction.Fields.Select((f, i) => new BoundFieldInitializer(f.Field, values[i])).ToImmutableArray(), updated is null ? null : values[^1]);
+        if (updated is null || !PathOf(updated, out VariableSymbol root, out ImmutableArray<Step> steps) || !_roots.TryGetValue(root, out MovePath? path)) return result;
         var statements = new List<BoundStatement>();
-        if (updated is not null && PathOf(updated, out VariableSymbol root, out ImmutableArray<Step> steps) && _roots.TryGetValue(root, out MovePath? path))
-            foreach (Step step in Updated(construction)) SetFlags(Path(path, steps.Add(step)), false, statements);
-        else if (updated is not null && !IsPlace(updated) && NeedsDrop(updated.Type))
+        result = Settle(result, statements)!;
+        foreach (Step step in Updated(construction)) SetFlags(Path(path, steps.Add(step)), false, statements);
+        return Sequence(construction.Syntax, construction.Type, statements, result);
+
+        BoundExpression Base(BoundExpression expression)
         {
-            LocalSymbol temporary = Temp(updated.Syntax, updated.Type);
-            var taken = new MovePath(updated.Type);
+            if (IsPlace(expression) || !NeedsDrop(expression.Type)) return Rewrite(expression);
+            LocalSymbol temporary = Temp(expression.Syntax, expression.Type);
+            var taken = new MovePath(expression.Type);
             foreach (Step step in Updated(construction)) Path(taken, [step]).Moved = true;
             _roots[temporary] = taken;
-            Own(temporary, true, _scopes[^1], []);
-            updated = new BoundTemporaryExpression(updated.Syntax, temporary, Rewrite(updated));
+            BoundExpression value = Rewrite(expression);
+            AddDrop(temporary, _scopes[^1]);
+            return new BoundTemporaryExpression(expression.Syntax, temporary, value, Cleanup());
         }
-        else if (updated is not null) updated = Rewrite(updated);
-        var result = new BoundConstructionExpression(construction.Syntax, (NamedTypeSymbol)construction.Type, construction.Variant, fields, updated);
-        return statements.Count == 0 ? result : Sequence(construction.Syntax, construction.Type, statements, result);
     }
     private BoundExpression PatternTest(BoundPatternTestExpression test)
     {

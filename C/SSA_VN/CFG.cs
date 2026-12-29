@@ -16,6 +16,10 @@ public enum ControlFlowEdgeKind : byte
     SwitchCase,
     SwitchDefault,
     IndirectGoto,
+    /// <summary>A call with a landing pad returned</summary>
+    CallReturn,
+    /// <summary>An exception left a call</summary>
+    Unwind,
     Return,
     ImplicitExit,
 }
@@ -280,7 +284,14 @@ public sealed class ControlFlowFunction
                         AddEdge(block, _exit!, ControlFlowEdgeKind.Return, @return, switchValue: null);
                         break;
 
+                    case GimpleCallStatement call when call.Unwind.LandingPad is GimpleLabel landingPad:
+                        if (call.Unwind.Normal is GimpleLabel normal)
+                            AddLabelEdge(block, normal, ControlFlowEdgeKind.CallReturn, call, switchValue: null);
+                        AddLabelEdge(block, landingPad, ControlFlowEdgeKind.Unwind, call, switchValue: null);
+                        break;
+
                     case GimpleCallStatement call when call.IsNoReturn:
+                    case GimpleResumeStatement:
                         break;
 
                     case GimpleAsmStatement asm when asm.IsGoto:

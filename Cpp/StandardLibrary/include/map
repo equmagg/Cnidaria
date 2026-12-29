@@ -1,0 +1,64 @@
+#pragma once
+
+#include <__tree>
+
+namespace std
+{
+template<class Key, class T, class Less = less<Key>, class Allocator = allocator<pair<const Key, T>>>
+class map : public __tree<Key, pair<const Key, T>, __first_key, Less, Allocator, false>
+{
+    using Tree = __tree<Key, pair<const Key, T>, __first_key, Less, Allocator, false>;
+
+public:
+    using mapped_type = T;
+    using typename Tree::const_iterator;
+    using typename Tree::iterator;
+
+    map() = default;
+    using Tree::Tree;
+    using Tree::operator=;
+
+    T& operator[](const Key& key) { return try_emplace(key).first->second; }
+    T& operator[](Key&& key) { return try_emplace(std::move(key)).first->second; }
+    T& at(const Key& key)
+    {
+        const iterator item = this->find(key);
+        if (item == this->end())
+            __throw_out_of_range("map::at");
+        return item->second;
+    }
+    const T& at(const Key& key) const
+    {
+        const const_iterator item = this->find(key);
+        if (item == this->end())
+            __throw_out_of_range("map::at");
+        return item->second;
+    }
+
+    template<class... Args> pair<iterator, bool> try_emplace(const Key& key, Args&&... args) { return this->add_key(key, std::forward<Args>(args)...); }
+    template<class... Args> pair<iterator, bool> try_emplace(Key&& key, Args&&... args) { return this->add_key(std::move(key), std::forward<Args>(args)...); }
+    template<class U> pair<iterator, bool> insert_or_assign(const Key& key, U&& value) { return this->set_key(key, std::forward<U>(value)); }
+    template<class U> pair<iterator, bool> insert_or_assign(Key&& key, U&& value) { return this->set_key(std::move(key), std::forward<U>(value)); }
+};
+
+template<class Key, class T, class Less = less<Key>, class Allocator = allocator<pair<const Key, T>>>
+class multimap : public __tree<Key, pair<const Key, T>, __first_key, Less, Allocator, true>
+{
+    using Tree = __tree<Key, pair<const Key, T>, __first_key, Less, Allocator, true>;
+
+public:
+    using mapped_type = T;
+
+    multimap() = default;
+    using Tree::Tree;
+    using Tree::operator=;
+};
+
+template<class It, class L = less<__key_of<It>>, class A = allocator<pair<const __key_of<It>, __mapped_of<It>>>> requires __input_iterator<It> map(It, It, L = L(), A = A()) -> map<__key_of<It>, __mapped_of<It>, L, A>;
+template<class K, class T, class L = less<K>, class A = allocator<pair<const K, T>>> map(initializer_list<pair<K, T>>, L = L(), A = A()) -> map<K, T, L, A>;
+template<class It, class L = less<__key_of<It>>, class A = allocator<pair<const __key_of<It>, __mapped_of<It>>>> requires __input_iterator<It> multimap(It, It, L = L(), A = A()) -> multimap<__key_of<It>, __mapped_of<It>, L, A>;
+template<class K, class T, class L = less<K>, class A = allocator<pair<const K, T>>> multimap(initializer_list<pair<K, T>>, L = L(), A = A()) -> multimap<K, T, L, A>;
+
+template<class K, class T, class L, class A> void swap(map<K, T, L, A>& left, map<K, T, L, A>& right) noexcept { left.swap(right); }
+template<class K, class T, class L, class A> void swap(multimap<K, T, L, A>& left, multimap<K, T, L, A>& right) noexcept { left.swap(right); }
+}

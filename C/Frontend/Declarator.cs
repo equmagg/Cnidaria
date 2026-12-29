@@ -26,7 +26,9 @@ public enum FunctionSpecifiers : byte
     None = 0,
     Inline = 1,
     NoReturn = 2,
-    NoInline = 4
+    NoInline = 4,
+    /// <summary>Every operation rounds on its own, so a product never fuses with the sum that reads it</summary>
+    NoContraction = 8
 }
 
 
@@ -38,18 +40,23 @@ internal readonly struct DeclarationSpecifiers
     public TypeQualifiers Qualifiers { get; }
     public FunctionSpecifiers FunctionSpecifiers { get; }
 
+    /// <summary>Gets the strictest alignment that is asked for, or zero without one</summary>
+    public int Alignment { get; }
+
     public bool IsTypedef => StorageClass == StorageClass.Typedef;
 
     public DeclarationSpecifiers(
         QualifiedType baseType,
         StorageClass storageClass,
         TypeQualifiers qualifiers,
-        FunctionSpecifiers functionSpecifiers)
+        FunctionSpecifiers functionSpecifiers,
+        int alignment)
     {
         BaseType = baseType;
         StorageClass = storageClass;
         Qualifiers = qualifiers;
         FunctionSpecifiers = functionSpecifiers;
+        Alignment = alignment;
     }
 }
 /// <summary>What only the first parse of a declaration uses: the target for sizeof and a sink for its diagnostics</summary>
@@ -493,6 +500,12 @@ internal sealed class DeclarationCollector
         if (name == StandardHeaders.HeapMapIntrinsicName)
             return RuntimeIntrinsicKind.HeapMap;
 
+        if (name == StandardHeaders.UnwindQueryIntrinsicName)
+            return RuntimeIntrinsicKind.UnwindQuery;
+
+        if (name == StandardHeaders.UnwindLandIntrinsicName)
+            return RuntimeIntrinsicKind.UnwindLand;
+
         if (name == StandardHeaders.BuiltinVaStartName)
             return RuntimeIntrinsicKind.BuiltinVaStart;
 
@@ -726,7 +739,7 @@ internal sealed class DeclarationCollector
                 declaredType,
                 specifiers.StorageClass,
                 initDeclarator,
-                initDeclarator.ExplicitRegisterName);
+                initDeclarator.ExplicitRegisterName) { Alignment = specifiers.Alignment };
         }
 
         DeclareOrdinary(scope, symbol);
@@ -737,7 +750,7 @@ internal sealed class DeclarationCollector
             VisitInitializer(initDeclarator.Initializer, scope);
     }
 
-    private QualifiedType CompleteArrayTypeFromInitializer(QualifiedType type, InitializerSyntax? initializer, Scope scope)
+    internal static QualifiedType CompleteArrayTypeFromInitializer(QualifiedType type, InitializerSyntax? initializer, Scope scope)
     {
         if (initializer is null || type.Type is not ArrayType { Length: null } array || array is VariableArrayType)
             return type;
@@ -747,7 +760,7 @@ internal sealed class DeclarationCollector
             return type;
         }
 
-        return new QualifiedType(_types.ArrayOf(array.ElementType, length), type.Qualifiers);
+        return new QualifiedType(TypeCatalog.Instance.ArrayOf(array.ElementType, length), type.Qualifiers);
     }
 
     /// <summary>Completes the bound from the largest index the initializer reaches, which a designator can move</summary>
@@ -1319,6 +1332,7 @@ internal sealed class DeclarationTypeParser
         var braceDepth = 0;
         int vectorAttribute = -1;
         long vectorSize = 0;
+        int alignment = 0;
 
         for (var i = 0; i < _tokens.Length; i++)
         {
@@ -1416,7 +1430,12 @@ internal sealed class DeclarationTypeParser
                 case SyntaxKind.AlignasKeyword:
                 case SyntaxKind.UnderscoreAlignasKeyword:
                     if (i + 1 < _tokens.Length && _tokens[i + 1].Kind == SyntaxKind.OpenParenToken)
-                        i = ClosingParenthesis(i + 1);
+                    {
+                        int close = ClosingParenthesis(i + 1);
+                        alignment = Math.Max(alignment, EvaluateAlignment(_tokens[(i + 2)..close]));
+                        i = close;
+                    }
+
                     break;
 
                 case SyntaxKind.TypeofKeyword:
@@ -1487,7 +1506,24 @@ internal sealed class DeclarationTypeParser
             baseType,
             storageClass,
             qualifiers,
-            functionSpecifiers);
+            functionSpecifiers,
+            alignment);
+    }
+
+    private int EvaluateAlignment(ImmutableArray<SyntaxToken> tokens)
+    {
+        if (_context is null || tokens.IsEmpty)
+            return 0;
+
+        if (TypeNameParser.StartsTypeName(tokens[0], _scope))
+            return TypeNameParser.Parse(tokens, _scope, _types, _context) is QualifiedType type ? _context.Target.AlignOf(type) : 0;
+
+        if (new DeclaratorParser.ArrayLengthExpressionEvaluator(tokens, _scope, _context).TryEvaluate(out long value) &&
+            value is >= 0 and <= int.MaxValue && (value & (value - 1)) == 0)
+            return (int)value;
+
+        _context.Diagnostics.Add(SemanticDiagnostic.Error("An alignment has to be a power of two that is known at compile time.", tokens[0].Span));
+        return 0;
     }
 
     public static QualifiedType ApplyTrailingAttributes(QualifiedType baseType, ImmutableArray<SyntaxToken> tokens, TypeCatalog types, DeclarationContext? context)
@@ -1942,6 +1978,8 @@ internal static class StructUnionFieldParser
                 context);
             if (ArrayType.IsVariablyModified(type))
                 context?.Diagnostics.Add(SemanticDiagnostic.Error("A struct or union member cannot have a variably modified type.", identifier.Value.Span));
+            if (bitWidth.HasValue && (type.Qualifiers & TypeQualifiers.Atomic) != 0)
+                context?.Diagnostics.Add(SemanticDiagnostic.Error("A bit-field cannot have an atomic type.", identifier.Value.Span));
 
             fields.Add(new FieldSymbol(
                 identifier.Value.Text,
@@ -1949,7 +1987,7 @@ internal static class StructUnionFieldParser
                 containingTag,
                 fields.Count,
                 declaringSyntax: null,
-                bitWidth));
+                bitWidth) { Alignment = specifiers.Alignment });
         }
     }
 

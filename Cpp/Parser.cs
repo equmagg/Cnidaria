@@ -121,6 +121,9 @@ public sealed class Parser
     private DeclaratorState _declarator;
     private NameScope? _currentClass;
 
+    // Collects the identifiers in the body of a lambda expression
+    private HashSet<string>? _lambdaNames;
+
     // Bodies in a class see all of its members, so its declarations are read ahead once with the bodies skipped
     private int _readUntil;
 
@@ -167,6 +170,7 @@ public sealed class Parser
 
     private DeclarationSyntax ParseDeclaration(DeclarationContext context, bool isTemplated = false)
     {
+        _lexer.Options.CancellationToken.ThrowIfCancellationRequested();
         if (!HasStackLeft())
             return ParseSkippedDeclaration();
 
@@ -3008,7 +3012,12 @@ public sealed class Parser
         SyntaxToken? arrow = TakeOptional(SyntaxKind.ArrowToken);
         TypeIdSyntax? returnType = arrow is null ? null : ParseTypeId();
         RequiresClauseSyntax? requiresClause = Kind == SyntaxKind.RequiresKeyword ? ParseRequiresClause() : null;
+        HashSet<string>? outerNames = _lambdaNames;
+        _lambdaNames = new HashSet<string>(StringComparer.Ordinal);
         CompoundStatementSyntax body = ParseCompoundStatement();
+        ImmutableArray<string> bodyNames = [.. _lambdaNames];
+        outerNames?.UnionWith(bodyNames);
+        _lambdaNames = outerNames;
         _names.PopTo(depth);
         _stopAtGreaterThan = savedStop;
         return new LambdaExpressionSyntax(
@@ -3026,7 +3035,8 @@ public sealed class Parser
             arrow,
             returnType,
             requiresClause,
-            body);
+            body,
+            bodyNames);
     }
 
     private ImmutableArray<LambdaCaptureSyntax> ParseLambdaCaptures()
@@ -3157,6 +3167,8 @@ public sealed class Parser
         if (token.Kind == SyntaxKind.EndOfFileToken)
             return token;
 
+        if (_lambdaNames is not null && _scanCount == 0 && token.Kind is SyntaxKind.IdentifierToken or SyntaxKind.ThisKeyword)
+            _lambdaNames.Add(token.Text);
         _isSplit = false;
         _position++;
 

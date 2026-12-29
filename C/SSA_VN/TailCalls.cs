@@ -40,7 +40,7 @@ internal sealed class TailCalls
             if (marker.FindTailCall(block, callerStackSize, callerHasStackAggregate) is not GimpleStatementAnnotations instruction)
                 continue;
             var call = (GimpleCallStatement)instruction.Statement;
-            var tailCall = new GimpleCallStatement(call.Lhs, call.Function, call.Arguments, call.FunctionType, call.Type, call.Syntax, isTailCall: true, virtualTarget: call.Virtual);
+            var tailCall = new GimpleCallStatement(call.Lhs, call.Function, call.Arguments, call.FunctionType, call.Type, call.Syntax, isTailCall: true, virtualTarget: call.Virtual, unwind: call.Unwind);
             replacements.Add(instruction, SsaRewriting.Restate(instruction, tailCall, redefinitions));
         }
 
@@ -214,10 +214,10 @@ internal sealed class TailCalls
             index--;
         while (index >= 0 && statements[index].Statement is GimpleNopStatement or GimpleDeclarationStatement)
             index--;
-        if (index < 0 || statements[index].Statement is not GimpleCallStatement call || call.IsNoReturn)
+        if (index < 0 || statements[index].Statement is not GimpleCallStatement call || call.IsTerminator || ReferenceEquals(call.Unwind, GimpleUnwind.Terminate))
             return null;
         if (DirectCallee(call.Function) is FunctionSymbol callee
-                ? callee.IsIntrinsic || TargetRegisterInfo.IsInlineVectorIntrinsic(_target, callee)
+                ? callee.IsIntrinsic || TargetRegisterInfo.IsInlineVectorIntrinsic(_target, callee) || TargetRegisterInfo.IsInlineMultiplyAdd(_target, callee)
                 : !TargetRegisterInfo.SupportsTailCalls(_target, indirect: true))
             return null;
 

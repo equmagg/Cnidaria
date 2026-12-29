@@ -95,6 +95,7 @@ internal static partial class X86Forms
         Def(X86InstrKind.Xchg, "87 /r", "rmv, rv");
         Def(X86InstrKind.Cmpxchg, "0F B0 /r", "rm8, r8");
         Def(X86InstrKind.Cmpxchg, "0F B1 /r", "rmv, rv");
+        Def(X86InstrKind.Cmpxchg8b, "0F C7 /1", "m64");
         Def(X86InstrKind.Xadd, "0F C0 /r", "rm8, r8");
         Def(X86InstrKind.Xadd, "0F C1 /r", "rmv, rv");
 

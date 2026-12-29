@@ -1,0 +1,53 @@
+#pragma once
+
+#include <stdio.h>
+
+namespace std
+{
+using ::size_t;
+using ::printf;
+using ::vprintf;
+using ::snprintf;
+using ::vsnprintf;
+using ::sprintf;
+using ::vsprintf;
+using ::puts;
+using ::putchar;
+
+#if defined(__CNIDARIA_FILES)
+using ::FILE;
+using ::fopen;
+using ::freopen;
+using ::fclose;
+using ::fflush;
+using ::setvbuf;
+using ::setbuf;
+using ::fread;
+using ::fwrite;
+using ::fgetc;
+using ::getc;
+using ::getchar;
+using ::ungetc;
+using ::fgets;
+using ::fputc;
+using ::putc;
+using ::fputs;
+using ::fseek;
+using ::ftell;
+using ::rewind;
+using ::feof;
+using ::ferror;
+using ::clearerr;
+using ::fprintf;
+using ::vfprintf;
+using ::scanf;
+using ::fscanf;
+using ::sscanf;
+using ::vscanf;
+using ::vfscanf;
+using ::vsscanf;
+using ::remove;
+using ::rename;
+using ::perror;
+#endif
+}

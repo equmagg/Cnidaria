@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Immutable;
+using System.Linq;
 using Cnidaria.Cs;
 
 namespace Cnidaria.C;
@@ -57,6 +58,21 @@ internal static class TargetRegisterInfo
     // A vector intrinsic becomes instructions in place, it clobbers no registers the way a call does
     public static bool IsInlineVectorIntrinsic(TargetInfo target, Symbol? symbol)
         => target.IsRiscV ? IsRiscVVectorIntrinsic(symbol) : target.IsX86 && symbol is FunctionSymbol function && X86Intrinsics.IsIntrinsic(function.Name);
+
+    /// <summary>Whether one instruction multiplies and adds values of a type with a single rounding</summary>
+    public static bool HasMultiplyAdd(TargetInfo target, QualifiedType type)
+        => GimpleTypes.IsFloating(type) && target.SizeOf(type) is 4 or 8 && !SoftFloat.IsSoftware(target, type) && target.Architecture switch
+        {
+            TargetArchitectureKind.X86_64 => target.HasFeature(TargetArchitectureFeatures.X86Avx2),
+            TargetArchitectureKind.RiscV32 or TargetArchitectureKind.RiscV64 or TargetArchitectureKind.Arm64 => true,
+            _ => false,
+        };
+
+    /// <summary>Whether a call of the library function that multiplies and adds becomes the instruction</summary>
+    public static bool IsInlineMultiplyAdd(TargetInfo target, Symbol? symbol)
+        => symbol is FunctionSymbol function && function.Name is "fma" or "fmaf" or "fmal" && function.StorageClass != StorageClass.Static &&
+           function.FunctionType is FunctionType type && type.Parameters.Length == 3 && HasMultiplyAdd(target, type.ReturnType) &&
+           type.Parameters.All(parameter => GimpleTypes.IsFloating(parameter.Type) && target.SizeOf(parameter.Type) == target.SizeOf(type.ReturnType));
 
     /// <summary>Whether the backend leaves through a tail call, and through one whose target is in a register</summary>
     public static bool SupportsTailCalls(TargetInfo target, bool indirect)

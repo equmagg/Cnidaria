@@ -115,6 +115,12 @@ public static class GimpleVerifier
                         $"Phi '{phi.Result}' takes operand '{operand.Value}' of incompatible type " +
                         $"'{operand.Value.Type.ToDisplayString()}'.");
                 }
+                if (operand.Edge.Kind == ControlFlowEdgeKind.Unwind && operand.Name?.Definition is GimpleDefinition definition &&
+                    definition.Kind == GimpleDefinitionKind.Statement && definition.Statement is GimpleCallStatement call && ReferenceEquals(call.Unwind.LandingPad, block.ControlFlowBlock.Label) &&
+                    ReferenceEquals(definition.Block, operand.Predecessor))
+                {
+                    context.Report(GimpleProblemKind.InvalidPhi, $"Phi '{phi.Result}' reads the result of the call whose exception it receives.");
+                }
             }
         }
     }
@@ -153,6 +159,15 @@ public static class GimpleVerifier
 
             case GimpleAsmStatement asmStatement:
                 VerifyAsm(asmStatement, context);
+                break;
+
+            case GimpleLandingPadStatement landingPad:
+                context.RequireRegister(landingPad.Exception, "landing pad");
+                context.RequireRegister(landingPad.Selector, "landing pad");
+                break;
+
+            case GimpleResumeStatement resume:
+                context.RequireValue(resume.Exception, "resume");
                 break;
         }
     }
@@ -359,6 +374,12 @@ public static class GimpleVerifier
             Report(
                 GimpleProblemKind.InvalidOperand,
                 $"Operand '{value.Kind}' of {context} is not a GIMPLE operand.");
+        }
+
+        public void RequireRegister(GimplePlace place, string context)
+        {
+            if (place is not (GimpleTemporaryValue or GimpleName))
+                Report(GimpleProblemKind.InvalidOperand, $"Operand '{place.Kind}' of {context} is not a temporary.");
         }
 
         public void RequirePlace(GimpleValue value, string context)

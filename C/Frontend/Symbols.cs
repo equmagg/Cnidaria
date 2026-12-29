@@ -25,9 +25,21 @@ public enum RuntimeIntrinsicKind : byte
     BuiltinVaArg,
     CStringWrite,
     HeapMap,
+    UnwindQuery,
+    UnwindLand,
     StackAllocate,
     StackSave,
     StackRestore,
+    AtomicLoad,
+    AtomicStore,
+    AtomicExchange,
+    AtomicCompareExchange,
+    AtomicAdd,
+    AtomicAnd,
+    AtomicOr,
+    AtomicXor,
+    AtomicThreadFence,
+    AtomicSignalFence,
 }
 
 /// <summary>Base class for named semantic entities</summary>
@@ -54,6 +66,9 @@ public abstract class TypedSymbol : Symbol
         Type = type;
         DeclaringSyntax = declaringSyntax;
     }
+
+    /// <summary>Gets the alignment the declaration asks for, or zero when that of the type is enough</summary>
+    public int Alignment { get; init; }
 
     /// <summary>Gets whether every unit that needs the definition carries its own copy, of which the linker keeps one</summary>
     internal bool IsMergeable { get; init; }
@@ -110,6 +125,9 @@ public sealed class FunctionSymbol : TypedSymbol
     public RuntimeIntrinsicKind IntrinsicKind { get; }
     /// <summary>Whether calls bypass normal function lowering</summary>
     public bool IsIntrinsic => IntrinsicKind != RuntimeIntrinsicKind.None;
+
+    /// <summary>Gets or sets the routine that decides what an exception does in the frames of this function, or null where none can stop</summary>
+    internal string? Personality { get; set; }
 
     /// <summary>Function type view or null when recovery produced another type</summary>
     public FunctionType? FunctionType => Type.Type as FunctionType;

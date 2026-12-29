@@ -991,6 +991,11 @@ internal sealed class ValueNumberingBuilder
     private void RecordMemoryDefinition(GimpleStatementAnnotations instruction, ValueNumber? memoryInput,
         ImmutableArray<ValueNumber> expressionNumbers)
     {
+        if (AtomicIntrinsics.OnlyWritesItsObject(instruction.Statement))
+        {
+            RecordAtomicWrite(instruction, (GimpleCallStatement)instruction.Statement, memoryInput);
+            return;
+        }
         if (instruction.Statement is not GimpleAssignStatement assign)
             return;
 
@@ -1020,6 +1025,18 @@ internal sealed class ValueNumberingBuilder
             }
         }
         _memoryStores[GetNameNumber(instruction.MemoryOutput).Id] = new MemoryStore(memoryInput, location, value);
+        _storeAccesses[instruction.MemoryOutput] = location.Access;
+    }
+
+    private void RecordAtomicWrite(GimpleStatementAnnotations instruction, GimpleCallStatement call, ValueNumber? memoryInput)
+    {
+        // The operands end with the arguments, of which the address is the first
+        int index = instruction.Operands.Length - call.Arguments.Length;
+        if (instruction.MemoryOutput is null || memoryInput is null || index < 0 || !TryGetPointerAddress(instruction.Operands[index], memoryInput, out MemoryAddress address))
+            return;
+        QualifiedType type = call.Arguments[1].Type;
+        var location = new MemoryLocation(address, _function.Target.SizeOf(type), TypeKey(type), AnyAliasClass);
+        _memoryStores[GetNameNumber(instruction.MemoryOutput).Id] = new MemoryStore(memoryInput, location, null);
         _storeAccesses[instruction.MemoryOutput] = location.Access;
     }
 

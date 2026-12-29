@@ -287,7 +287,8 @@ public sealed class Parser
         SyntaxKind.UnsafeKeyword => Peek().Kind != SyntaxKind.OpenBraceToken,
         _ => Contextual(SyntaxKind.UnionKeyword) && Peek().Kind is SyntaxKind.IdentifierToken or SyntaxKind.RawIdentifierToken ||
             Contextual(SyntaxKind.MacroRulesKeyword) && Peek().Kind == SyntaxKind.BangToken ||
-            Contextual(SyntaxKind.SafeKeyword) && Peek().Kind is SyntaxKind.FnKeyword or SyntaxKind.StaticKeyword
+            Contextual(SyntaxKind.SafeKeyword) && Peek().Kind is SyntaxKind.FnKeyword or SyntaxKind.StaticKeyword ||
+            Contextual(SyntaxKind.AutoKeyword) && Peek().Kind == SyntaxKind.TraitKeyword
     };
 
     private ItemSyntax ParseItem(List<SyntaxNodeOrToken>? attributes = null, bool allowUnnamedParameters = false)
@@ -300,6 +301,7 @@ public sealed class Parser
             while (At(SyntaxKind.UnsafeKeyword) || At(SyntaxKind.AsyncKeyword) || Contextual(SyntaxKind.SafeKeyword) && Peek().Kind is SyntaxKind.FnKeyword or SyntaxKind.StaticKeyword ||
                 At(SyntaxKind.ConstKeyword) && Peek().Kind is SyntaxKind.FnKeyword or SyntaxKind.UnsafeKeyword or SyntaxKind.AsyncKeyword or SyntaxKind.ExternKeyword)
                 parts.Add(Contextual(SyntaxKind.SafeKeyword) ? ContextualKeyword(SyntaxKind.SafeKeyword) : Take());
+            if (Contextual(SyntaxKind.AutoKeyword) && Peek().Kind == SyntaxKind.TraitKeyword) parts.Add(ContextualKeyword(SyntaxKind.AutoKeyword));
             if (At(SyntaxKind.ExternKeyword))
             {
                 parts.Add(Take());

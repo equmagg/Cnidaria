@@ -611,7 +611,9 @@ internal static class LoopInvariantCodeMotion
         => statement switch
         {
             GimpleAssignStatement assign => new GimpleAssignStatement(assign.Lhs, assign.Subcode, assign.Operands, assign.Syntax),
-            GimpleCallStatement call => call.WithOperands(call.Lhs, call.Function, call.Arguments),
+            GimpleCallStatement call => call.WithOperands(call.Lhs, call.Function, call.Arguments).Redirect(redirect),
+            GimpleLandingPadStatement landingPad => landingPad.WithResults(landingPad.Exception, landingPad.Selector),
+            GimpleResumeStatement resume => new GimpleResumeStatement(resume.Function, resume.Exception, resume.Selector, resume.Terminates, resume.Syntax),
             GimpleGotoStatement jump => new GimpleGotoStatement(redirect(jump.Target), jump.Syntax),
             GimpleCondStatement branch => new GimpleCondStatement(branch.Code, branch.Lhs, branch.Rhs,
                 redirect(branch.WhenTrue), redirect(branch.WhenFalse), branch.Syntax),
@@ -686,6 +688,13 @@ internal static class LoopInvariantCodeMotion
             names.Add(block.Label!.Name);
             foreach (GimpleStatement statement in block.Statements)
             {
+                if (statement is GimpleLandingPadStatement landingPad)
+                {
+                    definitions[(GimpleTemporaryValue)landingPad.Exception] = null;
+                    definitions[(GimpleTemporaryValue)landingPad.Selector] = null;
+                    continue;
+                }
+
                 GimplePlace? defined = statement switch
                 {
                     GimpleAssignStatement assign => assign.Lhs,
@@ -897,6 +906,9 @@ internal static class LoopInvariantCodeMotion
             case GimpleIndirectGotoStatement indirectGoto:
                 nodes += CountNodes(indirectGoto.Target);
                 break;
+            case GimpleResumeStatement resume:
+                nodes += CountNodes(resume.Exception);
+                break;
         }
         return nodes;
     }
@@ -938,9 +950,9 @@ internal static class LoopInvariantCodeMotion
             names.Add(block.Label!.Name);
         foreach (var loop in analysis.Loops)
         {
-            // An indirect goto lands at the address of the header itself, so no block can be put in front of that entry
+            // An indirect goto or an exception lands at the address of the header itself, so no block can be put in front of that entry
             if (loop.Preheader is not null ||
-                loop.Header.UniquePredecessors.Any(predecessor => !loop.Blocks.Contains(predecessor) && predecessor.Terminator is GimpleIndirectGotoStatement))
+                loop.Header.Predecessors.Any(edge => !loop.Blocks.Contains(edge.Source) && edge.Kind is ControlFlowEdgeKind.IndirectGoto or ControlFlowEdgeKind.Unwind))
                 continue;
             string name = loop.Header.Label!.Name + "_licm";
             while (!names.Add(name))
@@ -967,6 +979,7 @@ internal static class LoopInvariantCodeMotion
                     GimpleCondStatement branch => new GimpleCondStatement(branch.Code, branch.Lhs, branch.Rhs,
                         Redirect(branch.WhenTrue), Redirect(branch.WhenFalse), branch.Syntax),
                     GimpleSwitchStatement dispatch => RewriteSwitch(dispatch),
+                    GimpleCallStatement call => call.Redirect(Redirect),
                     _ => terminator,
                 };
                 statements = statements.SetItem(statements.Length - 1, replacement);
@@ -1126,7 +1139,7 @@ internal static class LoopInvariantCodeMotion
                             continue;
                         bool movable = Classify(instruction, out bool speculative, out _);
                         if (movable && (speculative || guaranteed) &&
-                            TrySelectPlan(instruction, loop, writesMemory, _options.MaxLoopHoistsPerLoop - hoists,
+                            TrySelectPlan(instruction, loop, writesMemory, _options.MaxLoopHoistsPerLoop,
                                 out var plan, out int cost) &&
                             IsProfitable(plan, cost, loop, live, useCounts, livePressure, temporaryPressure, containsCall,
                                 out var released, out var carried))
@@ -1151,7 +1164,7 @@ internal static class LoopInvariantCodeMotion
                             live.ExceptWith(released);
                             live.UnionWith(carried);
                             livePressure += RegisterPressure(carried) - RegisterPressure(released);
-                            hoists += plan.Count;
+                            hoists++;
                             _changed = true;
                         }
                         else if (!movable || !speculative)

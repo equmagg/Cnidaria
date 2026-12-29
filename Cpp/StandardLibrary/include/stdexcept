@@ -1,0 +1,56 @@
+#pragma once
+
+#include <exception>
+#include <iosfwd>
+
+namespace std
+{
+template<class CharT, class Traits, class Allocator> class basic_string;
+
+// Copies of an exception share its text, since copying one cannot fail
+class __exception_text
+{
+public:
+    explicit __exception_text(const char* text);
+    __exception_text(const __exception_text& other) noexcept;
+    __exception_text& operator=(const __exception_text& other) noexcept;
+    ~__exception_text();
+
+    const char* get() const noexcept { return _text; }
+
+private:
+    char* _text;
+};
+
+#define __TEXT_EXCEPTION(name) \
+class name : public exception \
+{ \
+public: \
+    explicit name(const char* text) : _text(text) {} \
+    template<class Traits, class Allocator> explicit name(const basic_string<char, Traits, Allocator>& text) : _text(text.c_str()) {} \
+    [[nodiscard]] const char* what() const noexcept override { return _text.get(); } \
+\
+private: \
+    __exception_text _text; \
+}
+
+#define __DERIVED_EXCEPTION(name, base) \
+class name : public base \
+{ \
+public: \
+    using base::base; \
+}
+
+__TEXT_EXCEPTION(logic_error);
+__DERIVED_EXCEPTION(domain_error, logic_error);
+__DERIVED_EXCEPTION(invalid_argument, logic_error);
+__DERIVED_EXCEPTION(length_error, logic_error);
+__DERIVED_EXCEPTION(out_of_range, logic_error);
+
+__TEXT_EXCEPTION(runtime_error);
+__DERIVED_EXCEPTION(range_error, runtime_error);
+__DERIVED_EXCEPTION(overflow_error, runtime_error);
+__DERIVED_EXCEPTION(underflow_error, runtime_error);
+#undef __TEXT_EXCEPTION
+#undef __DERIVED_EXCEPTION
+}

@@ -959,11 +959,6 @@ static u64 align_up(u64 value, u64 alignment)
     return (value + alignment - 1ul) & ~(alignment - 1ul);
 }
 
-static void fence_rw(void)
-{
-    __asm__ volatile("fence rw, rw" : : : "memory");
-}
-
 static u8 mmio_read8(u64 address)
 {
     return *(volatile const u8*)address;
@@ -5740,7 +5735,7 @@ static int virtio_blk_transfer(u64 sector, void* buffer, u32 bytes, u32 type)
     virtio_avail_index = index;
     virtq_avail[1] = (u16)index;
 
-    fence_rw();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     mmio_write32(base, 0x050u, 0u);
     volatile const u8* status = &virtio_request.status;
     while (*status == 255u)
@@ -5920,10 +5915,10 @@ static void virtq_set(struct virtq* queue, u32 index, u64 address, u32 length, u
 static void virtq_post(struct virtq* queue, u16 head)
 {
     queue->avail[2u + (u32)(queue->next_avail % (u16)queue->size)] = head;
-    fence_rw();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     queue->next_avail = (u16)(queue->next_avail + 1u);
     queue->avail[1] = queue->next_avail;
-    fence_rw();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 static void virtq_kick(struct virtq* queue)
@@ -5934,7 +5929,7 @@ static void virtq_kick(struct virtq* queue)
 static int virtq_take(struct virtq* queue, u32* id, u32* length)
 {
     volatile u32* element;
-    fence_rw();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (queue->used[1] == queue->seen_used)
         return 0;
     element = (volatile u32*)(queue->used + 2) + 2u * (u32)(queue->seen_used % (u16)queue->size);
@@ -5985,10 +5980,10 @@ static void input_device_init(struct input_device* device)
         device->events.avail[2u + index] = (u16)index;
         index = index + 1u;
     }
-    fence_rw();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     device->events.next_avail = (u16)INPUT_EVENT_BUFFERS;
     device->events.avail[1] = (u16)INPUT_EVENT_BUFFERS;
-    fence_rw();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     virtio_ready(device->base);
     virtq_kick(&device->events);
     device->keyboard = input_has_bit(device->base, (u8)EV_KEY, KEY_A) ? 1u : 0u;

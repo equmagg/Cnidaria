@@ -123,6 +123,9 @@ internal sealed class ElfTarget
 
 internal sealed class ElfImageBuilder
 {
+    /// <summary>The section that gets a program header of its own, so that the unwinder of another module finds it</summary>
+    public const string UnwindSectionName = ".eh_frame_hdr";
+
     private const int PageAlignment = 0x1000;
     private const ushort EtExec = 2;
     private const ushort EtDyn = 3;
@@ -132,6 +135,7 @@ internal sealed class ElfImageBuilder
     private const uint PtDynamic = 2;
     private const uint PtInterp = 3;
     private const uint PtPhdr = 6;
+    private const uint PtGnuEhFrame = 0x6474e550;
     private const uint PfX = 1;
     private const uint PfW = 2;
     private const uint PfR = 4;
@@ -379,15 +383,16 @@ internal sealed class ElfImageBuilder
             _dataRelocations.Add(entry);
             if (relocation.PcRelative)
             {
-                if (_importNames.Contains(relocation.SymbolName))
-                    throw new NotSupportedException("A PC-relative data relocation cannot reach an imported symbol.");
+                // An imported function is reached through its linkage table entry, as the unwind tables reach a personality routine
+                if (_importNames.Contains(relocation.SymbolName) && _dataImports.Contains(relocation.SymbolName))
+                    throw new NotSupportedException($"A PC-relative data relocation cannot reach an imported object: {relocation.SymbolName}");
                 continue;
             }
 
             if (_importNames.Contains(relocation.SymbolName))
             {
                 entry.SymbolIndex = _dynamicSymbolIndices[relocation.SymbolName];
-                _dynamicDataRelocations.Add(entry);
+                AddDynamicDataRelocation(entry);
                 continue;
             }
 
@@ -395,8 +400,15 @@ internal sealed class ElfImageBuilder
                 continue;
             if (relocation.Size != _pointerSize)
                 throw new NotSupportedException("A shared object cannot relocate a narrow absolute reference.");
-            _dynamicDataRelocations.Add(entry);
+            AddDynamicDataRelocation(entry);
         }
+    }
+
+    // The loader writes to the section while it relocates, so constants that hold addresses go to the writable segment
+    private void AddDynamicDataRelocation(DataRelocation relocation)
+    {
+        relocation.Section.Flags |= ShfWrite;
+        _dynamicDataRelocations.Add(relocation);
     }
 
     private void CollectDynamicEntries()
@@ -660,7 +672,8 @@ internal sealed class ElfImageBuilder
         var writable = _programSections.Any(static s => (s.Flags & ShfWrite) != 0) ||
             _got is not null || _pltGot is not null || _dynamic is not null;
         var loadCount = 1 + (readOnly.Length == 0 ? 0 : 1) + (writable ? 1 : 0);
-        var headerCount = 1 + (_interp is null ? 0 : 1) + loadCount + (_options.Dynamic ? 1 : 0);
+        _sectionsByName.TryGetValue(UnwindSectionName, out Section? unwind);
+        var headerCount = 1 + (_interp is null ? 0 : 1) + loadCount + (_options.Dynamic ? 1 : 0) + (unwind is null ? 0 : 1);
         var segments = new List<Segment>();
         var cursor = checked(ElfHeaderSize + ProgramHeaderSize * headerCount);
 
@@ -687,6 +700,8 @@ internal sealed class ElfImageBuilder
             foreach (var section in readOnly)
                 cursor = Place(section, cursor);
             segments.Add(new Segment(PtLoad, start, Address(start), cursor - start, cursor - start, PfR, PageAlignment));
+            if (unwind is not null)
+                segments.Add(new Segment(PtGnuEhFrame, unwind.FileOffset, unwind.Address, unwind.Data.Length, unwind.Data.Length, PfR, unwind.Alignment));
         }
 
         if (!writable)

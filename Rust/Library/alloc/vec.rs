@@ -5,6 +5,7 @@ use core::fmt;
 use core::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
 use core::mem;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
+use core::panic::UnwindSafe;
 use core::ptr;
 use core::slice::{self, SliceIndex};
 
@@ -14,6 +15,68 @@ pub struct Vec<T> {
     buf: *const T,
     cap: usize,
     len: usize,
+}
+
+unsafe impl<T: Send> Send for Vec<T> {}
+unsafe impl<T: Sync> Sync for Vec<T> {}
+impl<T: UnwindSafe> UnwindSafe for Vec<T> {}
+
+// Frees the elements' memory once they are dropped, even when one of them panics
+struct Allocation<T> {
+    buf: *const T,
+    cap: usize,
+}
+
+impl<T> Drop for Allocation<T> {
+    fn drop(&mut self) {
+        if self.cap != 0 && mem::size_of::<T>() != 0 {
+            unsafe { dealloc(self.buf as *mut u8, Vec::<T>::layout(self.cap)) };
+        }
+    }
+}
+
+// The elements a filter has not kept, between those it has and those it has yet to see, closed up even when it panics
+struct Gap<'a, T> {
+    vec: &'a mut Vec<T>,
+    start: usize,
+    end: usize,
+    len: usize,
+}
+
+impl<'a, T> Gap<'a, T> {
+    fn at(vec: &'a mut Vec<T>, index: usize) -> Self {
+        let len = vec.len;
+        vec.len = 0;
+        Gap { vec, start: index, end: index, len }
+    }
+
+    // Moves past the next element and keeps it, or drops it as part of the gap
+    unsafe fn advance(&mut self, keep: bool) {
+        let base = self.vec.as_mut_ptr();
+        self.end += 1;
+        unsafe {
+            let item = base.add(self.end - 1);
+            if !keep {
+                ptr::drop_in_place(item);
+                return;
+            }
+            if self.start + 1 != self.end {
+                ptr::copy_nonoverlapping(item, base.add(self.start), 1);
+            }
+        }
+        self.start += 1;
+    }
+}
+
+impl<T> Drop for Gap<'_, T> {
+    fn drop(&mut self) {
+        let base = self.vec.as_mut_ptr();
+        let rest = self.len - self.end;
+        if self.start != self.end {
+            unsafe { ptr::copy(base.add(self.end), base.add(self.start), rest) };
+        }
+        self.vec.len = self.start + rest;
+    }
 }
 
 impl<T> Vec<T> {
@@ -151,6 +214,7 @@ impl<T> Vec<T> {
         self.truncate(0);
     }
 
+    #[track_caller]
     pub fn insert(&mut self, index: usize, element: T) {
         let len = self.len;
         if index > len {
@@ -167,6 +231,7 @@ impl<T> Vec<T> {
         self.len = len + 1;
     }
 
+    #[track_caller]
     pub fn remove(&mut self, index: usize) -> T {
         let len = self.len;
         if index >= len {
@@ -181,6 +246,7 @@ impl<T> Vec<T> {
         }
     }
 
+    #[track_caller]
     pub fn swap_remove(&mut self, index: usize) -> T {
         let len = self.len;
         if index >= len {
@@ -200,48 +266,28 @@ impl<T> Vec<T> {
     }
 
     pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
-        let len = self.len;
         let base = self.as_mut_ptr();
-        let mut kept = 0;
-        self.len = 0;
-        for i in 0..len {
+        let mut gap = Gap::at(self, 0);
+        while gap.end < gap.len {
             unsafe {
-                let item = base.add(i);
-                if f(&mut *item) {
-                    if kept != i {
-                        ptr::copy_nonoverlapping(item, base.add(kept), 1);
-                    }
-                    kept += 1;
-                } else {
-                    ptr::drop_in_place(item);
-                }
+                let keep = f(&mut *base.add(gap.end));
+                gap.advance(keep);
             }
         }
-        self.len = kept;
     }
 
     pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, mut same_bucket: F) {
-        let len = self.len;
-        if len <= 1 {
+        if self.len <= 1 {
             return;
         }
         let base = self.as_mut_ptr();
-        let mut kept = 1;
-        self.len = 0;
-        for i in 1..len {
+        let mut gap = Gap::at(self, 1);
+        while gap.end < gap.len {
             unsafe {
-                let item = base.add(i);
-                if same_bucket(&mut *item, &mut *base.add(kept - 1)) {
-                    ptr::drop_in_place(item);
-                } else {
-                    if kept != i {
-                        ptr::copy_nonoverlapping(item, base.add(kept), 1);
-                    }
-                    kept += 1;
-                }
+                let is_duplicate = same_bucket(&mut *base.add(gap.end), &mut *base.add(gap.start - 1));
+                gap.advance(!is_duplicate);
             }
         }
-        self.len = kept;
     }
 
     pub fn dedup(&mut self)
@@ -261,6 +307,7 @@ impl<T> Vec<T> {
         self.len += count;
     }
 
+    #[track_caller]
     pub fn split_off(&mut self, at: usize) -> Vec<T> {
         let len = self.len;
         if at > len {
@@ -312,6 +359,7 @@ impl<T> Vec<T> {
     }
 }
 
+#[track_caller]
 fn capacity_overflow() -> ! {
     panic!("capacity overflow")
 }
@@ -329,12 +377,8 @@ pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
 
 impl<T> Drop for Vec<T> {
     fn drop(&mut self) {
-        unsafe {
-            ptr::drop_in_place(self.as_mut_slice() as *mut [T]);
-            if self.cap != 0 && mem::size_of::<T>() != 0 {
-                dealloc(self.buf as *mut u8, Vec::<T>::layout(self.cap));
-            }
-        }
+        let _allocation = Allocation { buf: self.buf, cap: self.cap };
+        unsafe { ptr::drop_in_place(self.as_mut_slice() as *mut [T]) };
     }
 }
 
@@ -481,6 +525,10 @@ pub struct IntoIter<T> {
     back: usize,
 }
 
+unsafe impl<T: Send> Send for IntoIter<T> {}
+unsafe impl<T: Sync> Sync for IntoIter<T> {}
+impl<T: UnwindSafe> UnwindSafe for IntoIter<T> {}
+
 impl<T> IntoIterator for Vec<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;
@@ -516,6 +564,12 @@ impl<T> IntoIter<T> {
     }
 }
 
+impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
+    }
+}
+
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
 
@@ -546,12 +600,10 @@ impl<T> ExactSizeIterator for IntoIter<T> {}
 
 impl<T> Drop for IntoIter<T> {
     fn drop(&mut self) {
+        let _allocation = Allocation { buf: self.buf, cap: self.cap };
         unsafe {
             let rest = slice::from_raw_parts_mut(self.buf.add(self.front) as *mut T, self.back - self.front);
             ptr::drop_in_place(rest as *mut [T]);
-            if self.cap != 0 && mem::size_of::<T>() != 0 {
-                dealloc(self.buf as *mut u8, Vec::<T>::layout(self.cap));
-            }
         }
     }
 }

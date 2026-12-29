@@ -18,6 +18,7 @@ public sealed class CompilationOptions
     public bool OverflowChecks { get; init; } = true;
     public TargetArchitectureKind? TargetArchitecture { get; init; }
     public OperatingSystemKind TargetOperatingSystem { get; init; }
+    public CancellationToken CancellationToken { get; init; }
 }
 
 public readonly record struct SemanticDiagnostic(string Code, string Message, SyntaxTree SyntaxTree, TextSpan Position) : IDiagnostic
@@ -93,6 +94,8 @@ public sealed class Compilation
         => SyntaxTrees.FirstOrDefault(t => ReferenceEquals(t.Root, node) || GetSemanticModel(t).Data.Parents.ContainsKey(node)) ?? References.Select(r => r.FindTree(node)).FirstOrDefault(t => t is not null);
     private Compilation? Owner(Symbol symbol)
         => symbol.SyntaxTree is SyntaxTree tree && _models.ContainsKey(tree) ? this : References.Select(r => r.Owner(symbol)).FirstOrDefault(c => c is not null);
+    // Only std brings the runtime that a panic needs to unwind
+    internal bool Unwinds => References.Any(r => r.Options.CrateName == "std");
     internal FunctionSymbol? LangItem(string name) => Binding.FindLangItem(name) as FunctionSymbol;
     // Bodies of upstream functions are lowered once and emitted into every downstream crate that calls them
     internal BoundFunction LoweredFunction(FunctionSymbol function)

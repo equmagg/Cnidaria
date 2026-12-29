@@ -13,6 +13,7 @@ impl<T> Option<T> {
         !self.is_some()
     }
 
+    #[track_caller]
     pub fn unwrap(self) -> T {
         match self {
             Some(val) => val,
@@ -20,6 +21,7 @@ impl<T> Option<T> {
         }
     }
 
+    #[track_caller]
     pub fn expect(self, msg: &str) -> T {
         match self {
             Some(val) => val,

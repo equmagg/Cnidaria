@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "decimal-internal.h"
 
 // Arena allocator: system regions carved into chunks with boundary tags, binned by size
 
@@ -724,31 +725,17 @@ long strtol(const char* restrict text, char** restrict end, int base)
     return negative ? -(long)value : (long)value;
 }
 
-static double __strtod_scale(int exponent)
-{
-    double factor = 10.0;
-    double result = 1.0;
-    int count = exponent < 0 ? -exponent : exponent;
-
-    while (count != 0)
-    {
-        if ((count & 1) != 0)
-            result = result * factor;
-        factor = factor * factor;
-        count = count >> 1;
-    }
-
-    return exponent < 0 ? 1.0 / result : result;
-}
-
-double strtod(const char* restrict text, char** restrict end)
+static double __strtod_scan(const char* text, char** end, int precision)
 {
     const char* cursor = text;
-    const char* digits;
+    const char* first = (const char*)0;
+    unsigned long long whole = 0;
     double value = 0.0;
     int negative = 0;
     int exponent = 0;
+    int count = 0;
     int seen = 0;
+    int behind_point = 0;
 
     while (isspace((int)(unsigned char)*cursor))
         cursor = cursor + 1;
@@ -759,24 +746,25 @@ double strtod(const char* restrict text, char** restrict end)
         cursor = cursor + 1;
     }
 
-    digits = cursor;
-    while (*cursor >= '0' && *cursor <= '9')
+    for (;; cursor = cursor + 1)
     {
-        value = value * 10.0 + (double)(*cursor - '0');
-        cursor = cursor + 1;
-        seen = 1;
-    }
-
-    if (*cursor == '.')
-    {
-        cursor = cursor + 1;
-        while (*cursor >= '0' && *cursor <= '9')
+        if (*cursor == '.' && !behind_point)
         {
-            value = value * 10.0 + (double)(*cursor - '0');
-            exponent = exponent - 1;
-            cursor = cursor + 1;
-            seen = 1;
+            behind_point = 1;
+            continue;
         }
+        if (*cursor < '0' || *cursor > '9')
+            break;
+
+        seen = 1;
+        exponent = exponent - behind_point;
+        if (count == 0 && *cursor == '0')
+            continue;
+        if (count == 0)
+            first = cursor;
+        count = count + 1;
+        if (count <= 19)
+            whole = whole * 10 + (unsigned long long)(*cursor - '0');
     }
 
     if (seen != 0 && (*cursor == 'e' || *cursor == 'E'))
@@ -809,17 +797,29 @@ double strtod(const char* restrict text, char** restrict end)
 
     if (end != (char**)0)
         *end = (char*)(seen ? cursor : text);
-    if (seen == 0)
-        return 0.0;
 
-    if (exponent != 0)
-        value = value * __strtod_scale(exponent);
+    // Powers of ten up to this one are exact, so a single operation rounds only once
+    if (precision == 53 && count <= 19 && whole <= 1ull << 53 && exponent >= -22 && exponent <= 22)
+    {
+        double scale = 1.0;
+        int left = exponent < 0 ? -exponent : exponent;
+        for (; left > 0; left = left - 1)
+            scale = scale * 10.0;
+        value = exponent < 0 ? (double)whole / scale : (double)whole * scale;
+    }
+    else if (count != 0)
+        value = __decimal_parse(first, count, exponent, precision);
     return negative ? -value : value;
+}
+
+double strtod(const char* restrict text, char** restrict end)
+{
+    return __strtod_scan(text, end, 53);
 }
 
 float strtof(const char* restrict text, char** restrict end)
 {
-    return (float)strtod(text, end);
+    return (float)__strtod_scan(text, end, 24);
 }
 
 int atoi(const char* text)

@@ -1,0 +1,82 @@
+#pragma once
+
+#include <stdio.h>
+#include <streambuf>
+
+namespace std
+{
+/// <summary>Passes everything on to the files of C, which do the buffering, or to the host of a target that has no files</summary>
+class __file_buffer : public basic_streambuf<char>
+{
+    using Traits = char_traits<char>;
+
+public:
+#if defined(__CNIDARIA_FILES)
+    explicit __file_buffer(FILE* file) noexcept : _file(file), _last(EOF) {}
+
+protected:
+    int underflow() override
+    {
+        const int value = _file == nullptr ? EOF : getc(_file);
+        return value == EOF ? EOF : ungetc(value, _file);
+    }
+    int uflow() override { return _last = _file == nullptr ? EOF : getc(_file); }
+    int pbackfail(int value) override
+    {
+        const int previous = std::exchange(_last, EOF);
+        if (value == EOF)
+            value = previous;
+        return _file == nullptr || value == EOF ? EOF : ungetc(value, _file);
+    }
+    streamsize xsgetn(char* target, streamsize count) override
+    {
+        if (_file == nullptr || count <= 0)
+            return 0;
+        const size_t size = fread(target, 1, static_cast<size_t>(count), _file);
+        if (size != 0)
+            _last = Traits::to_int_type(target[size - 1]);
+        return static_cast<streamsize>(size);
+    }
+    int overflow(int value) override { return _file == nullptr ? EOF : value == EOF ? 0 : putc(value, _file); }
+    streamsize xsputn(const char* text, streamsize count) override { return _file == nullptr || count <= 0 ? 0 : static_cast<streamsize>(fwrite(text, 1, static_cast<size_t>(count), _file)); }
+    int sync() override { return _file == nullptr || fflush(_file) == 0 ? 0 : -1; }
+
+    streampos seekoff(streamoff offset, ios_base::seekdir origin, ios_base::openmode) override
+    {
+        return _file != nullptr && fseek(_file, static_cast<long>(offset), origin == ios_base::beg ? SEEK_SET : origin == ios_base::cur ? SEEK_CUR : SEEK_END) == 0
+            ? streampos(ftell(_file))
+            : streampos(-1);
+    }
+    streampos seekpos(streampos position, ios_base::openmode which) override { return seekoff(streamoff(position), ios_base::beg, which); }
+
+    // The streams for files open and close it
+    FILE* _file;
+
+private:
+    int _last;
+#else
+    explicit __file_buffer(int stream) noexcept : _stream(stream), _last('\0') {}
+
+protected:
+    int underflow() override
+    {
+        if (_stream != 0 || __host_io(0, &_last, 1) != 1)
+            return Traits::eof();
+        setg(&_last, &_last, &_last + 1);
+        return Traits::to_int_type(_last);
+    }
+    int overflow(int value) override
+    {
+        if (value == EOF)
+            return 0;
+        const char character = static_cast<char>(value);
+        return xsputn(&character, 1) == 1 ? value : Traits::eof();
+    }
+    streamsize xsputn(const char* text, streamsize count) override { return _stream == 0 || count <= 0 ? 0 : std::max(__host_io(_stream, const_cast<char*>(text), static_cast<size_t>(count)), 0l); }
+
+private:
+    int _stream;
+    char _last;
+#endif
+};
+}

@@ -829,9 +829,11 @@ namespace Cnidaria.Cs
     public sealed class CompilationOptions
     {
         public TargetInfo Target { get; }
-        public CompilationOptions(TargetInfo? target = null)
+        public CancellationToken CancellationToken { get; }
+        public CompilationOptions(TargetInfo? target = null, CancellationToken cancellationToken = default)
         {
             Target = target ?? TargetInfo.Default;
+            CancellationToken = cancellationToken;
         }
     }
     /// <summary>Builds compilations from syntax trees and optional library providers</summary>
@@ -861,6 +863,7 @@ namespace Cnidaria.Cs
 
             var decl = new DeclarationBuilder(bag, types, isCoreLibrary: false);
             var declResult = decl.Build(trees);
+            options.CancellationToken.ThrowIfCancellationRequested();
 
             var compilation = new Compilation(
                 syntaxTrees: trees,
@@ -1144,6 +1147,7 @@ namespace Cnidaria.Cs
                 var loweringDiagnostics = new DiagnosticBag();
                 void Lower(BoundMethodBody body, bool closuresLowered = false)
                 {
+                    compilation.Options.CancellationToken.ThrowIfCancellationRequested();
                     if (print)
                         Console.WriteLine(Cnidaria.Cs.BoundTreePrinter.Print(body));
                     loweredBodies.Add(IRLowering.Rewrite(compilation, body, loweringDiagnostics, closuresLowered));
@@ -1247,6 +1251,7 @@ namespace Cnidaria.Cs
 
                 void EmitIL(BoundMethodBody body)
                 {
+                    compilation.Options.CancellationToken.ThrowIfCancellationRequested();
                     if (!HasMethodBody(body.Method))
                         return;
                     int rid = MetadataToken.Rid(tokenProvider.GetMethodDefinitionToken(body.Method));
@@ -1263,7 +1268,7 @@ namespace Cnidaria.Cs
                 tokenProvider.Finish();
                 return (tokenProvider.Image, diagnostics, null);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 if (print)
                     Console.WriteLine(ex.Message);

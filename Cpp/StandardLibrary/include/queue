@@ -1,0 +1,98 @@
+#pragma once
+
+#include <algorithm>
+#include <deque>
+#include <vector>
+
+namespace std
+{
+template<class T, class Container = deque<T>>
+class queue
+{
+public:
+    using container_type = Container;
+    using value_type = typename Container::value_type;
+    using size_type = typename Container::size_type;
+    using reference = typename Container::reference;
+    using const_reference = typename Container::const_reference;
+
+    queue() = default;
+    explicit queue(const Container& items) : c(items) {}
+    explicit queue(Container&& items) : c(std::move(items)) {}
+    template<class It> requires __input_iterator<It>
+    queue(It first, It last) : c(first, last) {}
+
+    [[nodiscard]] bool empty() const { return c.empty(); }
+    size_type size() const { return c.size(); }
+    reference front() { return c.front(); }
+    const_reference front() const { return c.front(); }
+    reference back() { return c.back(); }
+    const_reference back() const { return c.back(); }
+    void push(const value_type& value) { c.push_back(value); }
+    void push(value_type&& value) { c.push_back(std::move(value)); }
+    template<class... Args> decltype(auto) emplace(Args&&... args) { return c.emplace_back(std::forward<Args>(args)...); }
+    void pop() { c.pop_front(); }
+    void swap(queue& other) noexcept(is_nothrow_swappable_v<Container>)
+    {
+        using std::swap;
+        swap(c, other.c);
+    }
+
+    friend bool operator==(const queue& left, const queue& right) { return left.c == right.c; }
+    friend auto operator<=>(const queue& left, const queue& right) requires three_way_comparable<Container> { return left.c <=> right.c; }
+
+protected:
+    Container c;
+};
+
+template<class T, class Container = vector<T>, class Less = less<typename Container::value_type>>
+class priority_queue
+{
+public:
+    using container_type = Container;
+    using value_compare = Less;
+    using value_type = typename Container::value_type;
+    using size_type = typename Container::size_type;
+    using reference = typename Container::reference;
+    using const_reference = typename Container::const_reference;
+
+    priority_queue() : priority_queue(Less()) {}
+    explicit priority_queue(const Less& less) : comp(less) {}
+    priority_queue(const Less& less, const Container& items) : c(items), comp(less) { std::make_heap(c.begin(), c.end(), comp); }
+    priority_queue(const Less& less, Container&& items) : c(std::move(items)), comp(less) { std::make_heap(c.begin(), c.end(), comp); }
+    template<class It> requires __input_iterator<It>
+    priority_queue(It first, It last, const Less& less = Less()) : c(first, last), comp(less) { std::make_heap(c.begin(), c.end(), comp); }
+
+    [[nodiscard]] bool empty() const { return c.empty(); }
+    size_type size() const { return c.size(); }
+    const_reference top() const { return c.front(); }
+    void push(const value_type& value) { emplace(value); }
+    void push(value_type&& value) { emplace(std::move(value)); }
+    template<class... Args> void emplace(Args&&... args)
+    {
+        c.emplace_back(std::forward<Args>(args)...);
+        std::push_heap(c.begin(), c.end(), comp);
+    }
+    void pop()
+    {
+        std::pop_heap(c.begin(), c.end(), comp);
+        c.pop_back();
+    }
+    void swap(priority_queue& other) noexcept(is_nothrow_swappable_v<Container> && is_nothrow_swappable_v<Less>)
+    {
+        using std::swap;
+        swap(c, other.c);
+        swap(comp, other.comp);
+    }
+
+protected:
+    Container c;
+    Less comp;
+};
+
+template<class Container> queue(Container) -> queue<typename Container::value_type, Container>;
+template<class Less, class Container> priority_queue(Less, Container) -> priority_queue<typename Container::value_type, Container, Less>;
+template<class It, class Less = less<__value_of<It>>> priority_queue(It, It, Less = Less()) -> priority_queue<__value_of<It>, vector<__value_of<It>>, Less>;
+template<class T, class C> void swap(queue<T, C>& left, queue<T, C>& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
+template<class T, class C, class L> void swap(priority_queue<T, C, L>& left, priority_queue<T, C, L>& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
+}

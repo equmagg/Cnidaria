@@ -1,0 +1,70 @@
+#pragma once
+
+#include <__move>
+
+namespace std
+{
+template<class T, class U> concept same_as = is_same_v<T, U> && is_same_v<U, T>;
+template<class Derived, class Base> concept derived_from = is_base_of_v<Base, Derived> && is_convertible_v<const volatile Derived*, const volatile Base*>;
+template<class From, class To> concept convertible_to = is_convertible_v<From, To> && requires { static_cast<To>(declval<From>()); };
+template<class T, class U> concept common_reference_with = requires { typename common_reference_t<T, U>; typename common_reference_t<U, T>; }
+    && same_as<common_reference_t<T, U>, common_reference_t<U, T>> && convertible_to<T, common_reference_t<T, U>> && convertible_to<U, common_reference_t<T, U>>;
+template<class T, class U> concept common_with = requires { typename common_type_t<T, U>; typename common_type_t<U, T>; }
+    && same_as<common_type_t<T, U>, common_type_t<U, T>>
+    && requires { static_cast<common_type_t<T, U>>(declval<T>()); static_cast<common_type_t<T, U>>(declval<U>()); };
+
+template<class T> concept integral = is_integral_v<T>;
+template<class T> concept signed_integral = integral<T> && is_signed_v<T>;
+template<class T> concept unsigned_integral = integral<T> && !signed_integral<T>;
+template<class T> concept floating_point = is_floating_point_v<T>;
+
+template<class T, class U> concept assignable_from = is_lvalue_reference_v<T>
+    && common_reference_with<const remove_reference_t<T>&, const remove_reference_t<U>&>
+    && requires(T left, U&& right) { { left = std::forward<U>(right) } -> same_as<T>; };
+template<class T> concept destructible = is_nothrow_destructible_v<T>;
+template<class T, class... Args> concept constructible_from = destructible<T> && is_constructible_v<T, Args...>;
+template<class T> concept default_initializable = constructible_from<T> && requires { T{}; ::new T; };
+template<class T> concept move_constructible = constructible_from<T, T> && convertible_to<T, T>;
+template<class T> concept copy_constructible = move_constructible<T> && constructible_from<T, T&> && convertible_to<T&, T>
+    && constructible_from<T, const T&> && convertible_to<const T&, T> && constructible_from<T, const T> && convertible_to<const T, T>;
+template<class T> concept swappable = is_swappable_v<T>;
+template<class T, class U> concept swappable_with = common_reference_with<T, U> && is_swappable_with_v<T, U>;
+
+template<class T> concept movable = is_object_v<T> && move_constructible<T> && assignable_from<T&, T> && swappable<T>;
+template<class T> concept copyable = copy_constructible<T> && movable<T> && assignable_from<T&, T&> && assignable_from<T&, const T&> && assignable_from<T&, const T>;
+template<class T> concept semiregular = copyable<T> && default_initializable<T>;
+
+template<class T> concept __boolean_testable = convertible_to<T, bool> && requires(T&& value) { { !static_cast<T&&>(value) } -> convertible_to<bool>; };
+template<class T, class U> concept __equality_comparable_with = requires(const remove_reference_t<T>& left, const remove_reference_t<U>& right)
+{
+    { left == right } -> __boolean_testable;
+    { left != right } -> __boolean_testable;
+    { right == left } -> __boolean_testable;
+    { right != left } -> __boolean_testable;
+};
+template<class T, class U> concept __ordered_with = requires(const remove_reference_t<T>& left, const remove_reference_t<U>& right)
+{
+    { left < right } -> __boolean_testable;
+    { left > right } -> __boolean_testable;
+    { left <= right } -> __boolean_testable;
+    { left >= right } -> __boolean_testable;
+    { right < left } -> __boolean_testable;
+    { right > left } -> __boolean_testable;
+    { right <= left } -> __boolean_testable;
+    { right >= left } -> __boolean_testable;
+};
+
+template<class T> concept equality_comparable = __equality_comparable_with<T, T>;
+template<class T, class U> concept equality_comparable_with = equality_comparable<T> && equality_comparable<U>
+    && common_reference_with<const remove_reference_t<T>&, const remove_reference_t<U>&> && __equality_comparable_with<T, U>;
+template<class T> concept regular = semiregular<T> && equality_comparable<T>;
+template<class T> concept totally_ordered = equality_comparable<T> && __ordered_with<T, T>;
+template<class T, class U> concept totally_ordered_with = totally_ordered<T> && totally_ordered<U> && equality_comparable_with<T, U> && __ordered_with<T, U>;
+
+template<class F, class... Args> concept invocable = is_invocable_v<F, Args...>;
+template<class F, class... Args> concept regular_invocable = invocable<F, Args...>;
+template<class F, class... Args> concept predicate = regular_invocable<F, Args...> && __boolean_testable<invoke_result_t<F, Args...>>;
+template<class R, class T, class U> concept relation = predicate<R, T, T> && predicate<R, U, U> && predicate<R, T, U> && predicate<R, U, T>;
+template<class R, class T, class U> concept equivalence_relation = relation<R, T, U>;
+template<class R, class T, class U> concept strict_weak_order = relation<R, T, U>;
+}

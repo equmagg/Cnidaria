@@ -71,6 +71,7 @@ public static class SyntaxFacts
         ["macro_rules"] = SyntaxKind.MacroRulesKeyword,
         ["raw"] = SyntaxKind.RawKeyword,
         ["safe"] = SyntaxKind.SafeKeyword,
+        ["auto"] = SyntaxKind.AutoKeyword,
     };
 
     private static readonly Dictionary<string, SyntaxKind> Punctuation = new(StringComparer.Ordinal)
@@ -164,7 +165,7 @@ public static class SyntaxFacts
 
     public static bool IsContextualKeyword(SyntaxKind kind)
         => kind is SyntaxKind.UnionKeyword or SyntaxKind.MacroRulesKeyword
-            or SyntaxKind.RawKeyword or SyntaxKind.SafeKeyword;
+            or SyntaxKind.RawKeyword or SyntaxKind.SafeKeyword or SyntaxKind.AutoKeyword;
 
     /// <summary>Returns the fixed spelling of keywords and punctuation, if one exists.</summary>
     public static string? GetText(SyntaxKind kind)

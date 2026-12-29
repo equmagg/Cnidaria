@@ -21,6 +21,7 @@ namespace Cnidaria.Python
         {
             ArgumentNullException.ThrowIfNull(syntaxTree);
             options ??= new EmitOptions();
+            options.CancellationToken.ThrowIfCancellationRequested();
 
             var diagnostics = ImmutableArray.CreateBuilder<EmitDiagnostic>();
             if (options.OptimizationLevel is < 0 or > 2)
@@ -70,7 +71,7 @@ namespace Cnidaria.Python
                     InlineComprehensions = true,
                 });
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new EmitDiagnostic(
                     EmitDiagnosticCode.InternalEmitterError,
@@ -105,7 +106,7 @@ namespace Cnidaria.Python
                     diagnostics);
                 codeObject = compiler.CompileModule(syntaxTree.GetRoot());
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 diagnostics.Add(new EmitDiagnostic(
                     EmitDiagnosticCode.InternalEmitterError,
@@ -749,7 +750,7 @@ namespace Cnidaria.Python
             {
                 assembly = CPython3146Assembler.Assemble(_bytecode, _diagnostics);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 _diagnostics.Add(new EmitDiagnostic(
                     EmitDiagnosticCode.InvalidBytecode,
@@ -1116,6 +1117,7 @@ namespace Cnidaria.Python
 
         private void EmitStatement(SyntaxNode statement)
         {
+            _options.CancellationToken.ThrowIfCancellationRequested();
             switch (statement.Kind)
             {
                 case SyntaxKind.SimpleStatementList:

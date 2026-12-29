@@ -1,9 +1,11 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text;
 using IR = Cnidaria.C;
 
@@ -12,7 +14,7 @@ namespace Cnidaria.Rust;
 internal sealed class Gimplifier
 {
     // A function body with concrete type arguments; upstream and generic ones are emitted on first reference
-    private sealed record Instance(FunctionSymbol Function, ImmutableArray<TypeSymbol> Arguments, IR.FunctionSymbol Symbol, bool Spread = false);
+    private sealed record Instance(FunctionSymbol Function, ImmutableArray<TypeSymbol> Arguments, IR.FunctionSymbol Symbol, bool Spread = false, bool Reified = false);
     // Instances are keyed by type names, which grow with the type tree, so polymorphic recursion is cut off by tree size as well as depth
     private const int InstanceDepthLimit = 128, InstanceSizeLimit = 1 << 16;
     private readonly Compilation _compilation;
@@ -30,19 +32,43 @@ internal sealed class Gimplifier
     private readonly List<(IR.GimpleLabel Label, List<IR.GimpleStatement> Statements)> _blocks = new();
     private readonly Queue<Instance> _pending = new();
     private static readonly ImmutableHashSet<string> AllocatorShims = ImmutableHashSet.Create(StringComparer.Ordinal, "__rust_alloc", "__rust_dealloc", "__rust_realloc", "__rust_alloc_zeroed");
-    private readonly Dictionary<string, IR.FunctionSymbol> _allocatorShims = new(StringComparer.Ordinal);
+    private const string PanicShim = "rust_begin_unwind";
+    private readonly Dictionary<string, IR.FunctionSymbol> _shims = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string File, int Line, int Column), IR.VariableSymbol> _locations = new();
+    private readonly Dictionary<string, IR.GimpleValue> _fileNames = new(StringComparer.Ordinal);
     private Dictionary<TypeParameterSymbol, TypeSymbol> _substitution = new();
     private IR.FunctionSymbol _function = null!;
     private bool _overflowChecks;
     private bool _ownsCaptures;
     private SyntaxNode _syntax;
+    private SyntaxTree _tree;
+    // The location a #[track_caller] function received, which it passes on in place of its own
+    private IR.GimpleValue? _callerLocation;
     private int _labelOrdinal;
     private int _dataOrdinal;
     private int _instanceOrdinal;
 
+    // What an exception runs on its way from some point on, written behind the end of the function once a call can leave there
+    private sealed class UnwindPath(Action? emit, UnwindPath? outer, bool catches = false)
+    {
+        internal Action? Emit { get; } = emit;
+        internal UnwindPath? Outer { get; } = outer;
+        internal bool Catches { get; } = catches;
+        internal bool Terminates => Emit is null && !Catches;
+        internal IR.GimpleLabel? LandingPad, Body;
+    }
+    private const int CatchAllSelector = 1;
+    private readonly FunctionSymbol? _personality;
+    private readonly List<UnwindPath> _unwindPaths = new();
+    private readonly Dictionary<CleanupNode, UnwindPath?> _cleanupPaths = new();
+    private UnwindPath? _unwindPath, _outermostPath;
+    private bool _isUnwinding;
+    private IR.GimpleTemporaryValue? _exception, _selector;
+    private IR.GimpleLabel? _resume;
+
     private readonly IR.TargetInfo _target;
     private Gimplifier(Compilation compilation, IR.TargetInfo target)
-    { _compilation = compilation; _target = target; _syntax = compilation.RootSyntaxTree.Root; }
+    { _compilation = compilation; _target = target; _syntax = compilation.RootSyntaxTree.Root; _tree = compilation.RootSyntaxTree; _personality = compilation.LangItem("eh_personality"); }
     private Binder Binding => _compilation.Binding;
 
     internal static IR.GimpleTree Lower(Compilation compilation, BoundCompilationUnit root, IR.CompilationOptions options)
@@ -52,11 +78,12 @@ internal sealed class Gimplifier
         if (compilation.Options.TargetArchitecture is TargetArchitectureKind architecture && architecture != options.Target.Architecture)
             throw new LoweringException(root.Syntax, "The semantic target architecture does not match the code generation target.");
         var emitter = new Gimplifier(compilation, options.Target);
-        foreach (BoundFunction function in root.Functions) if (function.Body is not null || function.Symbol.IsForeign) emitter.Function(function.Symbol, []);
+        if (emitter._personality is not null) emitter.Function(emitter._personality, []);
+        foreach (BoundFunction function in root.Functions) if (function.Body is not null || function.Symbol.IsForeign) emitter.Direct(function.Symbol, []);
         foreach (BoundGlobal global in root.Globals)
             if (global.Symbol.Kind == SymbolKind.Static) emitter.Variable(global.Symbol);
         foreach (BoundFunction function in root.Functions)
-            if (function.Body is not null) emitter.EmitFunction(function, emitter.Function(function.Symbol, []), []);
+            if (function.Body is not null) emitter.EmitFunction(function, emitter.Direct(function.Symbol, []), []);
         FunctionSymbol? entry = root.Functions.Select(f => f.Symbol).FirstOrDefault(f => f.ContainingSymbol == compilation.Crate && f.Name == "main");
         if (entry is not null && !compilation.Options.IsLibrary) emitter.EntryPoint(entry);
         while (emitter._pending.TryDequeue(out Instance? instance)) emitter.EmitInstance(instance);
@@ -79,7 +106,7 @@ internal sealed class Gimplifier
     private IR.QualifiedType Type(TypeSymbol type)
     {
         type = Concrete(type);
-        if (type is FunctionTypeSymbol { Abi: not ("Rust" or "C") } unsupported) throw Unsupported($"ABI '{unsupported.Abi}'");
+        if (type is FunctionTypeSymbol { Abi: not ("Rust" or "C" or "C-unwind") } unsupported) throw Unsupported($"ABI '{unsupported.Abi}'");
         if (_typeMap.TryGetValue(type.Name, out IR.QualifiedType cached)) return cached;
         IR.QualifiedType result;
         switch (type)
@@ -137,7 +164,8 @@ internal sealed class Gimplifier
                 return Composite(type.Name, IR.TagKind.Struct, Binding.Types.CaptureTypes(closure).Select((t, i) => (i.ToString(CultureInfo.InvariantCulture), Type(t))), true);
             default: throw Unsupported($"Type '{type}'");
         }
-        _typeMap.Add(type.Name, result);
+        // A struct that points to itself through a function pointer gets here with the type already made for its member
+        _typeMap[type.Name] = result;
         return result;
     }
     private static bool IsWide(IndirectTypeSymbol type) => type.ElementType.Kind is TypeKind.String or TypeKind.Slice or TypeKind.Dynamic;
@@ -197,7 +225,7 @@ internal sealed class Gimplifier
                     return new IR.GimpleAddressOfExpression(new IR.GimpleSymbolValue(function, function.Type), field);
                 });
             foreach (TraitReference supertrait in layout.Supertraits)
-                slots.Add(field => Vtable(new DynamicTypeSymbol(supertrait.Trait, supertrait.Arguments, [], [], null), concrete, field));
+                slots.Add(field => Vtable(new DynamicTypeSymbol(supertrait.Trait, supertrait.Arguments, [], [], [], null), concrete, field));
             IR.GimpleInitializerList initializer = Members(layout.Type, f => Scalar(f.Type, slots[f.Ordinal](f.Type)));
             _members.Add(new IR.GimpleGlobalDeclaration(null, IR.StorageClass.Static, [new IR.GimpleVariableDeclaration(table, table.Type, IR.StorageClass.Static, initializer)]));
         }
@@ -238,14 +266,31 @@ internal sealed class Gimplifier
     private IR.FunctionType Signature(IEnumerable<TypeSymbol> parameters, TypeSymbol result)
         => _types.FunctionReturning(Type(result), parameters.Where(p => !ZeroSized(p)).Select((p, i) => new IR.ParameterSymbol("arg" + i, Type(p), null)).ToImmutableArray(), true, false);
     private static string Mangle(Symbol symbol) => "_RN" + string.Concat(symbol.QualifiedName.Split("::", StringSplitOptions.None).Select(s => s.Length.ToString(CultureInfo.InvariantCulture) + s));
-    // Local functions without type arguments are emitted from the lowered crate; every other instance is queued once
+    // The function as a value, which has the type its declaration gives it and passes the declaration as the location of its caller
     private IR.FunctionSymbol Function(FunctionSymbol function, ImmutableArray<TypeSymbol> arguments)
     {
+        if (!function.TracksCaller) return Direct(function, arguments);
+        var key = (function, "{reified}\u001F" + string.Join("\u001F", arguments.Select(a => a.Name)));
+        if (_functions.TryGetValue(key, out IR.FunctionSymbol? cached)) return cached;
+        IR.FunctionSymbol target = Direct(function, arguments);
+        ImmutableArray<IR.ParameterSymbol> parameters = target.FunctionType!.Parameters;
+        IR.FunctionType signature = _types.FunctionReturning(target.FunctionType.ReturnType, parameters.RemoveAt(parameters.Length - 1), true, false);
+        var symbol = new IR.FunctionSymbol(target.Name + "$reified", new IR.QualifiedType(signature), IR.StorageClass.Static, IR.FunctionSpecifiers.None, true, null);
+        _functions.Add(key, symbol);
+        _pending.Enqueue(new Instance(function, arguments, symbol, Reified: true));
+        return symbol;
+    }
+    // The function as a direct call sees it, with the location of the caller as its last argument when it tracks that;
+    // local functions without type arguments are emitted from the lowered crate, every other instance is queued once
+    private IR.FunctionSymbol Direct(FunctionSymbol function, ImmutableArray<TypeSymbol> arguments)
+    {
+        arguments = arguments.Select(a => a.Resolve()).ToImmutableArray();
         var key = (function, string.Join("\u001F", arguments.Select(a => a.Name)));
         if (_functions.TryGetValue(key, out IR.FunctionSymbol? cached)) return cached;
         if (function.IsIntrinsic) throw Unsupported($"Using intrinsic '{function.Name}' other than in a call");
+        SyntaxNode syntax = _syntax;
         _syntax = function.Declaration;
-        if (function.Abi is not ("Rust" or "C")) throw Unsupported($"ABI '{function.Abi}'");
+        if (function.Abi is not ("Rust" or "C" or "C-unwind")) throw Unsupported($"ABI '{function.Abi}'");
         int budget = InstanceSizeLimit;
         foreach (TypeSymbol argument in arguments)
             if (!Fits(argument, InstanceDepthLimit, ref budget))
@@ -255,18 +300,20 @@ internal sealed class Gimplifier
         IR.FunctionType signature;
         try { signature = Signature(function.Parameters.Select(p => p.Type), function.ReturnType); }
         finally { _substitution = outer; }
+        _syntax = syntax;
+        if (function.TracksCaller) signature = _types.FunctionReturning(signature.ReturnType, signature.Parameters.Add(new IR.ParameterSymbol("caller", OpaquePointer, null)), true, false);
         string name = function.ExternalName ?? (function.IsForeign ? function.Name : arguments.IsEmpty ? Mangle(function) : Mangle(function) + "$" + _instanceOrdinal++);
-        bool shim = function.IsForeign && AllocatorShims.Contains(name);
-        if (shim && _allocatorShims.TryGetValue(name, out IR.FunctionSymbol? defined))
+        bool shim = function.IsForeign && (name == PanicShim || AllocatorShims.Contains(name));
+        if (shim && _shims.TryGetValue(name, out IR.FunctionSymbol? defined))
         {
             _functions.Add(key, defined);
             return defined;
         }
         var symbol = new IR.FunctionSymbol(name, new IR.QualifiedType(signature),
             function.IsForeign && !shim ? IR.StorageClass.Extern : function.ExternalName is null ? IR.StorageClass.Static : IR.StorageClass.None,
-            IR.FunctionSpecifiers.None, !function.IsForeign || shim, null);
+            IR.FunctionSpecifiers.NoContraction, !function.IsForeign || shim, null) { IsMergeable = function.ExternalName is not null && !function.IsForeign && !Binding.IsLocal(function) };
         _functions.Add(key, symbol);
-        if (shim) _allocatorShims.Add(name, symbol);
+        if (shim) _shims.Add(name, symbol);
         if (shim || !function.IsForeign && (!arguments.IsEmpty || !Binding.IsLocal(function))) _pending.Enqueue(new Instance(function, arguments, symbol));
         return symbol;
     }
@@ -337,20 +384,134 @@ internal sealed class Gimplifier
         if (_blocks.Count == 0 || Terminated) Start(NewLabel());
         _blocks[^1].Statements.Add(statement);
     }
-    private void Begin(IR.FunctionSymbol function)
+    private void Begin(IR.FunctionSymbol function, bool terminates = false)
     {
         _function = function;
         _temporaries.Clear(); _blocks.Clear(); _labels.Clear(); _locals.Clear(); _captures.Clear(); _labelOrdinal = 0;
+        _unwindPaths.Clear(); _cleanupPaths.Clear();
+        (_exception, _selector, _resume) = (null, null, null);
+        _unwindPath = _outermostPath = terminates ? new UnwindPath(null, null) : null;
+        _function.Personality = _personality?.ExternalName;
+        _callerLocation = null;
         Start(NewLabel());
     }
     private void Finish()
-        => _members.Add(new IR.GimpleFunctionDefinition(null, _function, _temporaries.ToImmutableArray(),
+    {
+        EmitUnwindPaths();
+        _members.Add(new IR.GimpleFunctionDefinition(null, _function, _temporaries.ToImmutableArray(),
             _blocks.Select(b => new IR.GimpleBasicBlock(b.Label, b.Statements.ToImmutableArray())).ToImmutableArray(), _blocks[0].Label));
+    }
+
+    private UnwindPath? PathOf(CleanupNode? cleanup)
+    {
+        if (cleanup is null) return _outermostPath;
+        if (_cleanupPaths.TryGetValue(cleanup, out UnwindPath? path)) return path;
+        path = PathOf(cleanup.Outer);
+        if (!cleanup.Statements.All(s => s is BoundDropStatement drop && IsIdle(drop)))
+            path = new UnwindPath(() => { foreach (BoundStatement statement in cleanup.Statements) Statement(statement); }, path);
+        _cleanupPaths.Add(cleanup, path);
+        return path;
+    }
+    private bool IsIdle(BoundDropStatement drop) => drop.IsCapture && !_ownsCaptures || !Binding.NeedsDrop(TypeOf(drop.Place), ParamEnv.Empty);
+    private IR.GimpleUnwind Unwind(bool diverges)
+    {
+        if (_personality is null) return IR.GimpleUnwind.Never;
+        // A panic that leaves a destructor while another one unwinds ends the program
+        if (_isUnwinding) return IR.GimpleUnwind.Terminate;
+        if (_unwindPath is not UnwindPath path) return IR.GimpleUnwind.Caller;
+        if (path.Terminates) return IR.GimpleUnwind.Terminate;
+        _exception ??= Temp(OpaquePointer);
+        _selector ??= Temp(_types.Builtin(IR.BuiltinTypeKind.Int));
+        BodyOf(path);
+        path.LandingPad ??= NewLabel();
+        return IR.GimpleUnwind.To(path.LandingPad, diverges ? null : NewLabel());
+    }
+    private IR.GimpleLabel BodyOf(UnwindPath? path)
+    {
+        if (path is null) return _resume ??= NewLabel();
+        if (path.Body is not null) return path.Body;
+        path.Body = NewLabel();
+        _unwindPaths.Add(path);
+        if (path.Emit is not null) BodyOf(path.Outer);
+        return path.Body;
+    }
+    private void EmitUnwindPaths()
+    {
+        _isUnwinding = true;
+        foreach (UnwindPath path in _unwindPaths)
+        {
+            if (path.LandingPad is not null)
+            {
+                UnwindPath? handler = path;
+                while (handler is not null && !handler.Catches) handler = handler.Outer;
+                Start(path.LandingPad);
+                Emit(new IR.GimpleLandingPadStatement(_exception!, _selector!, handler is null ? [] : [new IR.GimpleCatchClause(null, CatchAllSelector)], !path.Catches));
+                Emit(new IR.GimpleGotoStatement(path.Body!));
+            }
+            if (path.Catches) continue;
+            Start(path.Body!);
+            if (path.Emit is null)
+            {
+                EmitResume(true);
+                continue;
+            }
+            path.Emit();
+            Emit(new IR.GimpleGotoStatement(BodyOf(path.Outer)));
+        }
+        if (_resume is not null)
+        {
+            Start(_resume);
+            EmitResume(false);
+        }
+        _isUnwinding = false;
+    }
+    private void EmitResume(bool terminates)
+    {
+        IR.FunctionSymbol function;
+        if (terminates) function = Function(_compilation.LangItem("panic_cannot_unwind") ?? throw new LoweringException(_syntax, "The 'panic_cannot_unwind' lang item is not defined."), []);
+        else
+        {
+            IR.FunctionType type = _types.FunctionReturning(Void, [new IR.ParameterSymbol("exception", OpaquePointer, null)], true, false);
+            function = new IR.FunctionSymbol("_Unwind_Resume", new IR.QualifiedType(type), IR.StorageClass.Extern, IR.FunctionSpecifiers.None, false, null);
+        }
+        Emit(new IR.GimpleResumeStatement(new IR.GimpleSymbolValue(function, function.Type), _exception!, _selector!, terminates));
+    }
+    // Runs the steps in order, and what is left of them too when one panics
+    private void InOrder(IReadOnlyList<Action> steps)
+    {
+        UnwindPath? outer = _unwindPath;
+        var paths = new UnwindPath?[steps.Count];
+        for (int i = steps.Count - 1; i >= 0; i--) paths[i] = i == steps.Count - 1 ? outer : new UnwindPath(steps[i + 1], paths[i + 1]);
+        for (int i = 0; i < steps.Count; i++)
+        {
+            _unwindPath = paths[i];
+            steps[i]();
+        }
+        _unwindPath = outer;
+    }
+    private IR.GimpleTemporaryValue? Invoke(IR.GimpleValue function, ImmutableArray<IR.GimpleValue> arguments, IR.FunctionType signature, bool diverges = false, bool unwinds = true, IR.GimpleVirtualTarget? virtualTarget = null)
+    {
+        IR.GimpleTemporaryValue? result = IR.GimpleTypes.IsVoid(signature.ReturnType) ? null : Temp(signature.ReturnType);
+        IR.GimpleUnwind unwind = unwinds ? Unwind(diverges) : IR.GimpleUnwind.Never;
+        Emit(new IR.GimpleCallStatement(result, function, arguments, signature, signature.ReturnType, isNoReturn: diverges, virtualTarget: virtualTarget, unwind: unwind));
+        if (diverges) Stop();
+        else if (unwind.Normal is not null) Start(unwind.Normal);
+        return result;
+    }
+    private IR.GimpleTemporaryValue? Invoke(IR.FunctionSymbol function, ImmutableArray<IR.GimpleValue> arguments, bool diverges = false, bool unwinds = true)
+        => Invoke(new IR.GimpleSymbolValue(function, function.Type), arguments, function.FunctionType!, diverges, unwinds);
     private void EmitFunction(BoundFunction function, IR.FunctionSymbol symbol, ImmutableArray<TypeSymbol> arguments)
     {
+        _compilation.Options.CancellationToken.ThrowIfCancellationRequested();
         _substitution = function.Symbol.AllTypeParameters.Zip(arguments).ToDictionary(p => p.First, p => p.Second);
         _overflowChecks = _compilation.Options.OverflowChecks && Binding.IsLocal(function.Symbol);
-        Begin(symbol);
+        Begin(symbol, function.Symbol.Abi == "C");
+        _tree = function.Symbol.SyntaxTree!;
+        if (function.Symbol.TracksCaller)
+        {
+            IR.ParameterSymbol caller = symbol.FunctionType!.Parameters[^1];
+            _callerLocation = new IR.GimpleSymbolValue(caller, caller.Type);
+        }
         int ordinal = 0;
         foreach (ParameterSymbol parameter in function.Symbol.Parameters)
             if (!ZeroSized(parameter.Type)) _locals.Add(parameter, symbol.FunctionType!.Parameters[ordinal++]);
@@ -365,7 +526,13 @@ internal sealed class Gimplifier
         _syntax = function.Declaration;
         if (function.IsForeign)
         {
-            EmitAllocatorShim(function, instance.Symbol);
+            if (instance.Symbol.Name == PanicShim) EmitPanicShim(instance.Symbol);
+            else EmitAllocatorShim(function, instance.Symbol);
+            return;
+        }
+        if (instance.Reified)
+        {
+            EmitReified(instance);
             return;
         }
         if (ReferenceEquals(function, Binding.DropInPlace))
@@ -382,6 +549,24 @@ internal sealed class Gimplifier
         else if (ReferenceEquals(function.Trait, Binding.CloneTrait) && function.Name == "clone") EmitCloneShim(instance.Arguments[0], instance.Symbol);
         else throw Unsupported($"The builtin implementation of '{function.QualifiedName}' for '{instance.Arguments.FirstOrDefault()}'");
     }
+    private void EmitReified(Instance instance)
+    {
+        Begin(instance.Symbol);
+        _tree = instance.Function.SyntaxTree!;
+        IR.FunctionSymbol target = Direct(instance.Function, instance.Arguments);
+        bool diverges = instance.Function.ReturnType.Kind == TypeKind.Never;
+        IR.GimpleTemporaryValue? result = Invoke(target, instance.Symbol.FunctionType!.Parameters.Select(p => (IR.GimpleValue)new IR.GimpleSymbolValue(p, p.Type)).Append(CallerLocation(instance.Function.Declaration)).ToImmutableArray(), diverges);
+        if (!diverges) Emit(new IR.GimpleReturnStatement(_function, result));
+        Finish();
+    }
+    // core leaves what a panic does to std or a #[panic_handler]; a program without either aborts
+    private void EmitPanicShim(IR.FunctionSymbol symbol)
+    {
+        Begin(symbol);
+        if (_compilation.LangItem("panic_impl") is FunctionSymbol handler) Invoke(Function(handler, []), symbol.FunctionType!.Parameters.Select(p => (IR.GimpleValue)new IR.GimpleSymbolValue(p, p.Type)).ToImmutableArray(), true);
+        else Abort();
+        Finish();
+    }
     // An allocator entry point calls the __rg_ method on the #[global_allocator] static, or std's __rdl_ default
     private void EmitAllocatorShim(FunctionSymbol function, IR.FunctionSymbol symbol)
     {
@@ -389,7 +574,7 @@ internal sealed class Gimplifier
         string forward = (allocator is null ? "__rdl_" : "__rg_") + symbol.Name["__rust_".Length..];
         if (Binding.FindLangItem(forward) is not FunctionSymbol target)
             throw new LoweringException(function.Declaration, allocator is null ? "No global memory allocator is defined, but an allocation requires one; link std or add #[global_allocator]." : $"The allocator method '{forward}' is missing.");
-        Begin(symbol);
+        Begin(symbol, true);
         var arguments = new List<IR.GimpleValue>();
         IR.FunctionSymbol callee = Function(target, allocator is null ? [] : [allocator.Type]);
         IR.FunctionType calleeType = callee.FunctionType!;
@@ -399,9 +584,7 @@ internal sealed class Gimplifier
             arguments.Add(ZeroSized(allocator.Type) ? Dangling(pointer) : Snapshot(new IR.GimpleAddressOfExpression(Symbol(allocator), pointer)));
         }
         arguments.AddRange(symbol.FunctionType!.Parameters.Select(p => new IR.GimpleSymbolValue(p, p.Type)));
-        IR.GimpleTemporaryValue? value = IR.GimpleTypes.IsVoid(calleeType.ReturnType) ? null : Temp(calleeType.ReturnType);
-        Emit(new IR.GimpleCallStatement(value, new IR.GimpleSymbolValue(callee, callee.Type), arguments.ToImmutableArray(), calleeType, calleeType.ReturnType));
-        Emit(new IR.GimpleReturnStatement(_function, value));
+        Emit(new IR.GimpleReturnStatement(_function, Invoke(callee, arguments.ToImmutableArray())));
         Finish();
     }
     private void EmitDropGlue(TypeSymbol self, IR.FunctionSymbol symbol)
@@ -421,7 +604,7 @@ internal sealed class Gimplifier
             Start(call);
             IR.GimpleValue data = Snapshot(Member(pointer, "data"));
             IR.FunctionType signature = _types.FunctionReturning(Void, [new IR.ParameterSymbol("arg0", data.Type, null)], true, false);
-            Emit(new IR.GimpleCallStatement(null, Convert(code, new IR.QualifiedType(_types.PointerTo(new IR.QualifiedType(signature)))), [data], signature, signature.ReturnType));
+            Invoke(Convert(code, new IR.QualifiedType(_types.PointerTo(new IR.QualifiedType(signature)))), [data], signature);
             Start(done);
         }
         else if (Binding.NeedsDrop(self, ParamEnv.Empty)) DropContents(self, ZeroSized(self) ? Vacant() : new IR.GimpleIndirectExpression(pointer, Type(self)));
@@ -430,37 +613,40 @@ internal sealed class Gimplifier
     }
     private void DropContents(TypeSymbol type, IR.GimplePlace place)
     {
+        var steps = new List<Action>();
+        void Field(TypeSymbol fieldType, string name)
+        {
+            if (Binding.NeedsDrop(fieldType, ParamEnv.Empty)) steps.Add(() => DropValue(fieldType, FieldPlace(place, fieldType, name)));
+        }
         if (type is NamedTypeSymbol owner && owner.Definition.DropImpl is not null)
         {
             (FunctionSymbol target, ImmutableArray<TypeSymbol> arguments) = Binding.ResolveInstance(Binding.DropTrait!.Methods.First(m => m.Name == "drop"), [type]);
-            Call(Function(target, arguments), type, place);
+            steps.Add(() => Call(Function(target, arguments), type, place));
         }
         switch (type)
         {
             case TupleTypeSymbol tuple:
-                for (int i = 0; i < tuple.Elements.Length; i++) DropValue(tuple.Elements[i], FieldPlace(place, tuple.Elements[i], i.ToString(CultureInfo.InvariantCulture)));
+                for (int i = 0; i < tuple.Elements.Length; i++) Field(tuple.Elements[i], i.ToString(CultureInfo.InvariantCulture));
                 break;
             case NamedTypeSymbol named when named.Kind == TypeKind.Struct && !named.Definition.IsUnion:
-                foreach (FieldSymbol field in named.Definition.Fields)
-                {
-                    TypeSymbol fieldType = Binding.Types.FieldType(field, named);
-                    DropValue(fieldType, FieldPlace(place, fieldType, field.Name));
-                }
+                foreach (FieldSymbol field in named.Definition.Fields) Field(Binding.Types.FieldType(field, named), field.Name);
                 break;
             case NamedTypeSymbol named when named.Kind == TypeKind.Enum:
-                DropVariants(named, place, (_, _, fieldType, fieldPlace) => DropValue(fieldType, fieldPlace));
+                steps.Add(() => DropVariants(named, place, (_, _, fieldType, fieldPlace) => DropValue(fieldType, fieldPlace)));
                 break;
             case SequenceTypeSymbol array when array.Length is ulong length:
-                DropElements(array.ElementType, ElementPointer(array, place), Constant(Binding.Types.Usize, new BigInteger(length)));
+                steps.Add(() => DropElements(array.ElementType, ElementPointer(array, place), Constant(Binding.Types.Usize, new BigInteger(length))));
                 break;
             case ClosureTypeSymbol closure:
                 ImmutableArray<TypeSymbol> captures = Binding.Types.CaptureTypes(closure);
-                for (int i = 0; i < captures.Length; i++) DropValue(captures[i], FieldPlace(place, captures[i], i.ToString(CultureInfo.InvariantCulture)));
+                for (int i = 0; i < captures.Length; i++) Field(captures[i], i.ToString(CultureInfo.InvariantCulture));
                 break;
         }
+        InOrder(steps);
     }
     private void OpenDrop(TypeSymbol type, IR.GimplePlace place, DropPath path, LocalSymbol? inherited)
     {
+        type = type.Resolve();
         if (path.Moved || !Binding.NeedsDrop(type, ParamEnv.Empty)) return;
         LocalSymbol? flag = path.Flag ?? inherited;
         if (path.Children.IsEmpty)
@@ -471,24 +657,36 @@ internal sealed class Gimplifier
             return;
         }
         DropPath Child(VariantSymbol? variant, int index) => path.Children.FirstOrDefault(c => ReferenceEquals(c.Variant, variant) && c.Index == index).Path ?? DropPath.Owned;
+        var steps = new List<Action>();
+        void Part(TypeSymbol partType, Func<IR.GimplePlace> part, int index)
+        {
+            if (!Child(null, index).Moved && Binding.NeedsDrop(partType, ParamEnv.Empty)) steps.Add(() => OpenDrop(partType, part(), Child(null, index), flag));
+        }
         switch (type)
         {
             case NamedTypeSymbol box when Binding.IsBox(box):
                 TypeSymbol content = Concrete(box.TypeArguments[0]);
-                IR.GimpleValue pointer = Snapshot(Member(place, box.Definition.Fields[0].Name));
-                OpenDrop(content, new IR.GimpleIndirectExpression(pointer, Type(content)), Child(null, 0), flag);
-                IR.GimpleLabel? owned = Guard(flag);
-                Call(Function(Binding.BoxFree!, [content]), box, place);
-                if (owned is not null) Start(owned);
+                Part(content, () => new IR.GimpleIndirectExpression(Snapshot(Member(place, box.Definition.Fields[0].Name)), Type(content)), 0);
+                steps.Add(() =>
+                {
+                    IR.GimpleLabel? owned = Guard(flag);
+                    Call(Function(Binding.BoxFree!, [content]), box, place);
+                    if (owned is not null) Start(owned);
+                });
                 break;
             case TupleTypeSymbol tuple:
-                for (int i = 0; i < tuple.Elements.Length; i++) OpenDrop(tuple.Elements[i], FieldPlace(place, tuple.Elements[i], i.ToString(CultureInfo.InvariantCulture)), Child(null, i), flag);
+                for (int i = 0; i < tuple.Elements.Length; i++)
+                {
+                    TypeSymbol elementType = tuple.Elements[i];
+                    string name = i.ToString(CultureInfo.InvariantCulture);
+                    Part(elementType, () => FieldPlace(place, elementType, name), i);
+                }
                 break;
             case NamedTypeSymbol named when named.Kind == TypeKind.Struct:
                 foreach (FieldSymbol field in named.Definition.Fields)
                 {
                     TypeSymbol fieldType = Binding.Types.FieldType(field, named);
-                    OpenDrop(fieldType, FieldPlace(place, fieldType, field.Name), Child(null, field.Ordinal), flag);
+                    Part(fieldType, () => FieldPlace(place, fieldType, field.Name), field.Ordinal);
                 }
                 break;
             case NamedTypeSymbol named when named.Kind == TypeKind.Enum:
@@ -497,10 +695,14 @@ internal sealed class Gimplifier
             case SequenceTypeSymbol array when array.Length is ulong length:
                 IR.GimpleValue? data = ElementPointer(array, place);
                 for (int i = 0; i < (int)length; i++)
-                    OpenDrop(array.ElementType, data is null ? Vacant() : new IR.GimpleElementAccessExpression(data, new IR.GimpleConstantValue(i, Type(Binding.Types.Usize)), Type(array.ElementType)), Child(null, i), flag);
+                {
+                    int index = i;
+                    Part(array.ElementType, () => data is null ? Vacant() : new IR.GimpleElementAccessExpression(data, new IR.GimpleConstantValue(index, Type(Binding.Types.Usize)), Type(array.ElementType)), i);
+                }
                 break;
             default: throw Unsupported($"Dropping part of '{type}'");
         }
+        InOrder(steps);
     }
     private IR.GimpleLabel? Guard(LocalSymbol? flag)
     {
@@ -522,32 +724,45 @@ internal sealed class Gimplifier
             IR.GimpleLabel matched = NewLabel(), next = NewLabel();
             Emit(new IR.GimpleCondStatement(IR.GimpleTreeCode.EqExpr, tag, Constant(Discriminant(type.Definition), variant.Discriminant), matched, next));
             Start(matched);
+            var steps = new List<Action>();
             foreach (FieldSymbol field in variant.Fields)
             {
                 TypeSymbol fieldType = Binding.Types.FieldType(field, type);
-                drop(variant, field, fieldType, ZeroSized(fieldType) ? Vacant() : Member(Member(Member(place, "payload"), variant.Name), field.Name));
+                if (Binding.NeedsDrop(fieldType, ParamEnv.Empty))
+                    steps.Add(() => drop(variant, field, fieldType, ZeroSized(fieldType) ? Vacant() : Member(Member(Member(place, "payload"), variant.Name), field.Name)));
             }
+            InOrder(steps);
             Emit(new IR.GimpleGotoStatement(end));
             Start(next);
         }
         Start(end);
     }
-    private void DropElements(TypeSymbol element, IR.GimpleValue? data, IR.GimpleValue length)
+    private void DropElements(TypeSymbol element, IR.GimpleValue? data, IR.GimpleValue length, IR.GimpleValue? start = null)
     {
         if (!Binding.NeedsDrop(element, ParamEnv.Empty)) return;
         IR.QualifiedType usize = Type(Binding.Types.Usize);
         var index = new IR.VariableSymbol("index", usize, IR.StorageClass.None, null);
         var counter = new IR.GimpleSymbolValue(index, usize);
         Emit(new IR.GimpleDeclarationStatement(new IR.GimpleVariableDeclaration(index, usize, IR.StorageClass.None)));
-        Emit(IR.GimpleAssignStatement.Single(counter, new IR.GimpleConstantValue(0, usize)));
-        IR.GimpleLabel test = NewLabel(), body = NewLabel(), end = NewLabel();
-        Start(test);
-        Emit(new IR.GimpleCondStatement(IR.GimpleTreeCode.LtExpr, Snapshot(counter), length, body, end));
-        Start(body);
-        DropValue(element, data is null ? Vacant() : new IR.GimpleElementAccessExpression(data, Snapshot(counter), Type(element)));
-        Emit(IR.GimpleAssignStatement.Single(counter, Snapshot(Binary(IR.GimpleTreeCode.PlusExpr, Snapshot(counter), new IR.GimpleConstantValue(1, usize), usize))));
-        Emit(new IR.GimpleGotoStatement(test));
-        Start(end);
+        Emit(IR.GimpleAssignStatement.Single(counter, start ?? new IR.GimpleConstantValue(0, usize)));
+        // The count moves on first, so that the same loop drops the rest when an element panics
+        UnwindPath? outer = _unwindPath;
+        _unwindPath = new UnwindPath(DropRest, outer);
+        DropRest();
+        _unwindPath = outer;
+
+        void DropRest()
+        {
+            IR.GimpleLabel test = NewLabel(), body = NewLabel(), end = NewLabel();
+            Start(test);
+            IR.GimpleValue current = Snapshot(counter);
+            Emit(new IR.GimpleCondStatement(IR.GimpleTreeCode.LtExpr, current, length, body, end));
+            Start(body);
+            Emit(IR.GimpleAssignStatement.Single(counter, Snapshot(Binary(IR.GimpleTreeCode.PlusExpr, current, new IR.GimpleConstantValue(1, usize), usize))));
+            DropValue(element, data is null ? Vacant() : new IR.GimpleElementAccessExpression(data, current, Type(element)));
+            Emit(new IR.GimpleGotoStatement(test));
+            Start(end);
+        }
     }
     private IR.GimpleValue? ElementPointer(SequenceTypeSymbol array, IR.GimplePlace place)
         => ZeroSized(array.ElementType) ? null : Snapshot(new IR.GimpleAddressOfExpression(place, new IR.QualifiedType(_types.PointerTo(Type(array.ElementType)))));
@@ -558,20 +773,24 @@ internal sealed class Gimplifier
     }
     private void Call(IR.FunctionSymbol function, TypeSymbol type, IR.GimplePlace place)
     {
-        IR.FunctionType signature = function.FunctionType!;
-        IR.QualifiedType pointer = signature.Parameters[0].Type;
-        IR.GimpleValue address = ZeroSized(type) ? Dangling(pointer) : Snapshot(new IR.GimpleAddressOfExpression(place, pointer));
-        Emit(new IR.GimpleCallStatement(null, new IR.GimpleSymbolValue(function, function.Type), [address], signature, signature.ReturnType));
+        IR.QualifiedType pointer = function.FunctionType!.Parameters[0].Type;
+        Invoke(function, [ZeroSized(type) ? Dangling(pointer) : Snapshot(new IR.GimpleAddressOfExpression(place, pointer))]);
     }
     private bool IsElidedFlag(VariableSymbol? variable) => variable is LocalSymbol local && local.DropFlagFor is TypeSymbol owner && !Binding.NeedsDrop(Concrete(owner), ParamEnv.Empty);
     private IR.GimplePlace Temporary(BoundTemporaryExpression temporary)
     {
         IR.GimpleValue value = Value(temporary.Value);
-        if (ZeroSized(temporary.Type)) return Vacant();
+        UnwindPath? path = PathOf(temporary.Cleanup);
+        if (ZeroSized(temporary.Type))
+        {
+            _unwindPath = path;
+            return Vacant();
+        }
         IR.GimpleSymbolValue local = Symbol(temporary.Temporary);
         Emit(new IR.GimpleDeclarationStatement(new IR.GimpleVariableDeclaration((IR.VariableSymbol)local.Symbol, local.Type, IR.StorageClass.None)));
         Emit(IR.GimpleAssignStatement.Single(local, Snapshot(value)));
         if (temporary.Flag is LocalSymbol flag && !IsElidedFlag(flag)) Emit(IR.GimpleAssignStatement.Single(Symbol(flag), new IR.GimpleConstantValue(1, Type(Binding.Types.Bool))));
+        _unwindPath = path;
         return local;
     }
     // Clone of tuples, arrays, function pointers and ! has no impl in core; it copies Copy values and clones tuples element by element
@@ -593,10 +812,12 @@ internal sealed class Gimplifier
                 IR.QualifiedType pointer = element.FunctionType!.Parameters[0].Type;
                 string name = i.ToString(CultureInfo.InvariantCulture);
                 IR.GimpleValue address = ZeroSized(tuple.Elements[i]) ? Dangling(pointer) : Snapshot(new IR.GimpleAddressOfExpression(Member(source, name), pointer));
-                IR.GimpleTemporaryValue? value = IR.GimpleTypes.IsVoid(element.FunctionType.ReturnType) ? null : Temp(element.FunctionType.ReturnType);
-                Emit(new IR.GimpleCallStatement(value, new IR.GimpleSymbolValue(element, element.Type), [address], element.FunctionType, element.FunctionType.ReturnType));
+                IR.GimpleTemporaryValue? value = Invoke(element, [address]);
                 if (copy is not null && value is not null) Emit(IR.GimpleAssignStatement.Single(Member(copy, name), value));
+                TypeSymbol cloned = tuple.Elements[i];
+                if (Binding.NeedsDrop(cloned, ParamEnv.Empty)) _unwindPath = new UnwindPath(() => DropValue(cloned, value is null ? Vacant() : Member(copy!, name)), _unwindPath);
             }
+            _unwindPath = _outermostPath;
             result = copy;
         }
         else throw Unsupported($"Cloning '{self}'");
@@ -612,6 +833,7 @@ internal sealed class Gimplifier
         Begin(symbol);
         ImmutableArray<IR.ParameterSymbol> parameters = symbol.FunctionType!.Parameters;
         ClosureSymbol closure = self.Closure;
+        _tree = closure.Function.SyntaxTree!;
         int next = 0;
         if (!spread && !(byValue && ZeroSized(self)))
         {
@@ -647,7 +869,7 @@ internal sealed class Gimplifier
     {
         Begin(symbol);
         IR.FunctionType type = symbol.FunctionType!;
-        ImmutableArray<IR.GimpleValue> arguments = type.Parameters.Select(p => (IR.GimpleValue)new IR.GimpleSymbolValue(p, p.Type)).ToImmutableArray();
+        ImmutableArray<IR.GimpleValue> arguments = type.Parameters.Take(type.Parameters.Length - (method.TracksCaller ? 1 : 0)).Select(p => (IR.GimpleValue)new IR.GimpleSymbolValue(p, p.Type)).ToImmutableArray();
         bool diverges = method.ReturnType.Kind == TypeKind.Never;
         IR.GimpleValue result = Dispatch(method, self, arguments, type.ReturnType, diverges);
         if (!diverges) Emit(new IR.GimpleReturnStatement(_function, IR.GimpleTypes.IsVoid(result.Type) ? null : result));
@@ -666,10 +888,7 @@ internal sealed class Gimplifier
         IR.GimpleValue table = Snapshot(Member(receiver, "vtable"));
         IR.GimpleValue code = Convert(Snapshot(Member(new IR.GimpleIndirectExpression(table, layout.Type), "m" + slot.ToString(CultureInfo.InvariantCulture))),
             new IR.QualifiedType(_types.PointerTo(new IR.QualifiedType(signature))));
-        IR.GimpleTemporaryValue? value = IR.GimpleTypes.IsVoid(result) ? null : Temp(result);
-        Emit(new IR.GimpleCallStatement(value, code, values, signature, result, isNoReturn: diverges, virtualTarget: new IR.GimpleVirtualTarget(layout.Type, slot)));
-        if (diverges) Stop();
-        return (IR.GimpleValue?)value ?? Unit();
+        return (IR.GimpleValue?)Invoke(code, values, signature, diverges, virtualTarget: new IR.GimpleVirtualTarget(layout.Type, slot)) ?? Unit();
     }
     private void EmitPointerCall(FunctionTypeSymbol self, IR.FunctionSymbol symbol, bool byValue)
     {
@@ -677,13 +896,13 @@ internal sealed class Gimplifier
         ImmutableArray<IR.ParameterSymbol> parameters = symbol.FunctionType!.Parameters;
         var callee = new IR.GimpleSymbolValue(parameters[0], parameters[0].Type);
         IR.GimpleValue pointer = byValue ? callee : Snapshot(new IR.GimpleIndirectExpression(callee, Type(self)));
-        IR.FunctionType signature = pointer.Type.Type is IR.PointerType pointerType && pointerType.PointeeType.Type is IR.FunctionType function ? function : throw Unsupported("Call target");
+        IR.FunctionType signature = SignatureOf(pointer);
         var values = ImmutableArray.CreateBuilder<IR.GimpleValue>();
         for (int i = 0; i < self.ParameterTypes.Length; i++)
             if (!ZeroSized(self.ParameterTypes[i])) values.Add(Snapshot(Member(new IR.GimpleSymbolValue(parameters[1], parameters[1].Type), i.ToString(CultureInfo.InvariantCulture))));
-        IR.GimpleTemporaryValue? result = IR.GimpleTypes.IsVoid(signature.ReturnType) ? null : Temp(signature.ReturnType);
-        Emit(new IR.GimpleCallStatement(result, pointer, values.ToImmutable(), signature, signature.ReturnType, isNoReturn: self.ReturnType.Kind == TypeKind.Never));
-        Emit(new IR.GimpleReturnStatement(_function, result));
+        bool diverges = self.ReturnType.Kind == TypeKind.Never;
+        IR.GimpleTemporaryValue? result = Invoke(pointer, values.ToImmutable(), signature, diverges, self.Abi != "C");
+        if (!diverges) Emit(new IR.GimpleReturnStatement(_function, result));
         Finish();
     }
     private IR.FunctionSymbol PlainClosure(ClosureTypeSymbol closure)
@@ -692,7 +911,7 @@ internal sealed class Gimplifier
         if (_functions.TryGetValue(key, out IR.FunctionSymbol? cached)) return cached;
         (ImmutableArray<TypeSymbol> inputs, TypeSymbol output) = Binding.Signature(closure);
         string name = Mangle(closure.Closure.Function) + "$" + string.Concat(closure.Closure.Name.Where(char.IsLetterOrDigit)) + "$" + _instanceOrdinal++;
-        var symbol = new IR.FunctionSymbol(name, new IR.QualifiedType(Signature(inputs, output)), IR.StorageClass.Static, IR.FunctionSpecifiers.None, true, null);
+        var symbol = new IR.FunctionSymbol(name, new IR.QualifiedType(Signature(inputs, output)), IR.StorageClass.Static, IR.FunctionSpecifiers.NoContraction, true, null);
         _functions.Add(key, symbol);
         _pending.Enqueue(new Instance(closure.Closure.Function, [closure], symbol, true));
         return symbol;
@@ -887,10 +1106,16 @@ internal sealed class Gimplifier
         if (entry.IsForeign || entry.IsUnsafe || !entry.Parameters.IsEmpty || entry.ReturnType.Kind != TypeKind.Unit)
             throw new LoweringException(entry.Declaration, "The entry point must be a safe fn main() returning ().");
         IR.QualifiedType integer = _types.Builtin(IR.BuiltinTypeKind.Int);
-        Begin(new IR.FunctionSymbol("main", new IR.QualifiedType(_types.FunctionReturning(integer, [], true, false)), IR.StorageClass.None, IR.FunctionSpecifiers.None, true, null));
+        Begin(new IR.FunctionSymbol("main", new IR.QualifiedType(_types.FunctionReturning(integer, [], true, false)), IR.StorageClass.None, IR.FunctionSpecifiers.None, true, null), true);
         IR.FunctionSymbol target = Function(entry, []);
-        Emit(new IR.GimpleCallStatement(null, new IR.GimpleSymbolValue(target, target.Type), [], target.FunctionType, target.FunctionType!.ReturnType));
-        Emit(new IR.GimpleReturnStatement(_function, new IR.GimpleConstantValue(0, integer)));
+        IR.GimpleValue status = new IR.GimpleConstantValue(0, integer);
+        if (_compilation.LangItem("start") is FunctionSymbol start)
+        {
+            IR.FunctionSymbol runtime = Function(start, []);
+            status = Invoke(runtime, [new IR.GimpleAddressOfExpression(new IR.GimpleSymbolValue(target, target.Type), runtime.FunctionType!.Parameters[0].Type)])!;
+        }
+        else Invoke(target, []);
+        Emit(new IR.GimpleReturnStatement(_function, status));
         Finish();
     }
     private LoweringException Unsupported(string feature) => new(_syntax, feature + " is not supported by Rust code generation yet.");
@@ -929,8 +1154,7 @@ internal sealed class Gimplifier
             case BoundGenericConstantExpression generic: return GenericConstant(generic);
             case BoundFunctionReference reference:
             {
-                ImmutableArray<TypeSymbol> concrete = reference.TypeArguments.Select(t => Binding.Zonk(Concrete(t))).ToImmutableArray();
-                var (resolved, arguments) = Binding.ResolveInstance(reference.Function, concrete);
+                var (resolved, arguments) = Resolve(reference);
                 IR.FunctionSymbol function = Function(resolved, arguments);
                 return new IR.GimpleSymbolValue(function, function.Type);
             }
@@ -963,6 +1187,10 @@ internal sealed class Gimplifier
                 IR.GimpleValue? returned = control.Value is null ? null : Snapshot(Value(control.Value));
                 Emit(new IR.GimpleReturnStatement(_function, returned is null || IR.GimpleTypes.IsVoid(returned.Type) ? null : returned));
                 return Unit();
+            case BoundCleanupExpression cleanup:
+                IR.GimpleValue held = Snapshot(Value(cleanup.Value));
+                _unwindPath = PathOf(cleanup.Cleanup);
+                return held;
             case BoundPanicExpression: Abort(); return Unit();
             default: throw Unsupported($"Bound node '{expression.Kind}' after lowering");
         }
@@ -976,10 +1204,15 @@ internal sealed class Gimplifier
                 if (expression.Expression is not null) _ = Value(expression.Expression);
                 break;
             case BoundLetStatement let when IsElidedFlag(let.Pattern.Variable): break;
+            case BoundCleanupStatement cleanup: _unwindPath = PathOf(cleanup.Cleanup); break;
+            case BoundDropStatement drop when IsIdle(drop): break;
+            case BoundDropStatement rest when rest.Start is BoundExpression start:
+                (IR.GimpleValue? data, IR.GimpleValue length) = Elements(rest.Place);
+                DropElements(((SequenceTypeSymbol)TypeOf(rest.Place)).ElementType, data, length, Snapshot(Value(start)));
+                break;
             case BoundDropStatement drop:
-                if (drop.IsCapture && !_ownsCaptures) break;
                 TypeSymbol dropped = TypeOf(drop.Place);
-                if (Binding.NeedsDrop(dropped, ParamEnv.Empty)) OpenDrop(dropped, ZeroSized(dropped) ? Vacant() : Place(drop.Place), drop.Path, null);
+                OpenDrop(dropped, ZeroSized(dropped) ? Vacant() : Place(drop.Place), drop.Path, null);
                 break;
             case BoundLetStatement { Pattern.Variable: VariableSymbol variable } let:
                 if (ZeroSized(variable.Type)) { if (let.Initializer is not null) _ = Value(let.Initializer); break; }
@@ -1023,6 +1256,7 @@ internal sealed class Gimplifier
             case BoundIndexExpression index:
                 (IR.GimpleValue? data, IR.GimpleValue length) = Elements(index.Receiver);
                 IR.GimpleValue subscript = Snapshot(Value(index.Index));
+                _syntax = index.Syntax;
                 Require(IR.GimpleTreeCode.LtExpr, subscript, length, "panic_bounds_check", subscript, length);
                 return data is null || ZeroSized(index.Type) ? Vacant() : new IR.GimpleElementAccessExpression(data, subscript, Type(index.Type));
             default:
@@ -1299,6 +1533,7 @@ internal sealed class Gimplifier
         }
         if (unary.Operator == SyntaxKind.StarToken) return Place(unary);
         IR.GimpleValue operand = Snapshot(Value(unary.Operand));
+        _syntax = unary.Syntax;
         IR.QualifiedType type = Type(unary.Type);
         if (unary.Operator == SyntaxKind.MinusToken && TypeOf(unary) is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer)
         {
@@ -1372,6 +1607,7 @@ internal sealed class Gimplifier
     {
         IR.GimpleValue left = Snapshot(Value(expression.Left));
         IR.GimpleValue right = Snapshot(Value(expression.Right));
+        _syntax = expression.Syntax;
         IR.QualifiedType resultType = Type(expression.Type);
         IR.GimpleTreeCode code = expression.Operator switch
         {
@@ -1468,6 +1704,7 @@ internal sealed class Gimplifier
         {
             string field = box.Definition.Fields[0].Name;
             var from = (NamedTypeSymbol)TypeOf(conversion.Operand);
+            if (from.TypeArguments[0].Resolve() is DynamicTypeSymbol present && ReferenceEquals(present.Principal, ((DynamicTypeSymbol)box.TypeArguments[0].Resolve()).Principal)) return Value(conversion.Operand);
             IR.GimpleValue content = Snapshot(Member(Snapshot(Value(conversion.Operand)), field));
             IR.GimpleTemporaryValue boxed = Temp(Type(box));
             var pointer = new IndirectTypeSymbol(TypeKind.Pointer, box.TypeArguments[0], false);
@@ -1541,26 +1778,74 @@ internal sealed class Gimplifier
     private IR.GimpleValue Call(BoundCallExpression call)
     {
         if (call.Target is BoundFunctionReference intrinsic && intrinsic.Function.IsIntrinsic) return Intrinsic(intrinsic, call);
-        if (call.Target is BoundFunctionReference reference && reference.Function.Trait is TraitSymbol && Concrete(reference.TypeArguments[0]) is DynamicTypeSymbol self)
+        if (call.Target is BoundFunctionReference reference && reference.Function.Trait is TraitSymbol trait && Concrete(reference.TypeArguments[0]) is DynamicTypeSymbol self && Binding.ObjectTraits(self).Any(t => ReferenceEquals(t.Trait, trait)))
         {
             ImmutableArray<IR.GimpleValue> values = call.Arguments.Select(a => Snapshot(Value(a))).Where(a => !IR.GimpleTypes.IsVoid(a.Type)).ToImmutableArray();
             return Dispatch(reference.Function, self, values, Type(call.Type), TypeOf(call).Kind == TypeKind.Never);
         }
-        IR.GimpleValue function = Snapshot(Value(call.Target));
-        IR.FunctionType signature = function.Type.Type is IR.FunctionType direct ? direct
-            : function.Type.Type is IR.PointerType { PointeeType.Type: IR.FunctionType pointer } ? pointer
-            : throw Unsupported("Call target");
+        IR.GimpleValue function;
+        bool tracks = false;
+        if (call.Target is BoundFunctionReference named)
+        {
+            var (resolved, instance) = Resolve(named);
+            IR.FunctionSymbol symbol = Direct(resolved, instance);
+            function = new IR.GimpleSymbolValue(symbol, symbol.Type);
+            tracks = resolved.TracksCaller;
+        }
+        else function = Snapshot(Value(call.Target));
+        IR.FunctionType signature = SignatureOf(function);
         var arguments = call.Arguments.Select(a => Snapshot(Value(a))).Where(a => !IR.GimpleTypes.IsVoid(a.Type)).ToImmutableArray();
-        IR.GimpleTemporaryValue? result = IR.GimpleTypes.IsVoid(signature.ReturnType) ? null : Temp(signature.ReturnType);
-        Emit(new IR.GimpleCallStatement(result, function, arguments, signature, signature.ReturnType, isNoReturn: TypeOf(call).Kind == TypeKind.Never));
-        if (TypeOf(call).Kind == TypeKind.Never) Stop();
-        return (IR.GimpleValue?)result ?? Unit();
+        if (tracks) arguments = arguments.Add(CallerLocation(call.Syntax));
+        bool unwinds = TypeOf(call.Target) is FunctionTypeSymbol callee && callee.Abi != "C" && !(call.Target is BoundFunctionReference allocator && allocator.Function.IsForeign && AllocatorShims.Contains(allocator.Function.Name));
+        return (IR.GimpleValue?)Invoke(function, arguments, signature, TypeOf(call).Kind == TypeKind.Never, unwinds) ?? Unit();
+    }
+    private IR.FunctionType SignatureOf(IR.GimpleValue function) => function.Type.Type switch
+    {
+        IR.FunctionType type => type,
+        IR.PointerType pointer when pointer.PointeeType.Type is IR.FunctionType type => type,
+        _ => throw Unsupported("Call target")
+    };
+    private (FunctionSymbol Function, ImmutableArray<TypeSymbol> Arguments) Resolve(BoundFunctionReference reference)
+        => Binding.ResolveInstance(reference.Function, reference.TypeArguments.Select(t => Binding.Zonk(Concrete(t))).ToImmutableArray());
+    private IR.GimpleValue CallerLocation(SyntaxNode syntax)
+    {
+        if (_callerLocation is not null) return _callerLocation;
+        if (Binding.FindLangItem("Location") is not AggregateSymbol location) return new IR.GimpleConstantValue(0, OpaquePointer);
+        // A method call is where its name is, after whatever computes the receiver
+        int start = Math.Min(syntax switch
+        {
+            CallExpressionSyntax call when call.Target is MemberAccessExpressionSyntax method => method.Member.Span.Start,
+            FunctionItemSyntax function => function.Children.First(c => c.IsToken || c.Node is not AttributeSyntax).Span.Start,
+            _ => syntax.Span.Start
+        }, _tree.Text.Length);
+        ReadOnlySpan<char> before = _tree.Text.AsSpan(0, start);
+        var key = (_tree.FilePath, before.Count('\n') + 1, start - before.LastIndexOf('\n'));
+        if (!_locations.TryGetValue(key, out IR.VariableSymbol? symbol))
+        {
+            IR.QualifiedType type = Type(new NamedTypeSymbol(location, []));
+            symbol = new IR.VariableSymbol("$rust_location" + _dataOrdinal++, type, IR.StorageClass.Static, null);
+            _locations.Add(key, symbol);
+            byte[] file = Encoding.UTF8.GetBytes(_tree.FilePath);
+            IR.GimpleInitializer initializer = Members(type, f => f.Name switch
+            {
+                "file" => Members(f.Type, part => Scalar(part.Type, part.Name == "data" ? FileName(file, part.Type) : new IR.GimpleConstantValue(file.Length, part.Type))),
+                "line" => Scalar(f.Type, new IR.GimpleConstantValue(key.Item2, f.Type)),
+                _ => Scalar(f.Type, new IR.GimpleConstantValue(key.Item3, f.Type))
+            });
+            _members.Add(new IR.GimpleGlobalDeclaration(null, IR.StorageClass.Static, [new IR.GimpleVariableDeclaration(symbol, type, IR.StorageClass.Static, initializer)]));
+        }
+        return new IR.GimpleAddressOfExpression(new IR.GimpleSymbolValue(symbol, symbol.Type), OpaquePointer);
+    }
+    private IR.GimpleValue FileName(byte[] name, IR.QualifiedType pointer)
+    {
+        if (!_fileNames.TryGetValue(_tree.FilePath, out IR.GimpleValue? data)) _fileNames.Add(_tree.FilePath, data = Data(name, pointer));
+        return data;
     }
     private static readonly ImmutableDictionary<string, string> MathIntrinsics = new Dictionary<string, string>
     {
         ["sqrt"] = "sqrt", ["floor"] = "floor", ["ceil"] = "ceil", ["round"] = "round", ["trunc"] = "trunc", ["fabs"] = "fabs",
         ["pow"] = "pow", ["exp"] = "exp", ["exp2"] = "exp2", ["log"] = "log", ["log2"] = "log2", ["log10"] = "log10",
-        ["copysign"] = "copysign", ["minnum"] = "fmin", ["maxnum"] = "fmax"
+        ["copysign"] = "copysign", ["minnum"] = "fmin", ["maxnum"] = "fmax", ["fma"] = "fma"
     }.ToImmutableDictionary(StringComparer.Ordinal);
     private IR.GimpleValue Intrinsic(BoundFunctionReference reference, BoundCallExpression call)
     {
@@ -1570,6 +1855,19 @@ internal sealed class Gimplifier
         switch (name)
         {
             case "abort": Abort(); return Unit();
+            case "catch_unwind": return Catch(Argument(0), Argument(1), Argument(2), Type(call.Type));
+            case "caller_location": return Snapshot(Convert(CallerLocation(call.Syntax), Type(call.Type)));
+            case "type_id":
+            {
+                IR.GimpleTemporaryValue result = Temp(Type(call.Type));
+                byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(Binding.Types.EraseLifetimes(generic!).Name));
+                for (int i = 0; i < 2; i++)
+                {
+                    IR.GimplePlace half = Member(result, i.ToString(CultureInfo.InvariantCulture));
+                    Emit(IR.GimpleAssignStatement.Single(half, new IR.GimpleConstantValue(BinaryPrimitives.ReadUInt64LittleEndian(hash.AsSpan(8 * i)), half.Type)));
+                }
+                return result;
+            }
             case "needs_drop": return Constant(Binding.Types.Bool, Binding.NeedsDrop(generic!, ParamEnv.Empty));
             case "size_of_val" or "align_of_val": return SizeOfValue(generic!, Argument(0), name == "size_of_val");
             case "size_of" or "align_of":
@@ -1636,6 +1934,26 @@ internal sealed class Gimplifier
                 throw Unsupported($"Intrinsic '{name}'");
         }
     }
+    // Calls the body with the data, and when it panics the handler with the data and the exception; the result tells whether it did
+    private IR.GimpleTemporaryValue Catch(IR.GimpleValue body, IR.GimpleValue data, IR.GimpleValue handler, IR.QualifiedType integer)
+    {
+        IR.GimpleTemporaryValue result = Temp(integer);
+        UnwindPath? outer = _unwindPath;
+        var path = new UnwindPath(null, outer, catches: true);
+        _unwindPath = path;
+        Invoke(body, [data], SignatureOf(body));
+        _unwindPath = outer;
+        Emit(IR.GimpleAssignStatement.Single(result, new IR.GimpleConstantValue(0, integer)));
+        if (path.Body is null) return result;
+        IR.GimpleLabel done = NewLabel();
+        Emit(new IR.GimpleGotoStatement(done));
+        Start(path.Body);
+        IR.FunctionType signature = SignatureOf(handler);
+        Invoke(handler, [data, Convert(_exception!, signature.Parameters[1].Type)], signature);
+        Emit(IR.GimpleAssignStatement.Single(result, new IR.GimpleConstantValue(1, integer)));
+        Start(done);
+        return result;
+    }
     // Failed runtime checks call the core panic entry points rustc reaches through the same lang items
     private void Require(IR.GimpleTreeCode comparison, IR.GimpleValue left, IR.GimpleValue right, string item, params IR.GimpleValue[] arguments)
     {
@@ -1643,25 +1961,20 @@ internal sealed class Gimplifier
         Emit(new IR.GimpleCondStatement(comparison, left, right, success, failure));
         Start(failure);
         FunctionSymbol handler = _compilation.LangItem(item) ?? throw new LoweringException(_syntax, $"The '{item}' lang item is not defined.");
-        IR.FunctionSymbol target = Function(handler, []);
-        Emit(new IR.GimpleCallStatement(null, new IR.GimpleSymbolValue(target, target.Type), arguments.Select(Snapshot).ToImmutableArray(), target.FunctionType!, target.FunctionType!.ReturnType, isNoReturn: true));
-        Stop();
+        ImmutableArray<IR.GimpleValue> values = arguments.Select(Snapshot).ToImmutableArray();
+        Invoke(Direct(handler, []), handler.TracksCaller ? values.Add(CallerLocation(_syntax)) : values, true);
         Start(success);
     }
     private IR.GimpleValue Library(string name, IR.QualifiedType result, params IR.GimpleValue[] arguments)
     {
         IR.FunctionType type = _types.FunctionReturning(result, arguments.Select((a, i) => new IR.ParameterSymbol("arg" + i, a.Type, null)).ToImmutableArray(), true, false);
         var function = new IR.FunctionSymbol(name, new IR.QualifiedType(type), IR.StorageClass.Extern, IR.FunctionSpecifiers.None, false, null);
-        IR.GimpleTemporaryValue? value = IR.GimpleTypes.IsVoid(result) ? null : Temp(result);
-        Emit(new IR.GimpleCallStatement(value, new IR.GimpleSymbolValue(function, function.Type), arguments.Select(Snapshot).ToImmutableArray(), type, result));
-        return (IR.GimpleValue?)value ?? Unit();
+        return (IR.GimpleValue?)Invoke(function, arguments.Select(Snapshot).ToImmutableArray(), unwinds: false) ?? Unit();
     }
     private void Abort()
     {
         var type = _types.FunctionReturning(_types.Builtin(IR.BuiltinTypeKind.Void), [], true, false);
-        var abort = new IR.FunctionSymbol("abort", new IR.QualifiedType(type), IR.StorageClass.Extern, IR.FunctionSpecifiers.None, false, null);
-        Emit(new IR.GimpleCallStatement(null, new IR.GimpleSymbolValue(abort, abort.Type), [], type, type.ReturnType, isNoReturn: true));
-        Stop();
+        Invoke(new IR.FunctionSymbol("abort", new IR.QualifiedType(type), IR.StorageClass.Extern, IR.FunctionSpecifiers.None, false, null), [], true, false);
     }
     private void Stop()
     {

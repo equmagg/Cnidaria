@@ -25,7 +25,7 @@ pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
 }
 
 pub fn handle_alloc_error(layout: Layout) -> ! {
-    panic!("memory allocation of {} bytes failed", layout.size())
+    core::panicking::panic_nounwind_fmt(format_args!("memory allocation of {} bytes failed", layout.size()))
 }
 
 #[doc(hidden)]

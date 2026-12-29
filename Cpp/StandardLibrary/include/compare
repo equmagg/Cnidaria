@@ -1,0 +1,179 @@
+#pragma once
+
+#include <concepts>
+
+namespace std
+{
+struct __comparison_zero
+{
+    consteval __comparison_zero(int value) noexcept
+    {
+        if (value != 0)
+            __only_zero_compares_with_an_ordering();
+    }
+
+    static void __only_zero_compares_with_an_ordering();
+};
+
+class partial_ordering
+{
+public:
+    static const partial_ordering less, equivalent, greater, unordered;
+
+    friend constexpr bool operator==(partial_ordering, partial_ordering) = default;
+    friend constexpr bool operator==(partial_ordering order, __comparison_zero) noexcept { return order._value == 0; }
+    friend constexpr bool operator<(partial_ordering order, __comparison_zero) noexcept { return order._value == -1; }
+    friend constexpr bool operator>(partial_ordering order, __comparison_zero) noexcept { return order._value == 1; }
+    friend constexpr bool operator<=(partial_ordering order, __comparison_zero) noexcept { return order._value <= 0; }
+    friend constexpr bool operator>=(partial_ordering order, __comparison_zero) noexcept { return (order._value & 1) == order._value; }
+    friend constexpr bool operator<(__comparison_zero, partial_ordering order) noexcept { return order > 0; }
+    friend constexpr bool operator>(__comparison_zero, partial_ordering order) noexcept { return order < 0; }
+    friend constexpr bool operator<=(__comparison_zero, partial_ordering order) noexcept { return order >= 0; }
+    friend constexpr bool operator>=(__comparison_zero, partial_ordering order) noexcept { return order <= 0; }
+    friend constexpr partial_ordering operator<=>(partial_ordering order, __comparison_zero) noexcept { return order; }
+    friend constexpr partial_ordering operator<=>(__comparison_zero, partial_ordering order) noexcept { return order < 0 ? greater : order > 0 ? less : order; }
+
+private:
+    friend class weak_ordering;
+    friend class strong_ordering;
+    constexpr explicit partial_ordering(int value) noexcept : _value(static_cast<signed char>(value)) {}
+
+    signed char _value;
+};
+
+inline constexpr partial_ordering partial_ordering::less(-1);
+inline constexpr partial_ordering partial_ordering::equivalent(0);
+inline constexpr partial_ordering partial_ordering::greater(1);
+inline constexpr partial_ordering partial_ordering::unordered(2);
+
+class weak_ordering
+{
+public:
+    static const weak_ordering less, equivalent, greater;
+
+    constexpr operator partial_ordering() const noexcept { return partial_ordering(_value); }
+
+    friend constexpr bool operator==(weak_ordering, weak_ordering) = default;
+    friend constexpr bool operator==(weak_ordering order, __comparison_zero) noexcept { return order._value == 0; }
+    friend constexpr bool operator<(weak_ordering order, __comparison_zero) noexcept { return order._value < 0; }
+    friend constexpr bool operator>(weak_ordering order, __comparison_zero) noexcept { return order._value > 0; }
+    friend constexpr bool operator<=(weak_ordering order, __comparison_zero) noexcept { return order._value <= 0; }
+    friend constexpr bool operator>=(weak_ordering order, __comparison_zero) noexcept { return order._value >= 0; }
+    friend constexpr bool operator<(__comparison_zero, weak_ordering order) noexcept { return order._value > 0; }
+    friend constexpr bool operator>(__comparison_zero, weak_ordering order) noexcept { return order._value < 0; }
+    friend constexpr bool operator<=(__comparison_zero, weak_ordering order) noexcept { return order._value >= 0; }
+    friend constexpr bool operator>=(__comparison_zero, weak_ordering order) noexcept { return order._value <= 0; }
+    friend constexpr weak_ordering operator<=>(weak_ordering order, __comparison_zero) noexcept { return order; }
+    friend constexpr weak_ordering operator<=>(__comparison_zero, weak_ordering order) noexcept { return weak_ordering(-order._value); }
+
+private:
+    friend class strong_ordering;
+    constexpr explicit weak_ordering(int value) noexcept : _value(static_cast<signed char>(value)) {}
+
+    signed char _value;
+};
+
+inline constexpr weak_ordering weak_ordering::less(-1);
+inline constexpr weak_ordering weak_ordering::equivalent(0);
+inline constexpr weak_ordering weak_ordering::greater(1);
+
+class strong_ordering
+{
+public:
+    static const strong_ordering less, equal, equivalent, greater;
+
+    constexpr operator partial_ordering() const noexcept { return partial_ordering(_value); }
+    constexpr operator weak_ordering() const noexcept { return weak_ordering(_value); }
+
+    friend constexpr bool operator==(strong_ordering, strong_ordering) = default;
+    friend constexpr bool operator==(strong_ordering order, __comparison_zero) noexcept { return order._value == 0; }
+    friend constexpr bool operator<(strong_ordering order, __comparison_zero) noexcept { return order._value < 0; }
+    friend constexpr bool operator>(strong_ordering order, __comparison_zero) noexcept { return order._value > 0; }
+    friend constexpr bool operator<=(strong_ordering order, __comparison_zero) noexcept { return order._value <= 0; }
+    friend constexpr bool operator>=(strong_ordering order, __comparison_zero) noexcept { return order._value >= 0; }
+    friend constexpr bool operator<(__comparison_zero, strong_ordering order) noexcept { return order._value > 0; }
+    friend constexpr bool operator>(__comparison_zero, strong_ordering order) noexcept { return order._value < 0; }
+    friend constexpr bool operator<=(__comparison_zero, strong_ordering order) noexcept { return order._value >= 0; }
+    friend constexpr bool operator>=(__comparison_zero, strong_ordering order) noexcept { return order._value <= 0; }
+    friend constexpr strong_ordering operator<=>(strong_ordering order, __comparison_zero) noexcept { return order; }
+    friend constexpr strong_ordering operator<=>(__comparison_zero, strong_ordering order) noexcept { return strong_ordering(-order._value); }
+
+private:
+    constexpr explicit strong_ordering(int value) noexcept : _value(static_cast<signed char>(value)) {}
+
+    signed char _value;
+};
+
+inline constexpr strong_ordering strong_ordering::less(-1);
+inline constexpr strong_ordering strong_ordering::equal(0);
+inline constexpr strong_ordering strong_ordering::equivalent(0);
+inline constexpr strong_ordering strong_ordering::greater(1);
+
+// The compiler calls these for '<=>' between scalars
+template<class T>
+constexpr strong_ordering __compare_strong(T left, T right) noexcept
+{
+    return left == right ? strong_ordering::equal : left < right ? strong_ordering::less : strong_ordering::greater;
+}
+
+template<class T>
+constexpr partial_ordering __compare_partial(T left, T right) noexcept
+{
+    return left == right ? partial_ordering::equivalent : left < right ? partial_ordering::less : left > right ? partial_ordering::greater : partial_ordering::unordered;
+}
+
+constexpr bool is_eq(partial_ordering order) noexcept { return order == 0; }
+constexpr bool is_neq(partial_ordering order) noexcept { return order != 0; }
+constexpr bool is_lt(partial_ordering order) noexcept { return order < 0; }
+constexpr bool is_lteq(partial_ordering order) noexcept { return order <= 0; }
+constexpr bool is_gt(partial_ordering order) noexcept { return order > 0; }
+constexpr bool is_gteq(partial_ordering order) noexcept { return order >= 0; }
+
+template<class... T> struct common_comparison_category { using type = void; };
+template<class... T> requires ((is_same_v<T, strong_ordering> || is_same_v<T, weak_ordering> || is_same_v<T, partial_ordering>) && ...)
+struct common_comparison_category<T...>
+{
+    using type = conditional_t<(is_same_v<T, partial_ordering> || ...), partial_ordering, conditional_t<(is_same_v<T, weak_ordering> || ...), weak_ordering, strong_ordering>>;
+};
+template<class... T> using common_comparison_category_t = typename common_comparison_category<T...>::type;
+
+template<class T, class Category> concept __compares_as = !is_void_v<T> && same_as<common_comparison_category_t<T, Category>, Category>;
+template<class T, class Category = partial_ordering> concept three_way_comparable = __equality_comparable_with<T, T> && __ordered_with<T, T>
+    && requires(const remove_reference_t<T>& left, const remove_reference_t<T>& right) { { left <=> right } -> __compares_as<Category>; };
+template<class T, class U, class Category = partial_ordering> concept three_way_comparable_with = three_way_comparable<T, Category> && three_way_comparable<U, Category>
+    && common_reference_with<const remove_reference_t<T>&, const remove_reference_t<U>&> && __equality_comparable_with<T, U> && __ordered_with<T, U>
+    && requires(const remove_reference_t<T>& left, const remove_reference_t<U>& right) { { left <=> right } -> __compares_as<Category>; };
+
+template<class T, class U = T> struct compare_three_way_result {};
+template<class T, class U> requires requires(const remove_reference_t<T>& left, const remove_reference_t<U>& right) { left <=> right; }
+struct compare_three_way_result<T, U> { using type = decltype(declval<const remove_reference_t<T>&>() <=> declval<const remove_reference_t<U>&>()); };
+template<class T, class U = T> using compare_three_way_result_t = typename compare_three_way_result<T, U>::type;
+
+struct compare_three_way
+{
+    using is_transparent = void;
+
+    template<class T, class U>
+    constexpr auto operator()(T&& left, U&& right) const noexcept(noexcept(std::forward<T>(left) <=> std::forward<U>(right)))
+    {
+        return std::forward<T>(left) <=> std::forward<U>(right);
+    }
+};
+
+// Compares the parts of library types, which need not have the operator
+struct __synth_three_way
+{
+    template<class T, class U>
+    static constexpr auto compare(const T& left, const U& right)
+    {
+        if constexpr (three_way_comparable_with<T, U> || (is_same_v<T, U> && three_way_comparable<T>))
+            return left <=> right;
+        else
+            return left < right ? weak_ordering::less : right < left ? weak_ordering::greater : weak_ordering::equivalent;
+    }
+
+    template<class T, class U>
+    constexpr auto operator()(const T& left, const U& right) const { return compare(left, right); }
+};
+template<class T, class U = T> using __synth_three_way_result = decltype(__synth_three_way::compare(declval<const T&>(), declval<const U&>()));
+}

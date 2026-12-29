@@ -1,0 +1,462 @@
+#pragma once
+
+#include <compare>
+#include <initializer_list>
+#include <iosfwd>
+#include <new>
+
+namespace std
+{
+struct input_iterator_tag {};
+struct output_iterator_tag {};
+struct forward_iterator_tag : input_iterator_tag {};
+struct bidirectional_iterator_tag : forward_iterator_tag {};
+struct random_access_iterator_tag : bidirectional_iterator_tag {};
+struct contiguous_iterator_tag : random_access_iterator_tag {};
+
+template<class T> struct incrementable_traits {};
+template<class T> requires is_object_v<T> struct incrementable_traits<T*> { using difference_type = ptrdiff_t; };
+template<class T> struct incrementable_traits<const T> : incrementable_traits<T> {};
+template<class T> requires requires { typename T::difference_type; }
+struct incrementable_traits<T> { using difference_type = typename T::difference_type; };
+template<class T> requires (!requires { typename T::difference_type; } && requires(const T& left, const T& right) { { left - right } -> integral; })
+struct incrementable_traits<T> { using difference_type = make_signed_t<decltype(declval<T>() - declval<T>())>; };
+
+template<class T> struct indirectly_readable_traits {};
+template<class T> requires is_object_v<T> struct indirectly_readable_traits<T*> { using value_type = remove_cv_t<T>; };
+template<class T> struct indirectly_readable_traits<const T> : indirectly_readable_traits<T> {};
+template<class T> requires requires { typename T::value_type; }
+struct indirectly_readable_traits<T> { using value_type = remove_cv_t<typename T::value_type>; };
+template<class T> requires (requires { typename T::element_type; } && !requires { typename T::value_type; })
+struct indirectly_readable_traits<T> { using value_type = remove_cv_t<typename T::element_type>; };
+
+template<class T> struct iterator_traits {};
+template<class T> requires requires { typename T::iterator_category; typename T::value_type; typename T::difference_type; typename T::reference; }
+struct iterator_traits<T>
+{
+private:
+    template<class U> struct pointer_of { using type = void; };
+    template<class U> requires requires { typename U::pointer; } struct pointer_of<U> { using type = typename U::pointer; };
+
+public:
+    using iterator_category = typename T::iterator_category;
+    using value_type = typename T::value_type;
+    using difference_type = typename T::difference_type;
+    using pointer = typename pointer_of<T>::type;
+    using reference = typename T::reference;
+};
+template<class T> requires is_object_v<T>
+struct iterator_traits<T*>
+{
+    using iterator_concept = contiguous_iterator_tag;
+    using iterator_category = random_access_iterator_tag;
+    using value_type = remove_cv_t<T>;
+    using difference_type = ptrdiff_t;
+    using pointer = T*;
+    using reference = T&;
+};
+
+template<class T> using iter_difference_t = typename incrementable_traits<remove_cvref_t<T>>::difference_type;
+template<class T> using iter_value_t = typename indirectly_readable_traits<remove_cvref_t<T>>::value_type;
+template<class T> using iter_reference_t = decltype(*declval<T&>());
+template<class T> using iter_rvalue_reference_t = conditional_t<is_lvalue_reference_v<iter_reference_t<T>>, remove_reference_t<iter_reference_t<T>>&&, iter_reference_t<T>>;
+
+template<class T> concept __referenceable = requires { typename type_identity_t<T&>; };
+template<class T> concept indirectly_readable = requires(const T iterator) { typename iter_value_t<T>; { *iterator } -> same_as<iter_reference_t<T>>; };
+template<class Out, class T> concept indirectly_writable = requires(Out&& out, T&& value) { *out = std::forward<T>(value); *std::forward<Out>(out) = std::forward<T>(value); };
+template<class T> concept weakly_incrementable = movable<T> && requires(T iterator) { typename iter_difference_t<T>; { ++iterator } -> same_as<T&>; iterator++; };
+template<class T> concept incrementable = regular<T> && weakly_incrementable<T> && requires(T iterator) { { iterator++ } -> same_as<T>; };
+template<class T> concept input_or_output_iterator = weakly_incrementable<T> && requires(T iterator) { { *iterator } -> __referenceable; };
+template<class S, class T> concept sentinel_for = semiregular<S> && input_or_output_iterator<T> && __equality_comparable_with<S, T>;
+template<class S, class T> concept sized_sentinel_for = sentinel_for<S, T> && requires(const T& iterator, const S& sentinel)
+{
+    { sentinel - iterator } -> same_as<iter_difference_t<T>>;
+    { iterator - sentinel } -> same_as<iter_difference_t<T>>;
+};
+
+template<class T> struct __iterator_concept { using type = random_access_iterator_tag; };
+template<class T> requires (!requires { typename T::iterator_concept; } && requires { typename iterator_traits<T>::iterator_category; }) struct __iterator_concept<T> { using type = typename iterator_traits<T>::iterator_category; };
+template<class T> requires requires { typename T::iterator_concept; } struct __iterator_concept<T> { using type = typename T::iterator_concept; };
+template<class T> struct __iterator_concept<T*> { using type = contiguous_iterator_tag; };
+template<class T, class Tag> concept __iterator_of_kind = derived_from<typename __iterator_concept<T>::type, Tag>;
+
+template<class T> concept input_iterator = input_or_output_iterator<T> && indirectly_readable<T> && __iterator_of_kind<T, input_iterator_tag>;
+template<class T, class U> concept output_iterator = input_or_output_iterator<T> && indirectly_writable<T, U>;
+template<class T> concept forward_iterator = input_iterator<T> && __iterator_of_kind<T, forward_iterator_tag> && incrementable<T> && sentinel_for<T, T>;
+template<class T> concept bidirectional_iterator = forward_iterator<T> && __iterator_of_kind<T, bidirectional_iterator_tag>
+    && requires(T iterator) { { --iterator } -> same_as<T&>; { iterator-- } -> same_as<T>; };
+template<class T> concept random_access_iterator = bidirectional_iterator<T> && __iterator_of_kind<T, random_access_iterator_tag> && totally_ordered<T> && sized_sentinel_for<T, T>
+    && requires(T iterator, const T other, const iter_difference_t<T> count)
+{
+    { iterator += count } -> same_as<T&>;
+    { other + count } -> same_as<T>;
+    { count + other } -> same_as<T>;
+    { iterator -= count } -> same_as<T&>;
+    { other - count } -> same_as<T>;
+    { other[count] } -> same_as<iter_reference_t<T>>;
+};
+template<class T> concept contiguous_iterator = random_access_iterator<T> && __iterator_of_kind<T, contiguous_iterator_tag> && is_lvalue_reference_v<iter_reference_t<T>>;
+
+struct default_sentinel_t {};
+inline constexpr default_sentinel_t default_sentinel{};
+
+// Containers and algorithms ask less than the concepts, which older iterators often miss
+template<class T> concept __input_iterator = requires { typename iterator_traits<T>::iterator_category; }
+    && is_convertible_v<typename iterator_traits<T>::iterator_category, input_iterator_tag>;
+template<class T> constexpr bool __is_forward = is_convertible_v<typename iterator_traits<T>::iterator_category, forward_iterator_tag>;
+template<class T> constexpr bool __is_bidirectional = is_convertible_v<typename iterator_traits<T>::iterator_category, bidirectional_iterator_tag>;
+template<class T> constexpr bool __is_random_access = is_convertible_v<typename iterator_traits<T>::iterator_category, random_access_iterator_tag>;
+
+template<class It, class Distance>
+constexpr void advance(It& iterator, Distance count)
+{
+    if constexpr (__is_random_access<It>)
+    {
+        iterator += static_cast<typename iterator_traits<It>::difference_type>(count);
+    }
+    else
+    {
+        for (; count > 0; --count)
+            ++iterator;
+        if constexpr (__is_bidirectional<It>)
+        {
+            for (; count < 0; ++count)
+                --iterator;
+        }
+    }
+}
+
+template<class It>
+constexpr typename iterator_traits<It>::difference_type distance(It first, It last)
+{
+    if constexpr (__is_random_access<It>)
+    {
+        return last - first;
+    }
+    else
+    {
+        typename iterator_traits<It>::difference_type count = 0;
+        for (; first != last; ++first)
+            ++count;
+        return count;
+    }
+}
+
+template<class It>
+constexpr It next(It iterator, typename iterator_traits<It>::difference_type count = 1)
+{
+    std::advance(iterator, count);
+    return iterator;
+}
+
+template<class It>
+constexpr It prev(It iterator, typename iterator_traits<It>::difference_type count = 1)
+{
+    std::advance(iterator, -count);
+    return iterator;
+}
+
+// Access to anything with elements
+template<class C> constexpr auto begin(C& container) -> decltype(container.begin()) { return container.begin(); }
+template<class C> constexpr auto begin(const C& container) -> decltype(container.begin()) { return container.begin(); }
+template<class C> constexpr auto end(C& container) -> decltype(container.end()) { return container.end(); }
+template<class C> constexpr auto end(const C& container) -> decltype(container.end()) { return container.end(); }
+template<class T, size_t N> constexpr T* begin(T (&array)[N]) noexcept { return array; }
+template<class T, size_t N> constexpr T* end(T (&array)[N]) noexcept { return array + N; }
+template<class C> constexpr auto cbegin(const C& container) noexcept(noexcept(std::begin(container))) -> decltype(std::begin(container)) { return std::begin(container); }
+template<class C> constexpr auto cend(const C& container) noexcept(noexcept(std::end(container))) -> decltype(std::end(container)) { return std::end(container); }
+template<class C> constexpr auto size(const C& container) -> decltype(container.size()) { return container.size(); }
+template<class T, size_t N> constexpr size_t size(const T (&)[N]) noexcept { return N; }
+template<class C> constexpr auto ssize(const C& container) -> common_type_t<ptrdiff_t, make_signed_t<decltype(container.size())>>
+{
+    return static_cast<common_type_t<ptrdiff_t, make_signed_t<decltype(container.size())>>>(container.size());
+}
+template<class T, ptrdiff_t N> constexpr ptrdiff_t ssize(const T (&)[N]) noexcept { return N; }
+template<class C> [[nodiscard]] constexpr auto empty(const C& container) -> decltype(container.empty()) { return container.empty(); }
+template<class T, size_t N> [[nodiscard]] constexpr bool empty(const T (&)[N]) noexcept { return false; }
+template<class T> [[nodiscard]] constexpr bool empty(initializer_list<T> list) noexcept { return list.size() == 0; }
+template<class C> constexpr auto data(C& container) -> decltype(container.data()) { return container.data(); }
+template<class C> constexpr auto data(const C& container) -> decltype(container.data()) { return container.data(); }
+template<class T, size_t N> constexpr T* data(T (&array)[N]) noexcept { return array; }
+template<class T> constexpr const T* data(initializer_list<T> list) noexcept { return list.begin(); }
+
+template<class It>
+class reverse_iterator
+{
+public:
+    using iterator_type = It;
+    using iterator_concept = conditional_t<__is_random_access<It>, random_access_iterator_tag, bidirectional_iterator_tag>;
+    using iterator_category = conditional_t<__is_random_access<It>, random_access_iterator_tag, typename iterator_traits<It>::iterator_category>;
+    using value_type = typename iterator_traits<It>::value_type;
+    using difference_type = typename iterator_traits<It>::difference_type;
+    using pointer = typename iterator_traits<It>::pointer;
+    using reference = typename iterator_traits<It>::reference;
+
+    constexpr reverse_iterator() : current() {}
+    constexpr explicit reverse_iterator(It iterator) : current(std::move(iterator)) {}
+    template<class U> requires (!is_same_v<U, It> && is_convertible_v<const U&, It>)
+    constexpr reverse_iterator(const reverse_iterator<U>& other) : current(other.base()) {}
+    template<class U> requires (!is_same_v<U, It> && is_convertible_v<const U&, It>)
+    constexpr reverse_iterator& operator=(const reverse_iterator<U>& other)
+    {
+        current = other.base();
+        return *this;
+    }
+
+    constexpr It base() const { return current; }
+    constexpr reference operator*() const
+    {
+        It previous = current;
+        return *--previous;
+    }
+    constexpr pointer operator->() const requires (is_pointer_v<It> || requires(const It iterator) { iterator.operator->(); })
+    {
+        It previous = current;
+        --previous;
+        if constexpr (is_pointer_v<It>)
+            return previous;
+        else
+            return previous.operator->();
+    }
+
+    constexpr reverse_iterator& operator++() { --current; return *this; }
+    constexpr reverse_iterator& operator--() { ++current; return *this; }
+    constexpr reverse_iterator operator++(int) { reverse_iterator previous = *this; --current; return previous; }
+    constexpr reverse_iterator operator--(int) { reverse_iterator previous = *this; ++current; return previous; }
+    constexpr reverse_iterator operator+(difference_type count) const { return reverse_iterator(current - count); }
+    constexpr reverse_iterator operator-(difference_type count) const { return reverse_iterator(current + count); }
+    constexpr reverse_iterator& operator+=(difference_type count) { current -= count; return *this; }
+    constexpr reverse_iterator& operator-=(difference_type count) { current += count; return *this; }
+    constexpr reference operator[](difference_type index) const { return *(*this + index); }
+
+protected:
+    It current;
+};
+
+template<class It, class U> constexpr bool operator==(const reverse_iterator<It>& left, const reverse_iterator<U>& right) requires requires { left.base() == right.base(); } { return left.base() == right.base(); }
+template<class It, class U> constexpr bool operator<(const reverse_iterator<It>& left, const reverse_iterator<U>& right) requires requires { left.base() > right.base(); } { return left.base() > right.base(); }
+template<class It, class U> constexpr bool operator>(const reverse_iterator<It>& left, const reverse_iterator<U>& right) requires requires { left.base() < right.base(); } { return left.base() < right.base(); }
+template<class It, class U> constexpr bool operator<=(const reverse_iterator<It>& left, const reverse_iterator<U>& right) requires requires { left.base() >= right.base(); } { return left.base() >= right.base(); }
+template<class It, class U> constexpr bool operator>=(const reverse_iterator<It>& left, const reverse_iterator<U>& right) requires requires { left.base() <= right.base(); } { return left.base() <= right.base(); }
+template<class It, class U> constexpr auto operator-(const reverse_iterator<It>& left, const reverse_iterator<U>& right) -> decltype(right.base() - left.base()) { return right.base() - left.base(); }
+template<class It> constexpr reverse_iterator<It> operator+(typename iterator_traits<It>::difference_type count, const reverse_iterator<It>& iterator) { return iterator + count; }
+template<class It> constexpr reverse_iterator<It> make_reverse_iterator(It iterator) { return reverse_iterator<It>(std::move(iterator)); }
+
+template<class C> constexpr auto rbegin(C& container) -> decltype(container.rbegin()) { return container.rbegin(); }
+template<class C> constexpr auto rbegin(const C& container) -> decltype(container.rbegin()) { return container.rbegin(); }
+template<class C> constexpr auto rend(C& container) -> decltype(container.rend()) { return container.rend(); }
+template<class C> constexpr auto rend(const C& container) -> decltype(container.rend()) { return container.rend(); }
+template<class T, size_t N> constexpr reverse_iterator<T*> rbegin(T (&array)[N]) noexcept { return reverse_iterator<T*>(array + N); }
+template<class T, size_t N> constexpr reverse_iterator<T*> rend(T (&array)[N]) noexcept { return reverse_iterator<T*>(array); }
+template<class C> constexpr auto crbegin(const C& container) -> decltype(std::rbegin(container)) { return std::rbegin(container); }
+template<class C> constexpr auto crend(const C& container) -> decltype(std::rend(container)) { return std::rend(container); }
+
+template<class It>
+class move_iterator
+{
+public:
+    using iterator_type = It;
+    using iterator_concept = input_iterator_tag;
+    using iterator_category = conditional_t<__is_random_access<It>, random_access_iterator_tag, typename iterator_traits<It>::iterator_category>;
+    using value_type = typename iterator_traits<It>::value_type;
+    using difference_type = typename iterator_traits<It>::difference_type;
+    using pointer = It;
+    using reference = iter_rvalue_reference_t<It>;
+
+    constexpr move_iterator() : _current() {}
+    constexpr explicit move_iterator(It iterator) : _current(std::move(iterator)) {}
+    template<class U> requires (!is_same_v<U, It> && is_convertible_v<const U&, It>)
+    constexpr move_iterator(const move_iterator<U>& other) : _current(other.base()) {}
+
+    constexpr It base() const { return _current; }
+    constexpr reference operator*() const { return static_cast<reference>(*_current); }
+    constexpr reference operator[](difference_type index) const { return static_cast<reference>(_current[index]); }
+
+    constexpr move_iterator& operator++() { ++_current; return *this; }
+    constexpr move_iterator& operator--() { --_current; return *this; }
+    constexpr move_iterator operator++(int) { move_iterator previous = *this; ++_current; return previous; }
+    constexpr move_iterator operator--(int) { move_iterator previous = *this; --_current; return previous; }
+    constexpr move_iterator operator+(difference_type count) const { return move_iterator(_current + count); }
+    constexpr move_iterator operator-(difference_type count) const { return move_iterator(_current - count); }
+    constexpr move_iterator& operator+=(difference_type count) { _current += count; return *this; }
+    constexpr move_iterator& operator-=(difference_type count) { _current -= count; return *this; }
+
+    friend constexpr bool operator==(const move_iterator& left, const move_iterator& right) { return left._current == right._current; }
+    friend constexpr auto operator<=>(const move_iterator& left, const move_iterator& right) requires three_way_comparable<It> { return left._current <=> right._current; }
+    friend constexpr auto operator-(const move_iterator& left, const move_iterator& right) requires requires { left.base() - right.base(); } { return left._current - right._current; }
+    friend constexpr move_iterator operator+(difference_type count, const move_iterator& iterator) { return iterator + count; }
+
+private:
+    It _current;
+};
+
+template<class It> constexpr move_iterator<It> make_move_iterator(It iterator) { return move_iterator<It>(std::move(iterator)); }
+
+/// <summary>Adds what is assigned to it in the way a derived class says</summary>
+template<class C, class Derived>
+class __output_iterator
+{
+public:
+    using iterator_category = output_iterator_tag;
+    using value_type = void;
+    using difference_type = ptrdiff_t;
+    using pointer = void;
+    using reference = void;
+    using container_type = C;
+
+    constexpr explicit __output_iterator(C& target) : container(std::addressof(target)) {}
+    constexpr Derived& operator*() { return static_cast<Derived&>(*this); }
+    constexpr Derived& operator++() { return static_cast<Derived&>(*this); }
+    constexpr Derived operator++(int) { return static_cast<Derived&>(*this); }
+
+protected:
+    C* container;
+};
+
+template<class C>
+class back_insert_iterator : public __output_iterator<C, back_insert_iterator<C>>
+{
+public:
+    using __output_iterator<C, back_insert_iterator<C>>::__output_iterator;
+    constexpr back_insert_iterator& operator=(const typename C::value_type& value) { this->container->push_back(value); return *this; }
+    constexpr back_insert_iterator& operator=(typename C::value_type&& value) { this->container->push_back(std::move(value)); return *this; }
+};
+template<class C> constexpr back_insert_iterator<C> back_inserter(C& container) { return back_insert_iterator<C>(container); }
+
+template<class C>
+class front_insert_iterator : public __output_iterator<C, front_insert_iterator<C>>
+{
+public:
+    using __output_iterator<C, front_insert_iterator<C>>::__output_iterator;
+    constexpr front_insert_iterator& operator=(const typename C::value_type& value) { this->container->push_front(value); return *this; }
+    constexpr front_insert_iterator& operator=(typename C::value_type&& value) { this->container->push_front(std::move(value)); return *this; }
+};
+template<class C> constexpr front_insert_iterator<C> front_inserter(C& container) { return front_insert_iterator<C>(container); }
+
+template<class C>
+class insert_iterator : public __output_iterator<C, insert_iterator<C>>
+{
+public:
+    constexpr insert_iterator(C& container, typename C::iterator position) : __output_iterator<C, insert_iterator<C>>(container), iter(position) {}
+    constexpr insert_iterator& operator=(const typename C::value_type& value) { iter = this->container->insert(iter, value); ++iter; return *this; }
+    constexpr insert_iterator& operator=(typename C::value_type&& value) { iter = this->container->insert(iter, std::move(value)); ++iter; return *this; }
+
+protected:
+    typename C::iterator iter;
+};
+template<class C> constexpr insert_iterator<C> inserter(C& container, typename C::iterator position) { return insert_iterator<C>(container, position); }
+
+template<class T, class CharT = char, class Traits = char_traits<CharT>>
+class ostream_iterator
+{
+public:
+    using iterator_category = output_iterator_tag;
+    using value_type = void;
+    using difference_type = ptrdiff_t;
+    using pointer = void;
+    using reference = void;
+    using char_type = CharT;
+    using traits_type = Traits;
+    using ostream_type = basic_ostream<CharT, Traits>;
+
+    ostream_iterator(ostream_type& stream, const CharT* separator = nullptr) : _stream(std::addressof(stream)), _separator(separator) {}
+    ostream_iterator& operator=(const T& value)
+    {
+        *_stream << value;
+        if (_separator != nullptr)
+            *_stream << _separator;
+        return *this;
+    }
+
+    ostream_iterator& operator*() { return *this; }
+    ostream_iterator& operator++() { return *this; }
+    ostream_iterator& operator++(int) { return *this; }
+
+private:
+    ostream_type* _stream;
+    const CharT* _separator;
+};
+
+template<class T, class CharT = char, class Traits = char_traits<CharT>, class Distance = ptrdiff_t>
+class istream_iterator
+{
+public:
+    using iterator_category = input_iterator_tag;
+    using value_type = T;
+    using difference_type = Distance;
+    using pointer = const T*;
+    using reference = const T&;
+    using char_type = CharT;
+    using traits_type = Traits;
+    using istream_type = basic_istream<CharT, Traits>;
+
+    constexpr istream_iterator() : _stream(nullptr), _value() {}
+    istream_iterator(istream_type& stream) : _stream(std::addressof(stream)), _value() { read(); }
+
+    const T& operator*() const { return _value; }
+    const T* operator->() const { return std::addressof(_value); }
+    istream_iterator& operator++() { read(); return *this; }
+    istream_iterator operator++(int) { istream_iterator previous = *this; read(); return previous; }
+    friend bool operator==(const istream_iterator& left, const istream_iterator& right) { return left._stream == right._stream; }
+
+private:
+    void read()
+    {
+        if (_stream != nullptr && !(*_stream >> _value))
+            _stream = nullptr;
+    }
+
+    istream_type* _stream;
+    T _value;
+};
+
+/// <summary>Walks over adjacent elements for a container, whose type keeps the iterators of different containers apart</summary>
+template<class T, class Container>
+class __pointer_iterator
+{
+public:
+    using iterator_concept = contiguous_iterator_tag;
+    using iterator_category = random_access_iterator_tag;
+    using value_type = remove_cv_t<T>;
+    using difference_type = ptrdiff_t;
+    using pointer = T*;
+    using reference = T&;
+    using element_type = T;
+
+    constexpr __pointer_iterator() noexcept : _current(nullptr) {}
+    constexpr explicit __pointer_iterator(T* pointer) noexcept : _current(pointer) {}
+    constexpr __pointer_iterator(const __pointer_iterator<remove_const_t<T>, Container>& other) noexcept requires is_const_v<T> : _current(other.base()) {}
+
+    constexpr T* base() const noexcept { return _current; }
+    constexpr T& operator*() const noexcept { return *_current; }
+    constexpr T* operator->() const noexcept { return _current; }
+    constexpr T& operator[](ptrdiff_t index) const noexcept { return _current[index]; }
+
+    constexpr __pointer_iterator& operator++() noexcept { ++_current; return *this; }
+    constexpr __pointer_iterator& operator--() noexcept { --_current; return *this; }
+    constexpr __pointer_iterator operator++(int) noexcept { return __pointer_iterator(_current++); }
+    constexpr __pointer_iterator operator--(int) noexcept { return __pointer_iterator(_current--); }
+    constexpr __pointer_iterator& operator+=(ptrdiff_t count) noexcept { _current += count; return *this; }
+    constexpr __pointer_iterator& operator-=(ptrdiff_t count) noexcept { _current -= count; return *this; }
+
+    friend constexpr __pointer_iterator operator+(__pointer_iterator iterator, ptrdiff_t count) noexcept { return iterator += count; }
+    friend constexpr __pointer_iterator operator+(ptrdiff_t count, __pointer_iterator iterator) noexcept { return iterator += count; }
+    friend constexpr __pointer_iterator operator-(__pointer_iterator iterator, ptrdiff_t count) noexcept { return iterator -= count; }
+    friend constexpr ptrdiff_t operator-(__pointer_iterator left, __pointer_iterator right) noexcept { return left._current - right._current; }
+    friend constexpr bool operator==(__pointer_iterator left, __pointer_iterator right) noexcept { return left._current == right._current; }
+    friend constexpr strong_ordering operator<=>(__pointer_iterator left, __pointer_iterator right) noexcept { return left._current <=> right._current; }
+
+private:
+    T* _current;
+};
+
+template<class T> constexpr T* to_address(T* pointer) noexcept { return pointer; }
+template<class T> constexpr auto to_address(const T& pointer) noexcept { return std::to_address(pointer.operator->()); }
+
+/// <summary>Tests for iterators over adjacent elements, which algorithms can handle as plain memory</summary>
+template<class T> constexpr bool __is_contiguous = is_pointer_v<T>;
+template<class T, class Container> constexpr bool __is_contiguous<__pointer_iterator<T, Container>> = true;
+
+// Marks the end of the constructor and insert overloads that take iterators
+template<class It> using __value_of = typename iterator_traits<It>::value_type;
+}

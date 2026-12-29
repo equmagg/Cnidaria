@@ -40,6 +40,10 @@ __m512i _mm512_setzero_si512(void);
 #endif
 #endif
 
+#if defined(__x86_64__) || defined(__i386__)
+void _mm_pause(void);
+#endif
+
 #define SYNC_BLOCK_SIZE __SIZEOF_POINTER__
 #define MANAGED_OBJECT_HEADER_SIZE __SIZEOF_POINTER__
 #define MINIMUM_MANAGED_OBJECT_SIZE __SIZEOF_POINTER__ * 2
@@ -2259,213 +2263,21 @@ static usize rh_current_thread_id(void)
 #endif
 }
 
-static usize rh_atomic_compare_exchange(volatile usize* address, usize comparand, usize value)
-{
-#if defined(__riscv_zacas)
-    usize original = comparand;
-#if __SIZEOF_POINTER__ == 8
-    __asm__ volatile(
-        "amocas.d.aqrl %[original], %[value], (%[address])"
-        : [original] "+&r"(original)
-        : [address] "r"(address), [value] "r"(value)
-        : "memory");
-#else
-    __asm__ volatile(
-        "amocas.w.aqrl %[original], %[value], (%[address])"
-        : [original] "+&r"(original)
-        : [address] "r"(address), [value] "r"(value)
-        : "memory");
-#endif
-    return original;
-#elif defined(__riscv_zalrsc)
-    usize original;
-    usize status;
-#if __SIZEOF_POINTER__ == 8
-    __asm__ volatile(
-        ".Lrh_cas_retry_%=:\n"
-        "lr.d.aq %[original], (%[address])\n"
-        "bne %[original], %[comparand], .Lrh_cas_done_%=\n"
-        "sc.d.rl %[status], %[value], (%[address])\n"
-        "bne %[status], zero, .Lrh_cas_retry_%=\n"
-        ".Lrh_cas_done_%=:"
-        : [original] "=&r"(original), [status] "=&r"(status)
-        : [address] "r"(address), [comparand] "r"(comparand), [value] "r"(value)
-        : "memory");
-#else
-    __asm__ volatile(
-        ".Lrh_cas_retry_%=:\n"
-        "lr.w.aq %[original], (%[address])\n"
-        "bne %[original], %[comparand], .Lrh_cas_done_%=\n"
-        "sc.w.rl %[status], %[value], (%[address])\n"
-        "bne %[status], zero, .Lrh_cas_retry_%=\n"
-        ".Lrh_cas_done_%=:"
-        : [original] "=&r"(original), [status] "=&r"(status)
-        : [address] "r"(address), [comparand] "r"(comparand), [value] "r"(value)
-        : "memory");
-#endif
-    return original;
-#elif defined(__riscv)
-    (void)address;
-    (void)comparand;
-    (void)value;
-    RhpFallbackFailFast(154);
-    return 0ul;
-#elif defined(__x86_64__)
-    usize original = comparand;
-    __asm__ volatile(
-        ".byte 0xf0\n"
-        "cmpxchg qword ptr[%[address]], %[value]"
-        : [original] "+&{rax}"(original)
-        : [address] "r"(address), [value] "r"(value)
-        : "cc", "memory");
-    return original;
-#elif defined(__i386__)
-    usize original = comparand;
-    __asm__ volatile(
-        ".byte 0xf0\n"
-        "cmpxchg dword ptr[%[address]], %[value]"
-        : [original] "+&{eax}"(original)
-        : [address] "r"(address), [value] "r"(value)
-        : "cc", "memory");
-    return original;
-#elif defined(__aarch64__)
-    usize original;
-    u32 status;
-    __asm__ volatile(
-        ".Lrh_cas_retry_%=:\n"
-        "ldaxr %[original], [%[address]]\n"
-        "cmp %[original], %[comparand]\n"
-        "b.ne .Lrh_cas_done_%=\n"
-        "stlxr %w[status], %[value], [%[address]]\n"
-        "cbnz %w[status], .Lrh_cas_retry_%=\n"
-        ".Lrh_cas_done_%=:"
-        : [original] "=&r"(original), [status] "=&r"(status)
-        : [address] "r"(address), [comparand] "r"(comparand), [value] "r"(value)
-        : "cc", "memory");
-    return original;
-#endif
-}
-
 static void rh_cpu_relax(void)
 {
 #if defined(__aarch64__)
     __asm__ volatile("yield" : : : "memory");
-#elif defined(__x86_64__) || defined(__i386__) || defined(__riscv)
+#elif defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__riscv)
     __asm__ volatile("nop" : : : "memory");
 #endif
 }
 
-static u32 rh_atomic_compare_exchange32(volatile u32* address, u32 comparand, u32 value)
+static int rh_try_acquire(volatile u32* address)
 {
-#if defined(__riscv_zacas)
-    isize original = (isize)(int)comparand;
-    __asm__ volatile(
-        "amocas.w.aqrl %[original], %[value], (%[address])"
-        : [original] "+&r"(original)
-        : [address] "r"(address), [value] "r"((isize)(int)value)
-        : "memory");
-    return (u32)original;
-#elif defined(__riscv_zalrsc)
-    isize original;
-    isize status;
-    __asm__ volatile(
-        ".Lrh_cas32_retry_%=:\n"
-        "lr.w.aqrl %[original], (%[address])\n"
-        "bne %[original], %[comparand], .Lrh_cas32_done_%=\n"
-        "sc.w.aqrl %[status], %[value], (%[address])\n"
-        "bne %[status], zero, .Lrh_cas32_retry_%=\n"
-        ".Lrh_cas32_done_%=:"
-        : [original] "=&r"(original), [status] "=&r"(status)
-        : [address] "r"(address), [comparand] "r"((isize)(int)comparand), [value] "r"((isize)(int)value)
-        : "memory");
-    return (u32)original;
-#elif defined(__riscv)
-    (void)address;
-    (void)comparand;
-    (void)value;
-    RhpFallbackFailFast(154);
-    return 0u;
-#elif defined(__x86_64__) || defined(__i386__)
-    u32 original = comparand;
-    __asm__ volatile(
-        ".byte 0xf0\n"
-        "cmpxchg dword ptr[%[address]], %[value]"
-        : [original] "+&{eax}"(original)
-        : [address] "r"(address), [value] "r"(value)
-        : "cc", "memory");
-    return original;
-#elif defined(__aarch64__)
-    u32 original;
-    u32 status;
-    __asm__ volatile(
-        ".Lrh_cas32_retry_%=:\n"
-        "ldaxr %w[original], [%[address]]\n"
-        "cmp %w[original], %w[comparand]\n"
-        "b.ne .Lrh_cas32_done_%=\n"
-        "stlxr %w[status], %w[value], [%[address]]\n"
-        "cbnz %w[status], .Lrh_cas32_retry_%=\n"
-        ".Lrh_cas32_done_%=:"
-        : [original] "=&r"(original), [status] "=&r"(status)
-        : [address] "r"(address), [comparand] "r"(comparand), [value] "r"(value)
-        : "cc", "memory");
-    return original;
-#endif
-}
-
-static void rh_memory_barrier(void)
-{
-#if defined(__aarch64__)
-    __asm__ volatile("dmb ish" : : : "memory");
-#elif defined(__riscv)
-    __asm__ volatile("fence rw, rw" : : : "memory");
-#elif defined(__x86_64__)
-    __asm__ volatile(".byte 0xf0\nor dword ptr[rsp], 0" : : : "cc", "memory");
-#elif defined(__i386__)
-    __asm__ volatile(".byte 0xf0\nor dword ptr[esp], 0" : : : "cc", "memory");
-#endif
-}
-
-static u32 rh_atomic_exchange32(volatile u32* address, u32 value)
-{
-    for (;;)
-    {
-        u32 original = *address;
-        if (rh_atomic_compare_exchange32(address, original, value) == original)
-        {
-            rh_memory_barrier();
-            return original;
-        }
-    }
-}
-
-static u32 rh_atomic_add32(volatile u32* address, u32 value)
-{
-    for (;;)
-    {
-        u32 original = *address;
-        if (rh_atomic_compare_exchange32(address, original, original + value) == original)
-            return original;
-    }
-}
-
-static void rh_atomic_or32(volatile u32* address, u32 bits)
-{
-    for (;;)
-    {
-        u32 original = *address;
-        if ((original & bits) == bits || rh_atomic_compare_exchange32(address, original, original | bits) == original)
-            return;
-    }
-}
-
-static void rh_atomic_and32(volatile u32* address, u32 bits)
-{
-    for (;;)
-    {
-        u32 original = *address;
-        if ((original & ~bits) == 0u || rh_atomic_compare_exchange32(address, original, original & bits) == original)
-            return;
-    }
+    u32 expected = 0u;
+    return __atomic_compare_exchange_n(address, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 
 static void rh_yield(void)
@@ -2534,7 +2346,7 @@ static void rh_futex_wake(volatile u32* address, int all)
 static void rh_lock(void)
 {
     usize spins = 0ul;
-    while (rh_atomic_compare_exchange32(&rh_lock_word, 0u, 1u) != 0u)
+    while (!rh_try_acquire(&rh_lock_word))
     {
         spins = spins + 1ul;
         if (spins < 32ul)
@@ -2546,17 +2358,17 @@ static void rh_lock(void)
 
 static void rh_unlock(void)
 {
-    rh_atomic_exchange32(&rh_lock_word, 0u);
+    __atomic_store_n(&rh_lock_word, 0u, __ATOMIC_RELEASE);
 }
 
 // A safe thread stays out of the managed heap, a null context means it has no managed frames
 static void rh_thread_enter_safe(RhThread* thread, RhUnwindContext* context)
 {
     thread->context = context;
-    rh_atomic_exchange32(&thread->safe, 1u);
-    if ((RhpGcPollRequested & RH_POLL_SUSPEND) != 0u)
+    __atomic_store_n(&thread->safe, 1u, __ATOMIC_SEQ_CST);
+    if ((__atomic_load_n(&RhpGcPollRequested, __ATOMIC_SEQ_CST) & RH_POLL_SUSPEND) != 0u)
     {
-        rh_atomic_add32(&rh_park_sequence, 1u);
+        __atomic_fetch_add(&rh_park_sequence, 1u, __ATOMIC_SEQ_CST);
         rh_futex_wake(&rh_park_sequence, 1);
     }
 }
@@ -2568,8 +2380,8 @@ static void rh_thread_leave_safe(RhThread* thread)
         u32 poll;
         while (((poll = RhpGcPollRequested) & RH_POLL_SUSPEND) != 0u)
             (void)rh_futex_wait(&RhpGcPollRequested, poll, -1l);
-        rh_atomic_exchange32(&thread->safe, 0u);
-        if ((RhpGcPollRequested & RH_POLL_SUSPEND) == 0u)
+        __atomic_store_n(&thread->safe, 0u, __ATOMIC_SEQ_CST);
+        if ((__atomic_load_n(&RhpGcPollRequested, __ATOMIC_SEQ_CST) & RH_POLL_SUSPEND) == 0u)
             return;
         rh_thread_enter_safe(thread, thread->context);
     }
@@ -2584,9 +2396,9 @@ static int rh_suspend_begin(RhThread* self)
         return 0;
     }
     rh_suspender = self;
-    rh_atomic_or32(&RhpGcPollRequested, RH_POLL_SUSPEND);
+    __atomic_fetch_or(&RhpGcPollRequested, RH_POLL_SUSPEND, __ATOMIC_SEQ_CST);
     rh_unlock();
-    rh_memory_barrier();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (;;)
     {
         u32 sequence = rh_park_sequence;
@@ -2602,7 +2414,7 @@ static int rh_suspend_begin(RhThread* self)
 static void rh_suspend_end(void)
 {
     rh_lock();
-    rh_atomic_and32(&RhpGcPollRequested, ~RH_POLL_SUSPEND);
+    __atomic_fetch_and(&RhpGcPollRequested, ~RH_POLL_SUSPEND, __ATOMIC_SEQ_CST);
     rh_suspender = (RhThread*)0;
     rh_unlock();
     rh_futex_wake(&RhpGcPollRequested, 1);
@@ -2673,7 +2485,7 @@ void RhpClassInitComplete(RhClassInit* context, usize exception_handle)
     rh_lock();
     context->exception_handle = exception_handle;
     context->owner = (RhThread*)0;
-    rh_atomic_exchange32((volatile u32*)&context->state, exception_handle == 0ul ? 0u : 3u);
+    __atomic_store_n((volatile u32*)&context->state, exception_handle == 0ul ? 0u : 3u, __ATOMIC_RELEASE);
     rh_unlock();
     rh_futex_wake((volatile u32*)&context->state, 1);
 }
@@ -2868,6 +2680,10 @@ static isize rh_clone(RhThread* thread)
 int SystemNative_CreateThread(usize stack_size, const void* entry, void* parameter)
 {
     RhThread* thread;
+#if defined(__riscv) && !defined(__riscv_zalrsc) && !defined(__riscv_zacas)
+    // Without a compare-exchange the atomic builtins are plain accesses, which only one thread can use
+    RhpFallbackFailFast(154);
+#endif
 #if defined(__linux__)
     usize mapping_size;
     u8* mapping;
@@ -2989,13 +2805,13 @@ typedef struct RhLowLevelWait
 static void rh_low_level_lock_blocking(void* argument)
 {
     RhLowLevelMonitor* monitor = (RhLowLevelMonitor*)argument;
-    while (rh_atomic_exchange32(&monitor->state, 2u) != 0u)
+    while (__atomic_exchange_n(&monitor->state, 2u, __ATOMIC_ACQUIRE) != 0u)
         (void)rh_futex_wait(&monitor->state, 2u, -1l);
 }
 
 static void rh_low_level_unlock(RhLowLevelMonitor* monitor)
 {
-    if (rh_atomic_exchange32(&monitor->state, 0u) == 2u)
+    if (__atomic_exchange_n(&monitor->state, 0u, __ATOMIC_RELEASE) == 2u)
         rh_futex_wake(&monitor->state, 0);
 }
 
@@ -3024,7 +2840,7 @@ void SystemNative_LowLevelMonitor_Destroy(void* monitor)
 
 void SystemNative_LowLevelMonitor_Acquire(void* monitor)
 {
-    if (rh_atomic_compare_exchange32(&((RhLowLevelMonitor*)monitor)->state, 0u, 1u) != 0u)
+    if (!rh_try_acquire(&((RhLowLevelMonitor*)monitor)->state))
         rh_run_preemptive(rh_low_level_lock_blocking, monitor);
 }
 
@@ -3054,7 +2870,7 @@ int SystemNative_LowLevelMonitor_TimedWait(void* monitor, int timeout_millisecon
 void SystemNative_LowLevelMonitor_Signal_Release(void* monitor)
 {
     RhLowLevelMonitor* target = (RhLowLevelMonitor*)monitor;
-    rh_atomic_add32(&target->sequence, 1u);
+    __atomic_fetch_add(&target->sequence, 1u, __ATOMIC_SEQ_CST);
     rh_low_level_unlock(target);
     rh_futex_wake(&target->sequence, 0);
 }
@@ -3136,7 +2952,7 @@ void SystemNative_GetNonCryptographicallySecureRandomBytes(u8* buffer, int lengt
     if (SystemNative_GetCryptographicallySecureRandomBytes(buffer, length) == 0)
         return;
     // This fallback is noncryptographic and needs no entropy device
-    state = rh_atomic_add32(&sequence, 0x9e3779b9u) ^ (u32)SystemNative_GetTimestamp() ^ (u32)rh_current_thread_id();
+    state = __atomic_fetch_add(&sequence, 0x9e3779b9u, __ATOMIC_SEQ_CST) ^ (u32)SystemNative_GetTimestamp() ^ (u32)rh_current_thread_id();
     if (state == 0u)
         state = 1u;
     for (i = 0; i < length; i++)
@@ -3187,19 +3003,17 @@ static RhMonitor* rh_monitor_for_object(void* object)
     volatile usize* slot = (volatile usize*)((u8*)object - SYNC_BLOCK_SIZE);
     usize current = *slot;
     RhMonitor* candidate;
-    usize observed;
 
     if (current != 0ul)
         return (RhMonitor*)current;
 
     candidate = (RhMonitor*)RhpAllocHGlobal(sizeof(RhMonitor));
     rh_zero(candidate, sizeof(RhMonitor));
-    observed = rh_atomic_compare_exchange(slot, 0ul, (usize)candidate);
-    if (observed == 0ul)
+    if (__atomic_compare_exchange_n(slot, &current, (usize)candidate, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return candidate;
 
     RhpFreeHGlobal(candidate);
-    return (RhMonitor*)observed;
+    return (RhMonitor*)current;
 }
 
 static RhMonitor* rh_monitor_owned(void* object, RhThread* thread)
@@ -3232,7 +3046,7 @@ static void rh_monitor_lock_blocking(void* argument)
     RhMonitorWait* wait = (RhMonitorWait*)argument;
     RhMonitor* monitor = wait->monitor;
     i64 deadline = rh_deadline(wait->timeout);
-    while (rh_atomic_exchange32(&monitor->state, 2u) != 0u)
+    while (__atomic_exchange_n(&monitor->state, 2u, __ATOMIC_ACQUIRE) != 0u)
     {
         isize remaining = rh_remaining(wait->timeout, deadline);
         if (remaining == 0l)
@@ -3247,7 +3061,7 @@ static void rh_monitor_lock_blocking(void* argument)
 
 static void rh_monitor_unlock(RhMonitor* monitor)
 {
-    if (rh_atomic_exchange32(&monitor->state, 0u) == 2u)
+    if (__atomic_exchange_n(&monitor->state, 0u, __ATOMIC_RELEASE) == 2u)
         rh_futex_wake(&monitor->state, 0);
 }
 
@@ -3265,7 +3079,7 @@ static int rh_monitor_enter(void* object, isize timeout)
         monitor->recursion = monitor->recursion + 1u;
         return 1;
     }
-    if (rh_atomic_compare_exchange32(&monitor->state, 0u, 1u) != 0u)
+    if (!rh_try_acquire(&monitor->state))
     {
         RhMonitorWait wait;
         if (timeout == 0l)
@@ -3314,7 +3128,7 @@ int RhpMonitorExit(void* object)
     rh_monitor_unlock(monitor);
     thread->monitors_held = thread->monitors_held - 1ul;
     if (thread->monitors_held == 0ul && rh_finalizer_ready_head != rh_finalizer_ready_tail)
-        rh_atomic_or32(&RhpGcPollRequested, RH_POLL_FINALIZE);
+        __atomic_fetch_or(&RhpGcPollRequested, RH_POLL_FINALIZE, __ATOMIC_SEQ_CST);
     return 1;
 }
 
@@ -3332,7 +3146,7 @@ static void rh_monitor_wait_blocking(void* argument)
             break;
         (void)rh_futex_wait(&waiter->signaled, 0u, remaining);
     }
-    while (rh_atomic_exchange32(&monitor->state, 2u) != 0u)
+    while (__atomic_exchange_n(&monitor->state, 2u, __ATOMIC_ACQUIRE) != 0u)
         (void)rh_futex_wait(&monitor->state, 2u, -1l);
 }
 
@@ -3392,7 +3206,7 @@ int RhpMonitorPulse(void* object, int all)
         monitor->first_waiter = waiter->next;
         if (monitor->first_waiter == (RhMonitorWaiter*)0)
             monitor->last_waiter = (RhMonitorWaiter*)0;
-        rh_atomic_exchange32(&waiter->signaled, 1u);
+        __atomic_store_n(&waiter->signaled, 1u, __ATOMIC_RELEASE);
         rh_futex_wake(&waiter->signaled, 0);
         if (all == 0)
             break;
@@ -3980,7 +3794,7 @@ static void rh_sweep(void)
     rh_heap_used = last_live_end;
     rh_decommit_unused_tail();
     rh_allocation_debt = 0ul;
-    rh_atomic_and32(&RhpGcPollRequested, RH_POLL_SUSPEND);
+    __atomic_fetch_and(&RhpGcPollRequested, RH_POLL_SUSPEND, __ATOMIC_SEQ_CST);
 }
 
 static void rh_drain_marks(void)
@@ -4174,7 +3988,7 @@ static void rh_collect(RhThread* self, const RhUnwindContext* context)
     rh_clear_dead_handles(1);
     rh_sweep();
     if (rh_finalizer_ready_head != rh_finalizer_ready_tail)
-        rh_atomic_or32(&RhpGcPollRequested, RH_POLL_FINALIZE);
+        __atomic_fetch_or(&RhpGcPollRequested, RH_POLL_FINALIZE, __ATOMIC_SEQ_CST);
 }
 
 // A managed poll outside any lock stands in for the finalizer thread
@@ -4211,16 +4025,16 @@ void RhpCollectFromContext(RhUnwindContext* context)
     }
     if ((RhpGcPollRequested & RH_POLL_FINALIZE) != 0u && thread->monitors_held == 0ul &&
         rh_find_safe_point(context->ip) != (const RhSafePoint*)0 &&
-        rh_atomic_compare_exchange32(&rh_finalizers_running, 0u, 1u) == 0u)
+        rh_try_acquire(&rh_finalizers_running))
     {
-        rh_atomic_and32(&RhpGcPollRequested, ~RH_POLL_FINALIZE);
+        __atomic_fetch_and(&RhpGcPollRequested, ~RH_POLL_FINALIZE, __ATOMIC_SEQ_CST);
         (void)RhpCallFunclet((const void*)RhpFinalizerDrain, context, (RhObject*)0);
     }
 }
 
 static void rh_collect_now(void)
 {
-    rh_atomic_or32(&RhpGcPollRequested, RH_POLL_COLLECT);
+    __atomic_fetch_or(&RhpGcPollRequested, RH_POLL_COLLECT, __ATOMIC_SEQ_CST);
     RhpCollect();
 }
 
@@ -4457,7 +4271,7 @@ static void* rh_allocate_object_with_zeroing(const RhMethodTable* type, usize gc
     else
         rh_allocation_debt = rh_allocation_debt + gc_size;
     if (rh_allocation_debt >= RH_GC_POLL_DEBT_LIMIT)
-        rh_atomic_or32(&RhpGcPollRequested, RH_POLL_COLLECT);
+        __atomic_fetch_or(&RhpGcPollRequested, RH_POLL_COLLECT, __ATOMIC_SEQ_CST);
     rh_unlock();
 
     if (zeroing_optional != 0 && (type->flags & RH_EETYPE_HAS_POINTERS) == 0u)

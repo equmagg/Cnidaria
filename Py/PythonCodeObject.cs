@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Numerics;
+using System.Threading;
 
 namespace Cnidaria.Python
 {
@@ -310,6 +311,7 @@ namespace Cnidaria.Python
         public int OptimizationLevel { get; init; }
         public bool EmitNoMonitoringFlag { get; init; }
         public bool ReplMode { get; init; }
+        public CancellationToken CancellationToken { get; init; }
     }
 
     public sealed class EmitResult

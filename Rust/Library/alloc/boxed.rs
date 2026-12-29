@@ -1,14 +1,20 @@
 use core::alloc::Layout;
+use core::any::Any;
 use core::cmp::Ordering;
 use core::fmt;
 use core::mem;
 use core::ops::{Deref, DerefMut};
+use core::panic::UnwindSafe;
 use core::ptr;
 
 use crate::alloc::{alloc, dealloc, handle_alloc_error};
 
 #[lang = "owned_box"]
 pub struct Box<T: ?Sized>(*const T);
+
+unsafe impl<T: Send + ?Sized> Send for Box<T> {}
+unsafe impl<T: Sync + ?Sized> Sync for Box<T> {}
+impl<T: UnwindSafe + ?Sized> UnwindSafe for Box<T> {}
 
 impl<T> Box<T> {
     pub fn new(x: T) -> Box<T> {
@@ -67,12 +73,19 @@ impl<T: ?Sized> DerefMut for Box<T> {
     }
 }
 
+// Frees the allocation of a box once its content is dropped, even when that panics
+struct Allocation<T: ?Sized>(*mut Box<T>);
+
+impl<T: ?Sized> Drop for Allocation<T> {
+    fn drop(&mut self) {
+        unsafe { box_free(self.0) };
+    }
+}
+
 impl<T: ?Sized> Drop for Box<T> {
     fn drop(&mut self) {
-        unsafe {
-            ptr::drop_in_place(self.0 as *mut T);
-            box_free(self as *mut Box<T>);
-        }
+        let _allocation = Allocation(self as *mut Box<T>);
+        unsafe { ptr::drop_in_place(self.0 as *mut T) };
     }
 }
 
@@ -145,3 +158,17 @@ impl<I: Iterator + ?Sized> Iterator for Box<I> {
         (**self).next()
     }
 }
+
+macro_rules! downcast_impls {
+    ($($object:ty),*) => {
+        $(
+            impl Box<$object> {
+                pub fn downcast<T: Any>(self) -> Result<Box<T>, Self> {
+                    if (*self).is::<T>() { Ok(unsafe { Box::from_raw(Box::into_raw(self) as *mut T) }) } else { Err(self) }
+                }
+            }
+        )*
+    };
+}
+
+downcast_impls! { dyn Any, dyn Any + Send, dyn Any + Send + Sync }

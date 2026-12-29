@@ -1,0 +1,40 @@
+#pragma once
+
+#include <__file_buffer>
+#include <istream>
+#include <ostream>
+
+namespace std
+{
+#if defined(__CNIDARIA_FILES)
+inline __file_buffer __input_buffer(stdin);
+inline __file_buffer __output_buffer(stdout);
+inline __file_buffer __error_buffer(stderr);
+#else
+inline __file_buffer __input_buffer(0);
+inline __file_buffer __output_buffer(1);
+inline __file_buffer __error_buffer(2);
+#endif
+
+class __standard_input : public istream
+{
+public:
+    explicit __standard_input(ostream& output) : istream(&__input_buffer) { tie(&output); }
+};
+class __standard_error : public ostream
+{
+public:
+    explicit __standard_error(ostream& output) : ostream(&__error_buffer)
+    {
+        tie(&output);
+        setf(unitbuf);
+    }
+};
+
+inline ostream cout(&__output_buffer);
+inline __standard_input __cin(cout);
+inline __standard_error __cerr(cout);
+inline istream& cin = __cin;
+inline ostream& cerr = __cerr;
+inline ostream clog(&__error_buffer);
+}

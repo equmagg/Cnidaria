@@ -82,10 +82,8 @@ impl<T, const N: usize> IntoIter<T, N> {
 // The array is never dropped whole: next and next_back move elements out, and drop takes the rest
 impl<T, const N: usize> Drop for IntoIter<T, N> {
     fn drop(&mut self) {
-        while self.front != self.back {
-            self.front += 1;
-            unsafe { crate::ptr::drop_in_place(&mut self.data.value[self.front - 1]) };
-        }
+        let rest = &mut self.data.value.as_mut_slice()[self.front..self.back];
+        unsafe { crate::ptr::drop_in_place(rest as *mut [T]) };
     }
 }
 

@@ -5,7 +5,9 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Cnidaria.C;
 
@@ -77,7 +79,8 @@ public sealed class SyntaxTree
         IIncludeResolver? includeResolver = null,
         IReadOnlyDictionary<string, string>? predefinedMacros = null,
         PreprocessorEnvironment? environment = null,
-        bool includeStandardHeaders = true)
+        bool includeStandardHeaders = true,
+        CancellationToken cancellationToken = default)
     {
         var effectiveOptions = PreprocessorOptions.CreateForInMemoryFiles(
             filePath: filePath,
@@ -86,7 +89,8 @@ public sealed class SyntaxTree
             includeResolver: includeResolver,
             predefinedMacros: predefinedMacros,
             environment: environment,
-            includeStandardHeaders: includeStandardHeaders);
+            includeStandardHeaders: includeStandardHeaders,
+            cancellationToken: cancellationToken);
 
         return ParseText(text, effectiveOptions);
     }
@@ -99,17 +103,21 @@ public sealed class CompilationOptions
     public InliningOptions Inlining { get; }
     public TrimmingOptions Trimming { get; }
     public GimplePipelineOptions Gimple { get; }
+    /// <summary>Gets the token that stops the compilation between its stages with an <see cref="OperationCanceledException"/></summary>
+    public CancellationToken CancellationToken { get; }
 
     public CompilationOptions(
         TargetInfo? target = null,
         InliningOptions? inlining = null,
         TrimmingOptions? trimming = null,
-        GimplePipelineOptions? gimple = null)
+        GimplePipelineOptions? gimple = null,
+        CancellationToken cancellationToken = default)
     {
         Target = target ?? TargetInfo.Default;
         Inlining = inlining ?? InliningOptions.Default;
         Trimming = trimming ?? TrimmingOptions.Default;
         Gimple = gimple ?? GimplePipelineOptions.Default;
+        CancellationToken = cancellationToken;
     }
 }
 
@@ -175,7 +183,7 @@ public sealed class Compilation
         options ??= new CompilationOptions();
         return Create(
             new[] { SyntaxTree.ParseText(text, preprocessorOptions
-            ?? new PreprocessorOptions(environment: PreprocessorEnvironment.ForTarget(options.Target))) },
+            ?? new PreprocessorOptions(environment: PreprocessorEnvironment.ForTarget(options.Target), cancellationToken: options.CancellationToken)) },
             assemblyName,
             options);
     }
@@ -205,7 +213,8 @@ public sealed class Compilation
                     includeResolver,
                     predefinedMacros,
                     environment ?? PreprocessorEnvironment.ForTarget(options.Target),
-                    includeStandardHeaders)
+                    includeStandardHeaders,
+                    options.CancellationToken)
             },
             assemblyName,
             options);
@@ -794,8 +803,15 @@ public sealed class TargetInfo
         => SizeOf(type.Type);
 
     /// <summary>Gets the required alignment of a qualified type in bytes</summary>
+    /// <remarks>An atomic object of a size the hardware accesses at once is aligned to its size</remarks>
     public int AlignOf(QualifiedType type)
-        => AlignOf(type.Type);
+    {
+        int alignment = AlignOf(type.Type);
+        if ((type.Qualifiers & TypeQualifiers.Atomic) == 0)
+            return alignment;
+        int size = SizeOf(type.Type);
+        return size <= 16 && BitOperations.IsPow2(size) ? Math.Max(alignment, size) : alignment;
+    }
 
     /// <summary>Gets the storage size of a type in bytes</summary>
     /// <remarks>Incomplete arrays, functions, and incomplete tags have size zero</remarks>
@@ -885,6 +901,9 @@ public sealed class TargetInfo
         }
     }
 
+    /// <summary>Gets the alignment of an object, which its declaration can make stricter than that of its type</summary>
+    public int AlignOf(TypedSymbol symbol) => Math.Max(AlignOf(symbol.Type), symbol.Alignment);
+
     private int SizeOfTag(TagSymbol symbol)
         => symbol is null || !symbol.IsComplete ? 0 : GetTagLayout(symbol).Size;
 
@@ -928,7 +947,7 @@ public sealed class TargetInfo
             var size = 0;
             foreach (var field in symbol.Fields)
             {
-                alignment = Math.Max(alignment, AlignOf(field.Type));
+                alignment = Math.Max(alignment, AlignOf(field));
                 size = Math.Max(size, MemberStorageSize(field));
                 placements[field] = field.IsBitField
                     ? FieldPlacement.ForBitField(0, 0, Math.Min(field.BitWidth!.Value, MemberStorageBits(field)))
@@ -941,10 +960,10 @@ public sealed class TargetInfo
         var bitCursor = 0;
         foreach (var field in symbol.Fields)
         {
-            alignment = Math.Max(alignment, AlignOf(field.Type));
+            alignment = Math.Max(alignment, AlignOf(field));
             if (!field.IsBitField)
             {
-                var memberAlignment = AlignOf(field.Type);
+                var memberAlignment = AlignOf(field);
                 var byteOffset = AlignTo(BytesFor(bitCursor), memberAlignment);
                 placements[field] = FieldPlacement.ForMember(byteOffset);
                 bitCursor = checked((byteOffset + SizeOf(field.Type)) * 8);

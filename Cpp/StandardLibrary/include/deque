@@ -1,0 +1,514 @@
+#pragma once
+
+#include <__algorithm_base>
+#include <__functional_base>
+#include <__memory_base>
+
+namespace std
+{
+/// <summary>Walks over blocks of elements; the list of blocks ends with an empty entry</summary>
+template<class T, bool IsConst>
+class __deque_iterator
+{
+    template<class U, class A> friend class deque;
+    friend class __deque_iterator<T, true>;
+
+public:
+    using iterator_category = random_access_iterator_tag;
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using pointer = conditional_t<IsConst, const T*, T*>;
+    using reference = conditional_t<IsConst, const T&, T&>;
+
+    static constexpr ptrdiff_t BlockSize = sizeof(T) <= 32 ? 512 / sizeof(T) : 16;
+
+    __deque_iterator() noexcept : _block(nullptr), _current(nullptr) {}
+    __deque_iterator(const __deque_iterator<T, false>& other) noexcept requires IsConst : _block(other._block), _current(other._current) {}
+
+    reference operator*() const noexcept { return *_current; }
+    pointer operator->() const noexcept { return _current; }
+    reference operator[](ptrdiff_t index) const noexcept { return *(*this + index); }
+
+    __deque_iterator& operator++() noexcept
+    {
+        if (++_current == *_block + BlockSize)
+            _current = *++_block;
+        return *this;
+    }
+    __deque_iterator& operator--() noexcept
+    {
+        if (_current == *_block)
+            _current = *--_block + BlockSize;
+        --_current;
+        return *this;
+    }
+    __deque_iterator operator++(int) noexcept
+    {
+        __deque_iterator previous = *this;
+        ++*this;
+        return previous;
+    }
+    __deque_iterator operator--(int) noexcept
+    {
+        __deque_iterator previous = *this;
+        --*this;
+        return previous;
+    }
+
+    __deque_iterator& operator+=(ptrdiff_t count) noexcept
+    {
+        if (count != 0)
+        {
+            const ptrdiff_t offset = _current - *_block + count;
+            const ptrdiff_t blocks = offset >= 0 ? offset / BlockSize : -((BlockSize - 1 - offset) / BlockSize);
+            _block += blocks;
+            _current = *_block + (offset - blocks * BlockSize);
+        }
+
+        return *this;
+    }
+    __deque_iterator& operator-=(ptrdiff_t count) noexcept { return *this += -count; }
+    friend __deque_iterator operator+(__deque_iterator iterator, ptrdiff_t count) noexcept { return iterator += count; }
+    friend __deque_iterator operator+(ptrdiff_t count, __deque_iterator iterator) noexcept { return iterator += count; }
+    friend __deque_iterator operator-(__deque_iterator iterator, ptrdiff_t count) noexcept { return iterator -= count; }
+    friend ptrdiff_t operator-(const __deque_iterator& left, const __deque_iterator& right) noexcept
+    {
+        return left._block == right._block ? left._current - right._current : (left._block - right._block) * BlockSize + (left._current - *left._block) - (right._current - *right._block);
+    }
+    friend bool operator==(const __deque_iterator& left, const __deque_iterator& right) noexcept { return left._current == right._current; }
+    friend strong_ordering operator<=>(const __deque_iterator& left, const __deque_iterator& right) noexcept
+    {
+        return left._block == right._block ? left._current <=> right._current : left._block <=> right._block;
+    }
+
+private:
+    __deque_iterator(T** block, T* current) noexcept : _block(block), _current(current) {}
+
+    T** _block;
+    T* _current;
+};
+
+template<class T, class Allocator = allocator<T>>
+class deque
+{
+    using Memory = allocator_traits<Allocator>;
+    using BlockAllocator = typename Memory::template rebind_alloc<T*>;
+    static constexpr size_t BlockSize = static_cast<size_t>(__deque_iterator<T, false>::BlockSize);
+
+public:
+    using value_type = T;
+    using allocator_type = Allocator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T&;
+    using const_reference = const T&;
+    using pointer = T*;
+    using const_pointer = const T*;
+    using iterator = __deque_iterator<T, false>;
+    using const_iterator = __deque_iterator<T, true>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    deque() noexcept(is_nothrow_default_constructible_v<Allocator>) : deque(Allocator()) {}
+    explicit deque(const Allocator& allocator) noexcept : _blocks(nullptr), _blockCount(0), _start(0), _size(0), _allocator(allocator) {}
+    explicit deque(size_t count, const Allocator& allocator = Allocator()) : deque(allocator) { resize(count); }
+    deque(size_t count, const T& value, const Allocator& allocator = Allocator()) : deque(allocator) { resize(count, value); }
+    template<class It> requires __input_iterator<It>
+    deque(It first, It last, const Allocator& allocator = Allocator()) : deque(allocator) { append(first, last); }
+    deque(initializer_list<T> list, const Allocator& allocator = Allocator()) : deque(list.begin(), list.end(), allocator) {}
+    deque(const deque& other) : deque(other.begin(), other.end(), Memory::select_on_container_copy_construction(other._allocator)) {}
+    deque(const deque& other, const Allocator& allocator) : deque(other.begin(), other.end(), allocator) {}
+    deque(deque&& other) noexcept : deque(other._allocator) { swap_contents(other); }
+    ~deque() { release(); }
+
+    deque& operator=(const deque& other)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (Memory::propagate_on_container_copy_assignment::value)
+        {
+            if (_allocator != other._allocator)
+                release();
+            _allocator = other._allocator;
+        }
+
+        assign(other.begin(), other.end());
+        return *this;
+    }
+
+    deque& operator=(deque&& other) noexcept(Memory::propagate_on_container_move_assignment::value || Memory::is_always_equal::value)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (!Memory::propagate_on_container_move_assignment::value && !Memory::is_always_equal::value)
+        {
+            if (_allocator != other._allocator)
+            {
+                assign(std::make_move_iterator(other.begin()), std::make_move_iterator(other.end()));
+                return *this;
+            }
+        }
+
+        release();
+        if constexpr (Memory::propagate_on_container_move_assignment::value)
+            _allocator = std::move(other._allocator);
+        swap_contents(other);
+        return *this;
+    }
+
+    deque& operator=(initializer_list<T> list)
+    {
+        assign(list.begin(), list.end());
+        return *this;
+    }
+
+    void assign(size_t count, const T& value)
+    {
+        const T copy = value;
+        clear();
+        resize(count, copy);
+    }
+    template<class It> requires __input_iterator<It>
+    void assign(It first, It last)
+    {
+        iterator target = begin();
+        const iterator end = this->end();
+        for (; first != last && target != end; ++first, (void)++target)
+            *target = *first;
+        if (first == last)
+            truncate(static_cast<size_t>(target - begin()));
+        else
+            append(first, last);
+    }
+    void assign(initializer_list<T> list) { assign(list.begin(), list.end()); }
+    allocator_type get_allocator() const noexcept { return _allocator; }
+
+    // Elements
+    iterator begin() noexcept { return at_index<iterator>(0); }
+    const_iterator begin() const noexcept { return at_index<const_iterator>(0); }
+    iterator end() noexcept { return at_index<iterator>(_size); }
+    const_iterator end() const noexcept { return at_index<const_iterator>(_size); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+
+    size_t size() const noexcept { return _size; }
+    size_t max_size() const noexcept { return Memory::max_size(_allocator); }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+    T& operator[](size_t index) { return *get_place(_start + index); }
+    const T& operator[](size_t index) const { return *get_place(_start + index); }
+    T& at(size_t index)
+    {
+        check(index);
+        return (*this)[index];
+    }
+    const T& at(size_t index) const
+    {
+        check(index);
+        return (*this)[index];
+    }
+    T& front() { return (*this)[0]; }
+    const T& front() const { return (*this)[0]; }
+    T& back() { return (*this)[_size - 1]; }
+    const T& back() const { return (*this)[_size - 1]; }
+
+    // Size
+    void resize(size_t count)
+    {
+        truncate(count);
+        while (_size < count)
+            emplace_back();
+    }
+    void resize(size_t count, const T& value)
+    {
+        truncate(count);
+        while (_size < count)
+            emplace_back(value);
+    }
+    void clear() noexcept
+    {
+        truncate(0);
+        _start = 0;
+    }
+    void shrink_to_fit()
+    {
+        deque items(std::make_move_iterator(begin()), std::make_move_iterator(end()), _allocator);
+        swap_contents(items);
+    }
+
+    // Changes
+    template<class... Args>
+    T& emplace_back(Args&&... args)
+    {
+        const size_t index = _start + _size;
+        if (index % BlockSize == 0)
+            return add_back(std::forward<Args>(args)...);
+        T* place = get_place(index);
+        Memory::construct(_allocator, place, std::forward<Args>(args)...);
+        ++_size;
+        return *place;
+    }
+    template<class... Args>
+    T& emplace_front(Args&&... args)
+    {
+        if (_start == 0)
+            make_room_front();
+        const size_t block = (_start - 1) / BlockSize;
+        if (_blocks[block] == nullptr)
+            _blocks[block] = Memory::allocate(_allocator, BlockSize);
+        T* place = get_place(_start - 1);
+        Memory::construct(_allocator, place, std::forward<Args>(args)...);
+        --_start;
+        ++_size;
+        return *place;
+    }
+    void push_back(const T& value) { emplace_back(value); }
+    void push_back(T&& value) { emplace_back(std::move(value)); }
+    void push_front(const T& value) { emplace_front(value); }
+    void push_front(T&& value) { emplace_front(std::move(value)); }
+    void pop_back()
+    {
+        Memory::destroy(_allocator, get_place(_start + _size - 1));
+        --_size;
+    }
+    void pop_front()
+    {
+        Memory::destroy(_allocator, get_place(_start));
+        ++_start;
+        --_size;
+    }
+
+    // The shorter side makes room
+    template<class... Args>
+    iterator emplace(const_iterator position, Args&&... args)
+    {
+        const size_t index = index_of(position);
+        if (index == 0)
+        {
+            emplace_front(std::forward<Args>(args)...);
+            return begin();
+        }
+        if (index == _size)
+        {
+            emplace_back(std::forward<Args>(args)...);
+            return end() - 1;
+        }
+
+        T value(std::forward<Args>(args)...);
+        if (index < _size / 2)
+        {
+            emplace_front(std::move(front()));
+            std::move(begin() + 2, begin() + static_cast<ptrdiff_t>(index) + 1, begin() + 1);
+        }
+        else
+        {
+            emplace_back(std::move(back()));
+            std::move_backward(begin() + static_cast<ptrdiff_t>(index), end() - 2, end() - 1);
+        }
+
+        iterator target = begin() + static_cast<ptrdiff_t>(index);
+        *target = std::move(value);
+        return target;
+    }
+    iterator insert(const_iterator position, const T& value) { return emplace(position, value); }
+    iterator insert(const_iterator position, T&& value) { return emplace(position, std::move(value)); }
+    iterator insert(const_iterator position, size_t count, const T& value)
+    {
+        const size_t index = index_of(position), size = _size;
+        const T copy = value;
+        resize(size + count, copy);
+        return rotate_end(index, size);
+    }
+    template<class It> requires __input_iterator<It>
+    iterator insert(const_iterator position, It first, It last)
+    {
+        const size_t index = index_of(position), size = _size;
+        append(first, last);
+        return rotate_end(index, size);
+    }
+    iterator insert(const_iterator position, initializer_list<T> list) { return insert(position, list.begin(), list.end()); }
+
+    iterator erase(const_iterator position) { return erase(position, position + 1); }
+    iterator erase(const_iterator first, const_iterator last)
+    {
+        const size_t index = index_of(first);
+        const size_t count = static_cast<size_t>(last - first);
+        iterator start = begin() + static_cast<ptrdiff_t>(index);
+        if (count == 0)
+            return start;
+        if (index < (_size - count) / 2)
+        {
+            std::move_backward(begin(), start, start + static_cast<ptrdiff_t>(count));
+            for (size_t i = 0; i < count; ++i)
+                pop_front();
+        }
+        else
+        {
+            std::move(start + static_cast<ptrdiff_t>(count), end(), start);
+            truncate(_size - count);
+        }
+
+        return begin() + static_cast<ptrdiff_t>(index);
+    }
+
+    void swap(deque& other) noexcept
+    {
+        swap_contents(other);
+        if constexpr (Memory::propagate_on_container_swap::value)
+            std::swap(_allocator, other._allocator);
+    }
+
+private:
+    T* get_place(size_t index) const noexcept { return _blocks[index / BlockSize] + index % BlockSize; }
+    size_t index_of(const_iterator position) const noexcept { return static_cast<size_t>(position - begin()); }
+
+    template<class It>
+    It at_index(size_t index) const noexcept
+    {
+        if (_blocks == nullptr)
+            return It();
+        index += _start;
+        T** block = _blocks + index / BlockSize;
+        return iterator(block, *block + index % BlockSize);
+    }
+
+    void check(size_t index) const
+    {
+        if (index >= _size)
+            __throw_out_of_range("deque::at");
+    }
+
+    void swap_contents(deque& other) noexcept
+    {
+        std::swap(_blocks, other._blocks);
+        std::swap(_blockCount, other._blockCount);
+        std::swap(_start, other._start);
+        std::swap(_size, other._size);
+    }
+
+    void truncate(size_t size) noexcept
+    {
+        while (_size > size)
+            pop_back();
+    }
+
+    void release() noexcept
+    {
+        clear();
+        if (_blocks == nullptr)
+            return;
+        for (size_t i = 0; i < _blockCount; ++i)
+        {
+            if (_blocks[i] != nullptr)
+                Memory::deallocate(_allocator, _blocks[i], BlockSize);
+        }
+
+        BlockAllocator allocator(_allocator);
+        allocator_traits<BlockAllocator>::deallocate(allocator, _blocks, _blockCount + 1);
+        _blocks = nullptr;
+        _blockCount = 0;
+    }
+
+    // Starts the next block
+    template<class... Args>
+    T& add_back(Args&&... args)
+    {
+        if ((_start + _size) / BlockSize == _blockCount)
+            make_room_back();
+        T*& block = _blocks[(_start + _size) / BlockSize];
+        if (block == nullptr)
+            block = Memory::allocate(_allocator, BlockSize);
+        Memory::construct(_allocator, block, std::forward<Args>(args)...);
+        ++_size;
+        return *block;
+    }
+
+    // Unused blocks change sides when there are many, so that a queue gets by with the blocks it has
+    void make_room_back()
+    {
+        const size_t unused = _start / BlockSize;
+        if (unused > _blockCount / 2)
+        {
+            std::rotate(_blocks, _blocks + unused, _blocks + _blockCount);
+            _start -= unused * BlockSize;
+        }
+        else
+        {
+            grow(0);
+        }
+    }
+    void make_room_front()
+    {
+        const size_t unused = _blockCount - (_size + BlockSize - 1) / BlockSize;
+        if (unused > _blockCount / 2)
+        {
+            std::rotate(_blocks, _blocks + (_blockCount - unused), _blocks + _blockCount);
+            _start = unused * BlockSize;
+        }
+        else
+        {
+            grow(_blockCount + 1);
+        }
+    }
+
+    void grow(size_t front)
+    {
+        const size_t count = 2 * _blockCount + 2;
+        BlockAllocator allocator(_allocator);
+        T** blocks = allocator_traits<BlockAllocator>::allocate(allocator, count + 1);
+        std::fill_n(blocks, count + 1, nullptr);
+        if (_blocks != nullptr)
+        {
+            std::copy_n(_blocks, _blockCount, blocks + front);
+            allocator_traits<BlockAllocator>::deallocate(allocator, _blocks, _blockCount + 1);
+        }
+
+        _blocks = blocks;
+        _blockCount = count;
+        _start += front * BlockSize;
+    }
+
+    template<class It>
+    void append(It first, It last)
+    {
+        for (; first != last; ++first)
+            emplace_back(*first);
+    }
+
+    // Brings what was added at the end to its place
+    iterator rotate_end(size_t index, size_t size)
+    {
+        iterator target = begin() + static_cast<ptrdiff_t>(index);
+        std::rotate(target, begin() + static_cast<ptrdiff_t>(size), end());
+        return target;
+    }
+
+    T** _blocks;
+    size_t _blockCount;
+    size_t _start;
+    size_t _size;
+    [[no_unique_address]] Allocator _allocator;
+};
+
+template<class It, class A = allocator<__value_of<It>>> deque(It, It, A = A()) -> deque<__value_of<It>, A>;
+
+template<class T, class A> bool operator==(const deque<T, A>& left, const deque<T, A>& right) { return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin()); }
+template<class T, class A> __synth_three_way_result<T> operator<=>(const deque<T, A>& left, const deque<T, A>& right)
+{
+    return std::lexicographical_compare_three_way(left.begin(), left.end(), right.begin(), right.end(), __synth_three_way());
+}
+template<class T, class A> void swap(deque<T, A>& left, deque<T, A>& right) noexcept { left.swap(right); }
+template<class T, class A, class Predicate> size_t erase_if(deque<T, A>& items, Predicate predicate)
+{
+    const size_t size = items.size();
+    items.erase(std::__remove_if(items.begin(), items.end(), predicate), items.end());
+    return size - items.size();
+}
+template<class T, class A, class U> size_t erase(deque<T, A>& items, const U& value)
+{
+    return std::erase_if(items, [&](const auto& item) { return item == value; });
+}
+}

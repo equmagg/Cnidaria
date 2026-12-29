@@ -1,0 +1,56 @@
+#pragma once
+
+#include <stdlib.h>
+
+extern "C"
+{
+double fabs(double value);
+float fabsf(float value);
+long double fabsl(long double value);
+}
+
+namespace std
+{
+using ::size_t;
+using ::div_t;
+using ::ldiv_t;
+using ::lldiv_t;
+using ::abs;
+using ::div;
+using ::malloc;
+using ::free;
+using ::realloc;
+using ::calloc;
+using ::aligned_alloc;
+using ::atoi;
+using ::atol;
+using ::atoll;
+using ::atof;
+using ::strtol;
+using ::strtoll;
+using ::strtoul;
+using ::strtoull;
+using ::strtod;
+using ::strtof;
+using ::labs;
+using ::llabs;
+using ::ldiv;
+using ::lldiv;
+using ::rand;
+using ::srand;
+using ::qsort;
+using ::bsearch;
+using ::getenv;
+using ::exit;
+using ::_Exit;
+using ::abort;
+using ::atexit;
+
+inline long abs(long value) noexcept { return value < 0 ? -value : value; }
+inline long long abs(long long value) noexcept { return value < 0 ? -value : value; }
+inline double abs(double value) noexcept { return ::fabs(value); }
+inline float abs(float value) noexcept { return ::fabsf(value); }
+inline long double abs(long double value) noexcept { return ::fabsl(value); }
+inline ldiv_t div(long numerator, long denominator) noexcept { return ::ldiv(numerator, denominator); }
+inline lldiv_t div(long long numerator, long long denominator) noexcept { return ::lldiv(numerator, denominator); }
+}

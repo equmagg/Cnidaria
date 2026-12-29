@@ -1,0 +1,319 @@
+#pragma once
+
+#include <iterator>
+#include <string.h>
+
+namespace std
+{
+template<class T> [[nodiscard]] constexpr const T& min(const T& left, const T& right) { return right < left ? right : left; }
+template<class T, class Less> [[nodiscard]] constexpr const T& min(const T& left, const T& right, Less less) { return less(right, left) ? right : left; }
+template<class T> [[nodiscard]] constexpr const T& max(const T& left, const T& right) { return left < right ? right : left; }
+template<class T, class Less> [[nodiscard]] constexpr const T& max(const T& left, const T& right, Less less) { return less(left, right) ? right : left; }
+
+/// <summary>Tests for ranges whose elements can be copied all at once</summary>
+template<class It, class Out> constexpr bool __copies_bytes = false;
+template<class It, class Out> requires (__is_contiguous<It> && __is_contiguous<Out>)
+constexpr bool __copies_bytes<It, Out> = is_same_v<__value_of<It>, __value_of<Out>> && is_trivially_copyable_v<__value_of<It>> && is_assignable_v<iter_reference_t<Out>, iter_reference_t<It>>;
+template<class It, class Out> constexpr bool __copies_bytes<move_iterator<It>, Out> = __copies_bytes<It, Out>;
+
+template<class T> constexpr T __strip_move(T iterator) { return iterator; }
+template<class T> constexpr T __strip_move(move_iterator<T> iterator) { return iterator.base(); }
+
+template<class It, class Out>
+constexpr Out copy(It first, It last, Out target)
+{
+    if constexpr (__copies_bytes<It, Out>)
+    {
+        if (!is_constant_evaluated())
+        {
+            const ptrdiff_t count = last - first;
+            if (count > 0)
+                memmove(std::to_address(target), std::to_address(std::__strip_move(first)), static_cast<size_t>(count) * sizeof(__value_of<It>));
+            return target + count;
+        }
+    }
+
+    for (; first != last; ++first, (void)++target)
+        *target = *first;
+    return target;
+}
+
+template<class It, class Size, class Out>
+constexpr Out copy_n(It first, Size count, Out target)
+{
+    if constexpr (__is_random_access<It>)
+    {
+        return count > 0 ? std::copy(first, first + count, target) : target;
+    }
+    else
+    {
+        for (; count > 0; --count, (void)++target)
+        {
+            *target = *first;
+            if (count > 1)
+                ++first;
+        }
+
+        return target;
+    }
+}
+
+template<class It, class Out>
+constexpr Out copy_backward(It first, It last, Out target)
+{
+    if constexpr (__copies_bytes<It, Out>)
+    {
+        if (!is_constant_evaluated())
+        {
+            const ptrdiff_t count = last - first;
+            if (count > 0)
+                memmove(std::to_address(target) - count, std::to_address(std::__strip_move(first)), static_cast<size_t>(count) * sizeof(__value_of<It>));
+            return target - count;
+        }
+    }
+
+    while (first != last)
+        *--target = *--last;
+    return target;
+}
+
+template<class It, class Out> constexpr Out move(It first, It last, Out target) { return std::copy(std::make_move_iterator(first), std::make_move_iterator(last), target); }
+template<class It, class Out> constexpr Out move_backward(It first, It last, Out target) { return std::copy_backward(std::make_move_iterator(first), std::make_move_iterator(last), target); }
+
+template<class It, class T>
+constexpr void fill(It first, It last, const T& value)
+{
+    if constexpr (__is_contiguous<It>)
+    {
+        if constexpr (sizeof(__value_of<It>) == 1 && is_integral_v<__value_of<It>> && is_integral_v<T>)
+        {
+            if (!is_constant_evaluated())
+            {
+                if (first != last)
+                    memset(std::to_address(first), static_cast<unsigned char>(static_cast<__value_of<It>>(value)), static_cast<size_t>(last - first));
+                return;
+            }
+        }
+    }
+
+    for (; first != last; ++first)
+        *first = value;
+}
+
+template<class It, class Size, class T>
+constexpr It fill_n(It first, Size count, const T& value)
+{
+    if constexpr (__is_random_access<It>)
+    {
+        if (count <= 0)
+            return first;
+        std::fill(first, first + count, value);
+        return first + count;
+    }
+    else
+    {
+        for (; count > 0; --count, (void)++first)
+            *first = value;
+        return first;
+    }
+}
+
+template<class It, class Other>
+constexpr void iter_swap(It left, Other right)
+{
+    using std::swap;
+    swap(*left, *right);
+}
+
+template<class It, class Other>
+constexpr Other swap_ranges(It first, It last, Other other)
+{
+    for (; first != last; ++first, (void)++other)
+        std::iter_swap(first, other);
+    return other;
+}
+
+template<class It, class Other, class Equal>
+constexpr bool equal(It first, It last, Other other, Equal equal)
+{
+    for (; first != last; ++first, (void)++other)
+    {
+        if (!equal(*first, *other))
+            return false;
+    }
+
+    return true;
+}
+
+template<class It, class Other>
+constexpr bool equal(It first, It last, Other other)
+{
+    if constexpr (__is_contiguous<It> && __is_contiguous<Other>)
+    {
+        if constexpr (is_same_v<__value_of<It>, __value_of<Other>> && (is_integral_v<__value_of<It>> || is_enum_v<__value_of<It>> || is_pointer_v<__value_of<It>>))
+        {
+            if (!is_constant_evaluated())
+                return first == last || memcmp(std::to_address(first), std::to_address(other), static_cast<size_t>(last - first) * sizeof(__value_of<It>)) == 0;
+        }
+    }
+
+    for (; first != last; ++first, (void)++other)
+    {
+        if (!(*first == *other))
+            return false;
+    }
+
+    return true;
+}
+
+template<class It, class Other, class Equal>
+constexpr bool equal(It first, It last, Other other, Other other_last, Equal equal)
+{
+    if constexpr (__is_random_access<It> && __is_random_access<Other>)
+    {
+        return last - first == other_last - other && std::equal(first, last, other, equal);
+    }
+    else
+    {
+        for (; first != last && other != other_last; ++first, (void)++other)
+        {
+            if (!equal(*first, *other))
+                return false;
+        }
+
+        return first == last && other == other_last;
+    }
+}
+
+template<class It, class Other>
+constexpr bool equal(It first, It last, Other other, Other other_last)
+{
+    if constexpr (__is_random_access<It> && __is_random_access<Other>)
+        return last - first == other_last - other && std::equal(first, last, other);
+    else
+        return std::equal(first, last, other, other_last, [](const auto& left, const auto& right) { return left == right; });
+}
+
+template<class It, class Other, class Less>
+constexpr bool lexicographical_compare(It first, It last, Other other, Other other_last, Less less)
+{
+    for (; first != last && other != other_last; ++first, (void)++other)
+    {
+        if (less(*first, *other))
+            return true;
+        if (less(*other, *first))
+            return false;
+    }
+
+    return first == last && other != other_last;
+}
+
+template<class It, class Other>
+constexpr bool lexicographical_compare(It first, It last, Other other, Other other_last)
+{
+    return std::lexicographical_compare(first, last, other, other_last, [](const auto& left, const auto& right) { return left < right; });
+}
+
+template<class It, class Other, class Compare>
+constexpr auto lexicographical_compare_three_way(It first, It last, Other other, Other other_last, Compare compare) -> decltype(compare(*first, *other))
+{
+    for (; first != last && other != other_last; ++first, (void)++other)
+    {
+        if (auto order = compare(*first, *other); order != 0)
+            return order;
+    }
+
+    return first != last ? strong_ordering::greater : other != other_last ? strong_ordering::less : strong_ordering::equal;
+}
+
+template<class It, class Other>
+constexpr auto lexicographical_compare_three_way(It first, It last, Other other, Other other_last)
+{
+    return std::lexicographical_compare_three_way(first, last, other, other_last, compare_three_way());
+}
+
+template<class It, class T>
+constexpr It find(It first, It last, const T& value)
+{
+    while (first != last && !(*first == value))
+        ++first;
+    return first;
+}
+
+template<class It, class Predicate>
+constexpr It find_if(It first, It last, Predicate predicate)
+{
+    while (first != last && !predicate(*first))
+        ++first;
+    return first;
+}
+
+template<class It, class Predicate>
+constexpr It __remove_if(It first, It last, Predicate predicate)
+{
+    first = std::find_if(first, last, predicate);
+    if (first == last)
+        return first;
+
+    It target = first;
+    for (++first; first != last; ++first)
+    {
+        if (!predicate(*first))
+        {
+            *target = std::move(*first);
+            ++target;
+        }
+    }
+
+    return target;
+}
+
+template<class It>
+constexpr void reverse(It first, It last)
+{
+    if constexpr (__is_random_access<It>)
+    {
+        if (first == last)
+            return;
+        for (--last; first < last; ++first, (void)--last)
+            std::iter_swap(first, last);
+    }
+    else
+    {
+        for (; first != last && first != --last; ++first)
+            std::iter_swap(first, last);
+    }
+}
+
+template<class It>
+constexpr It rotate(It first, It middle, It last)
+{
+    if (first == middle)
+        return last;
+    if (middle == last)
+        return first;
+
+    if constexpr (__is_bidirectional<It>)
+    {
+        It result = std::next(first, std::distance(middle, last));
+        std::reverse(first, middle);
+        std::reverse(middle, last);
+        std::reverse(first, last);
+        return result;
+    }
+    else
+    {
+        It write = first;
+        It next = first;
+        for (It read = middle; read != last; ++write, (void)++read)
+        {
+            if (write == next)
+                next = read;
+            std::iter_swap(write, read);
+        }
+
+        std::rotate(write, next, last);
+        return write;
+    }
+}
+}

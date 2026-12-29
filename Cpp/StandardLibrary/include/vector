@@ -1,0 +1,723 @@
+#pragma once
+
+#include <__algorithm_base>
+#include <__functional_base>
+#include <__memory_base>
+
+namespace std
+{
+template<class T, class Allocator = allocator<T>>
+class vector
+{
+    using Memory = allocator_traits<Allocator>;
+
+public:
+    using value_type = T;
+    using allocator_type = Allocator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T&;
+    using const_reference = const T&;
+    using pointer = T*;
+    using const_pointer = const T*;
+    using iterator = __pointer_iterator<T, vector>;
+    using const_iterator = __pointer_iterator<const T, vector>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    vector() noexcept(is_nothrow_default_constructible_v<Allocator>) : _first(nullptr), _last(nullptr), _limit(nullptr), _allocator() {}
+    explicit vector(const Allocator& allocator) noexcept : _first(nullptr), _last(nullptr), _limit(nullptr), _allocator(allocator) {}
+    explicit vector(size_t count, const Allocator& allocator = Allocator()) : vector(allocator) { resize(count); }
+    vector(size_t count, const T& value, const Allocator& allocator = Allocator()) : vector(allocator)
+    {
+        allocate(count);
+        fill_end(count, value);
+    }
+    template<class It> requires __input_iterator<It>
+    vector(It first, It last, const Allocator& allocator = Allocator()) : vector(allocator) { append(first, last); }
+    vector(initializer_list<T> list, const Allocator& allocator = Allocator()) : vector(list.begin(), list.end(), allocator) {}
+    vector(const vector& other) : vector(other._first, other._last, Memory::select_on_container_copy_construction(other._allocator)) {}
+    vector(const vector& other, const Allocator& allocator) : vector(other._first, other._last, allocator) {}
+    vector(vector&& other) noexcept
+        : _first(std::exchange(other._first, nullptr)),
+          _last(std::exchange(other._last, nullptr)),
+          _limit(std::exchange(other._limit, nullptr)),
+          _allocator(std::move(other._allocator)) {}
+    ~vector() { release(); }
+
+    vector& operator=(const vector& other)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (Memory::propagate_on_container_copy_assignment::value)
+        {
+            if (_allocator != other._allocator)
+            {
+                release();
+                _first = _last = _limit = nullptr;
+            }
+
+            _allocator = other._allocator;
+        }
+
+        assign(other._first, other._last);
+        return *this;
+    }
+
+    vector& operator=(vector&& other) noexcept(Memory::propagate_on_container_move_assignment::value || Memory::is_always_equal::value)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (!Memory::propagate_on_container_move_assignment::value && !Memory::is_always_equal::value)
+        {
+            if (_allocator != other._allocator)
+            {
+                assign(std::make_move_iterator(other._first), std::make_move_iterator(other._last));
+                return *this;
+            }
+        }
+
+        release();
+        if constexpr (Memory::propagate_on_container_move_assignment::value)
+            _allocator = std::move(other._allocator);
+        _first = std::exchange(other._first, nullptr);
+        _last = std::exchange(other._last, nullptr);
+        _limit = std::exchange(other._limit, nullptr);
+        return *this;
+    }
+
+    vector& operator=(initializer_list<T> list)
+    {
+        assign(list.begin(), list.end());
+        return *this;
+    }
+
+    void assign(size_t count, const T& value)
+    {
+        const T copy = value;
+        clear();
+        reserve(count);
+        fill_end(count, copy);
+    }
+
+    template<class It> requires __input_iterator<It>
+    void assign(It first, It last)
+    {
+        if constexpr (__is_random_access<It>)
+        {
+            const size_t count = static_cast<size_t>(last - first);
+            if (count <= size())
+            {
+                truncate(std::copy(first, last, _first));
+                return;
+            }
+
+            if (count <= capacity())
+            {
+                It middle = first + static_cast<ptrdiff_t>(size());
+                std::copy(first, middle, _first);
+                _last = std::__construct_copies(_allocator, middle, last, _last);
+                return;
+            }
+        }
+
+        clear();
+        append(first, last);
+    }
+    void assign(initializer_list<T> list) { assign(list.begin(), list.end()); }
+
+    allocator_type get_allocator() const noexcept { return _allocator; }
+
+    // Elements
+    iterator begin() noexcept { return iterator(_first); }
+    const_iterator begin() const noexcept { return const_iterator(_first); }
+    iterator end() noexcept { return iterator(_last); }
+    const_iterator end() const noexcept { return const_iterator(_last); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+    const_reverse_iterator crend() const noexcept { return rend(); }
+
+    size_t size() const noexcept { return static_cast<size_t>(_last - _first); }
+    size_t capacity() const noexcept { return static_cast<size_t>(_limit - _first); }
+    size_t max_size() const noexcept { return Memory::max_size(_allocator); }
+    [[nodiscard]] bool empty() const noexcept { return _first == _last; }
+    T* data() noexcept { return _first; }
+    const T* data() const noexcept { return _first; }
+    T& operator[](size_t index) { return _first[index]; }
+    const T& operator[](size_t index) const { return _first[index]; }
+    T& at(size_t index)
+    {
+        check(index);
+        return _first[index];
+    }
+    const T& at(size_t index) const
+    {
+        check(index);
+        return _first[index];
+    }
+    T& front() { return *_first; }
+    const T& front() const { return *_first; }
+    T& back() { return _last[-1]; }
+    const T& back() const { return _last[-1]; }
+
+    // Size
+    void reserve(size_t capacity)
+    {
+        if (capacity > this->capacity())
+            reallocate(capacity);
+    }
+
+    void shrink_to_fit()
+    {
+        if (_last != _limit)
+            reallocate(size());
+    }
+
+    void resize(size_t count)
+    {
+        if (count <= size())
+        {
+            truncate(_first + count);
+            return;
+        }
+
+        make_room(count - size());
+        for (T* end = _first + count; _last != end; ++_last)
+            Memory::construct(_allocator, _last);
+    }
+
+    void resize(size_t count, const T& value)
+    {
+        if (count <= size())
+        {
+            truncate(_first + count);
+            return;
+        }
+
+        const T copy = value;
+        make_room(count - size());
+        fill_end(count - size(), copy);
+    }
+
+    void clear() noexcept { truncate(_first); }
+
+    // Changes
+    template<class... Args>
+    T& emplace_back(Args&&... args)
+    {
+        if (_last == _limit)
+            return grow(std::forward<Args>(args)...);
+        Memory::construct(_allocator, _last, std::forward<Args>(args)...);
+        return *_last++;
+    }
+    void push_back(const T& value) { emplace_back(value); }
+    void push_back(T&& value) { emplace_back(std::move(value)); }
+    void pop_back() { truncate(_last - 1); }
+
+    template<class... Args>
+    iterator emplace(const_iterator position, Args&&... args)
+    {
+        const size_t index = index_of(position);
+        if (position.base() == _last)
+        {
+            emplace_back(std::forward<Args>(args)...);
+            return begin() + index;
+        }
+
+        // The arguments can refer to elements that move
+        T value(std::forward<Args>(args)...);
+        insert_items(index, 1, std::make_move_iterator(&value));
+        return begin() + index;
+    }
+    iterator insert(const_iterator position, const T& value) { return emplace(position, value); }
+    iterator insert(const_iterator position, T&& value) { return emplace(position, std::move(value)); }
+    iterator insert(const_iterator position, size_t count, const T& value)
+    {
+        const size_t index = index_of(position);
+        if (count != 0)
+        {
+            const T copy = value;
+            make_room(count);
+            T* start = _first + index;
+            const size_t behind = size() - index;
+            if (behind <= count)
+                fill_end(count - behind, copy);
+            shift(start, behind, count);
+            std::fill_n(start, std::min(behind, count), copy);
+        }
+
+        return begin() + index;
+    }
+
+    template<class It> requires __input_iterator<It>
+    iterator insert(const_iterator position, It first, It last)
+    {
+        const size_t index = index_of(position);
+        if constexpr (__is_forward<It>)
+        {
+            const size_t count = static_cast<size_t>(std::distance(first, last));
+            if (count != 0)
+                insert_items(index, count, first);
+            return begin() + index;
+        }
+        else
+        {
+            vector items(first, last, _allocator);
+            return insert(position, std::make_move_iterator(items._first), std::make_move_iterator(items._last));
+        }
+    }
+    iterator insert(const_iterator position, initializer_list<T> list) { return insert(position, list.begin(), list.end()); }
+
+    iterator erase(const_iterator position) { return erase(position, position + 1); }
+    iterator erase(const_iterator first, const_iterator last)
+    {
+        T* target = _first + index_of(first);
+        if (first != last)
+            truncate(std::move(_first + index_of(last), _last, target));
+        return iterator(target);
+    }
+
+    void swap(vector& other) noexcept
+    {
+        std::swap(_first, other._first);
+        std::swap(_last, other._last);
+        std::swap(_limit, other._limit);
+        if constexpr (Memory::propagate_on_container_swap::value)
+            std::swap(_allocator, other._allocator);
+    }
+
+private:
+    size_t index_of(const_iterator position) const noexcept { return static_cast<size_t>(position.base() - _first); }
+
+    void check(size_t index) const
+    {
+        if (index >= size())
+            __throw_out_of_range("vector::at");
+    }
+
+    void truncate(T* last) noexcept
+    {
+        std::__destroy_range(_allocator, last, _last);
+        _last = last;
+    }
+
+    void release() noexcept
+    {
+        if (_first != nullptr)
+        {
+            std::__destroy_range(_allocator, _first, _last);
+            Memory::deallocate(_allocator, _first, capacity());
+        }
+    }
+
+    // Takes the first memory of an empty vector
+    void allocate(size_t capacity)
+    {
+        if (capacity == 0)
+            return;
+        if (capacity > max_size())
+            __throw_length_error("vector");
+        _first = _last = Memory::allocate(_allocator, capacity);
+        _limit = _first + capacity;
+    }
+
+    void fill_end(size_t count, const T& value)
+    {
+        for (; count != 0; --count, ++_last)
+            Memory::construct(_allocator, _last, value);
+    }
+
+    void adopt(T* first, T* last, size_t capacity) noexcept
+    {
+        if (_first != nullptr)
+            Memory::deallocate(_allocator, _first, this->capacity());
+        _first = first;
+        _last = last;
+        _limit = first + capacity;
+    }
+
+    void reallocate(size_t capacity)
+    {
+        if (capacity > max_size())
+            __throw_length_error("vector");
+        T* target = capacity == 0 ? nullptr : Memory::allocate(_allocator, capacity);
+        const size_t count = size();
+        try
+        {
+            std::__relocate(_allocator, _first, _last, target);
+        }
+        catch (...)
+        {
+            Memory::deallocate(_allocator, target, capacity);
+            throw;
+        }
+
+        adopt(target, target + count, capacity);
+    }
+
+    size_t get_growth(size_t count) const
+    {
+        const size_t current = capacity();
+        if (count > max_size() - size())
+            __throw_length_error("vector");
+        return std::max(size() + count, current > max_size() / 2 ? max_size() : 2 * current);
+    }
+
+    void make_room(size_t count)
+    {
+        if (count > static_cast<size_t>(_limit - _last))
+            reallocate(get_growth(count));
+    }
+
+    // The new element comes first, since it can be made from one of the old
+    template<class... Args>
+    T& grow(Args&&... args)
+    {
+        const size_t count = size();
+        const size_t capacity = get_growth(1);
+        T* target = Memory::allocate(_allocator, capacity);
+        T* added = target + count;
+        try
+        {
+            Memory::construct(_allocator, added, std::forward<Args>(args)...);
+            ++added;
+            std::__relocate(_allocator, _first, _last, target);
+        }
+        catch (...)
+        {
+            std::__destroy_range(_allocator, target + count, added);
+            Memory::deallocate(_allocator, target, capacity);
+            throw;
+        }
+
+        adopt(target, target + count + 1, capacity);
+        return target[count];
+    }
+
+    // Moves elements back by a distance. Those that reach over the end of the others start there, so that every place up to the last holds an object
+    void shift(T* start, size_t behind, size_t distance)
+    {
+        T* last = start + behind;
+        T* middle = behind > distance ? last - distance : start;
+        _last = std::__construct_copies(_allocator, std::make_move_iterator(middle), std::make_move_iterator(last), _last);
+        std::move_backward(start, middle, last);
+    }
+
+    template<class It>
+    void insert_items(size_t index, size_t count, It source)
+    {
+        make_room(count);
+        T* start = _first + index;
+        const size_t behind = size() - index;
+        It middle = std::next(source, static_cast<ptrdiff_t>(std::min(behind, count)));
+        if (behind <= count)
+            _last = std::__construct_copies(_allocator, middle, std::next(middle, static_cast<ptrdiff_t>(count - behind)), _last);
+        shift(start, behind, count);
+        std::copy(source, middle, start);
+    }
+
+    template<class It>
+    void append(It first, It last)
+    {
+        if constexpr (__is_forward<It>)
+        {
+            make_room(static_cast<size_t>(std::distance(first, last)));
+            _last = std::__construct_copies(_allocator, first, last, _last);
+        }
+        else
+        {
+            for (; first != last; ++first)
+                emplace_back(*first);
+        }
+    }
+
+    T* _first;
+    T* _last;
+    T* _limit;
+    [[no_unique_address]] Allocator _allocator;
+};
+
+/// <summary>Keeps one bit for each value</summary>
+template<class Allocator>
+class vector<bool, Allocator>
+{
+    using Word = unsigned long;
+    static constexpr size_t WordBits = sizeof(Word) * 8;
+    using Words = vector<Word, typename allocator_traits<Allocator>::template rebind_alloc<Word>>;
+
+public:
+    class reference
+    {
+        friend class vector;
+
+    public:
+        reference(const reference&) = default;
+        operator bool() const noexcept { return (*_word & _mask) != 0; }
+        bool operator~() const noexcept { return !*this; }
+        const reference& operator=(bool value) const noexcept
+        {
+            *_word = value ? *_word | _mask : *_word & ~_mask;
+            return *this;
+        }
+        const reference& operator=(const reference& other) const noexcept { return *this = static_cast<bool>(other); }
+        reference& operator=(const reference& other) noexcept
+        {
+            const_cast<const reference&>(*this) = static_cast<bool>(other);
+            return *this;
+        }
+        void flip() noexcept { *_word ^= _mask; }
+
+        friend void swap(reference left, reference right) noexcept
+        {
+            const bool value = left;
+            left = static_cast<bool>(right);
+            right = value;
+        }
+        friend void swap(reference left, bool& right) noexcept
+        {
+            const bool value = left;
+            left = right;
+            right = value;
+        }
+
+    private:
+        reference(Word* word, Word mask) noexcept : _word(word), _mask(mask) {}
+
+        Word* _word;
+        Word _mask;
+    };
+
+private:
+    template<bool IsConst>
+    class Iterator
+    {
+        friend class vector;
+        friend class Iterator<true>;
+        using Pointer = conditional_t<IsConst, const Word*, Word*>;
+
+    public:
+        using iterator_category = random_access_iterator_tag;
+        using value_type = bool;
+        using difference_type = ptrdiff_t;
+        using pointer = void;
+        using reference = conditional_t<IsConst, bool, typename vector::reference>;
+
+        Iterator() noexcept : _words(nullptr), _index(0) {}
+        Iterator(const Iterator<false>& other) noexcept requires IsConst : _words(other._words), _index(other._index) {}
+
+        reference operator*() const noexcept
+        {
+            const size_t index = static_cast<size_t>(_index);
+            if constexpr (IsConst)
+                return (_words[index / WordBits] >> index % WordBits & 1) != 0;
+            else
+                return typename vector::reference(_words + index / WordBits, Word(1) << index % WordBits);
+        }
+        reference operator[](ptrdiff_t index) const noexcept { return *(*this + index); }
+        Iterator& operator++() noexcept { ++_index; return *this; }
+        Iterator& operator--() noexcept { --_index; return *this; }
+        Iterator operator++(int) noexcept { return Iterator(_words, _index++); }
+        Iterator operator--(int) noexcept { return Iterator(_words, _index--); }
+        Iterator& operator+=(ptrdiff_t count) noexcept { _index += count; return *this; }
+        Iterator& operator-=(ptrdiff_t count) noexcept { _index -= count; return *this; }
+        friend Iterator operator+(Iterator iterator, ptrdiff_t count) noexcept { return iterator += count; }
+        friend Iterator operator+(ptrdiff_t count, Iterator iterator) noexcept { return iterator += count; }
+        friend Iterator operator-(Iterator iterator, ptrdiff_t count) noexcept { return iterator -= count; }
+        friend ptrdiff_t operator-(const Iterator& left, const Iterator& right) noexcept { return left._index - right._index; }
+        friend bool operator==(const Iterator& left, const Iterator& right) noexcept { return left._index == right._index; }
+        friend strong_ordering operator<=>(const Iterator& left, const Iterator& right) noexcept { return left._index <=> right._index; }
+
+    private:
+        Iterator(Pointer words, ptrdiff_t index) noexcept : _words(words), _index(index) {}
+
+        Pointer _words;
+        ptrdiff_t _index;
+    };
+
+public:
+    using value_type = bool;
+    using allocator_type = Allocator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using const_reference = bool;
+    using pointer = void;
+    using const_pointer = void;
+    using iterator = Iterator<false>;
+    using const_iterator = Iterator<true>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    vector() noexcept : _size(0) {}
+    explicit vector(const Allocator& allocator) noexcept : _words(allocator), _size(0) {}
+    explicit vector(size_t count, bool value = false, const Allocator& allocator = Allocator()) : _words(count_words(count), value ? ~Word(0) : Word(0), allocator), _size(count) {}
+    template<class It> requires __input_iterator<It>
+    vector(It first, It last, const Allocator& allocator = Allocator()) : vector(allocator) { insert(end(), first, last); }
+    vector(initializer_list<bool> list, const Allocator& allocator = Allocator()) : vector(list.begin(), list.end(), allocator) {}
+    vector(const vector&) = default;
+    vector(vector&& other) noexcept : _words(std::move(other._words)), _size(std::exchange(other._size, 0)) {}
+
+    vector& operator=(const vector&) = default;
+    vector& operator=(vector&& other) noexcept
+    {
+        _words = std::move(other._words);
+        _size = std::exchange(other._size, 0);
+        return *this;
+    }
+    vector& operator=(initializer_list<bool> list) { return *this = vector(list, get_allocator()); }
+    void assign(size_t count, bool value) { *this = vector(count, value, get_allocator()); }
+    template<class It> requires __input_iterator<It>
+    void assign(It first, It last) { *this = vector(first, last, get_allocator()); }
+    void assign(initializer_list<bool> list) { *this = list; }
+    allocator_type get_allocator() const noexcept { return allocator_type(_words.get_allocator()); }
+
+    iterator begin() noexcept { return iterator(_words.data(), 0); }
+    const_iterator begin() const noexcept { return const_iterator(_words.data(), 0); }
+    iterator end() noexcept { return iterator(_words.data(), static_cast<ptrdiff_t>(_size)); }
+    const_iterator end() const noexcept { return const_iterator(_words.data(), static_cast<ptrdiff_t>(_size)); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+
+    size_t size() const noexcept { return _size; }
+    size_t capacity() const noexcept { return _words.capacity() * WordBits; }
+    size_t max_size() const noexcept { return static_cast<size_t>(-1) / 2; }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+    reference operator[](size_t index) { return begin()[static_cast<ptrdiff_t>(index)]; }
+    bool operator[](size_t index) const { return begin()[static_cast<ptrdiff_t>(index)]; }
+    reference at(size_t index)
+    {
+        check(index);
+        return (*this)[index];
+    }
+    bool at(size_t index) const
+    {
+        check(index);
+        return (*this)[index];
+    }
+    reference front() { return *begin(); }
+    bool front() const { return *begin(); }
+    reference back() { return (*this)[_size - 1]; }
+    bool back() const { return (*this)[_size - 1]; }
+
+    void reserve(size_t capacity) { _words.reserve(count_words(capacity)); }
+    void shrink_to_fit() { _words.shrink_to_fit(); }
+    void resize(size_t count, bool value = false)
+    {
+        const size_t size = _size;
+        _words.resize(count_words(count));
+        _size = count;
+        if (count > size)
+            std::fill(begin() + static_cast<ptrdiff_t>(size), end(), value);
+    }
+    void clear() noexcept
+    {
+        _words.clear();
+        _size = 0;
+    }
+
+    void push_back(bool value)
+    {
+        if (_size % WordBits == 0)
+            _words.push_back(0);
+        ++_size;
+        back() = value;
+    }
+    reference emplace_back(bool value = false)
+    {
+        push_back(value);
+        return back();
+    }
+    void pop_back() { resize(_size - 1); }
+    void flip() noexcept
+    {
+        for (Word& word : _words)
+            word = ~word;
+    }
+
+    iterator insert(const_iterator position, size_t count, bool value)
+    {
+        const ptrdiff_t index = position._index;
+        const ptrdiff_t size = static_cast<ptrdiff_t>(_size);
+        resize(_size + count);
+        std::copy_backward(begin() + index, begin() + size, end());
+        std::fill_n(begin() + index, count, value);
+        return begin() + index;
+    }
+    iterator insert(const_iterator position, bool value) { return insert(position, size_t(1), value); }
+    iterator emplace(const_iterator position, bool value) { return insert(position, value); }
+    template<class It> requires __input_iterator<It>
+    iterator insert(const_iterator position, It first, It last)
+    {
+        const ptrdiff_t index = position._index;
+        for (ptrdiff_t i = index; first != last; ++first, ++i)
+            insert(begin() + i, static_cast<bool>(*first));
+        return begin() + index;
+    }
+    iterator insert(const_iterator position, initializer_list<bool> list) { return insert(position, list.begin(), list.end()); }
+    iterator erase(const_iterator position) { return erase(position, position + 1); }
+    iterator erase(const_iterator first, const_iterator last)
+    {
+        const ptrdiff_t index = first._index;
+        std::copy(last, cend(), begin() + index);
+        resize(_size - static_cast<size_t>(last - first));
+        return begin() + index;
+    }
+
+    void swap(vector& other) noexcept
+    {
+        _words.swap(other._words);
+        std::swap(_size, other._size);
+    }
+
+private:
+    static size_t count_words(size_t count) noexcept { return (count + WordBits - 1) / WordBits; }
+    void check(size_t index) const
+    {
+        if (index >= _size)
+            __throw_out_of_range("vector::at");
+    }
+
+    Words _words;
+    size_t _size;
+};
+
+template<class It, class A = allocator<__value_of<It>>> vector(It, It, A = A()) -> vector<__value_of<It>, A>;
+
+template<class T, class A> bool operator==(const vector<T, A>& left, const vector<T, A>& right) { return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin()); }
+template<class T, class A> __synth_three_way_result<T> operator<=>(const vector<T, A>& left, const vector<T, A>& right)
+{
+    return std::lexicographical_compare_three_way(left.begin(), left.end(), right.begin(), right.end(), __synth_three_way());
+}
+
+template<class T, class A> void swap(vector<T, A>& left, vector<T, A>& right) noexcept { left.swap(right); }
+template<class T, class A, class Predicate> size_t erase_if(vector<T, A>& items, Predicate predicate)
+{
+    const size_t size = items.size();
+    items.erase(std::__remove_if(items.begin(), items.end(), predicate), items.end());
+    return size - items.size();
+}
+template<class T, class A, class U> size_t erase(vector<T, A>& items, const U& value)
+{
+    return std::erase_if(items, [&](const auto& item) { return item == value; });
+}
+
+template<class A>
+struct hash<vector<bool, A>>
+{
+    size_t operator()(const vector<bool, A>& items) const noexcept
+    {
+        size_t result = items.size();
+        for (bool item : items)
+            result = std::__combine_hashes(result, item);
+        return result;
+    }
+};
+}

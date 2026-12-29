@@ -91,6 +91,15 @@ internal static class X86AssemblyParser
         var split = FirstWhitespace(line);
         var mnemonic = split < 0 ? line.Trim().ToLowerInvariant() : line.Substring(0, split).Trim().ToLowerInvariant();
         var operandText = split < 0 ? string.Empty : line.Substring(split + 1).Trim();
+        if (mnemonic == "lock")
+        {
+            yield return X86Instruction.Raw([0xF0]);
+            if (operandText.Length == 0)
+                yield break;
+            foreach (X86Instruction instruction in ParseInstruction(operandText, target, lineNumber))
+                yield return instruction;
+            yield break;
+        }
         var operands = SplitOperands(operandText);
 
         if (mnemonic is ".intel_syntax" or ".text" or "section")

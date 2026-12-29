@@ -1,6 +1,16 @@
 #[rustc_intrinsic]
 pub fn abort() -> !;
 
+// Tells whether the body panicked, in which case the handler got the exception
+#[rustc_intrinsic]
+pub unsafe fn catch_unwind(body: fn(*mut u8), data: *mut u8, handler: fn(*mut u8, *mut u8)) -> i32;
+
+#[rustc_intrinsic]
+pub fn caller_location() -> &'static crate::panic::Location<'static>;
+
+#[rustc_intrinsic]
+pub fn type_id<T: ?Sized>() -> (u64, u64);
+
 #[rustc_intrinsic]
 pub fn size_of<T>() -> usize;
 
@@ -80,6 +90,9 @@ pub fn log10f32(x: f32) -> f32;
 pub fn powf32(x: f32, y: f32) -> f32;
 
 #[rustc_intrinsic]
+pub fn fmaf32(x: f32, y: f32, z: f32) -> f32;
+
+#[rustc_intrinsic]
 pub fn copysignf32(x: f32, y: f32) -> f32;
 
 #[rustc_intrinsic]
@@ -123,6 +136,9 @@ pub fn log10f64(x: f64) -> f64;
 
 #[rustc_intrinsic]
 pub fn powf64(x: f64, y: f64) -> f64;
+
+#[rustc_intrinsic]
+pub fn fmaf64(x: f64, y: f64, z: f64) -> f64;
 
 #[rustc_intrinsic]
 pub fn copysignf64(x: f64, y: f64) -> f64;

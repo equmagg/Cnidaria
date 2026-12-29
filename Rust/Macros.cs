@@ -75,7 +75,7 @@ internal sealed class MacroInput
     internal ImmutableArray<SyntaxToken> Slice(int start, int end) => ImmutableArray.Create(Tokens, start, end - start);
 }
 
-internal sealed record BuiltinContext(SyntaxTree Tree, TextSpan Span, int Mark, string ModulePath, CompilationOptions Options);
+internal sealed record BuiltinContext(SyntaxTree Tree, TextSpan Span, int Mark, string ModulePath, CompilationOptions Options, bool Unwinds);
 
 internal sealed class MacroExpander(RustEdition edition)
 {
@@ -656,11 +656,11 @@ internal sealed class MacroExpander(RustEdition edition)
         OperatingSystemKind.Linux or OperatingSystemKind.MacOs or OperatingSystemKind.FreeBsd or OperatingSystemKind.Unix => "unix",
         _ => null
     };
-    internal static bool Configuration(TokenTreeSyntax predicate, SyntaxTree tree, CompilationOptions options)
+    internal static bool Configuration(TokenTreeSyntax predicate, SyntaxTree tree, CompilationOptions options, bool unwinds)
     {
         var input = new MacroInput(Tokens(predicate, tree.Text, false).ToImmutableArray());
         int position = 0;
-        bool value = Configuration(input, ref position, new BuiltinContext(tree, predicate.Span, 0, "", options));
+        bool value = Configuration(input, ref position, new BuiltinContext(tree, predicate.Span, 0, "", options, unwinds));
         if (position != input.Tokens.Length) throw new MacroException("Expected a single configuration predicate.");
         return value;
     }
@@ -692,7 +692,8 @@ internal sealed class MacroExpander(RustEdition edition)
                 ("target_arch", _) => value == ArchitectureName(context.Options.TargetArchitecture),
                 ("target_os", _) => value == OperatingSystemName(context.Options.TargetOperatingSystem),
                 ("target_family", _) => value == FamilyName(context.Options.TargetOperatingSystem),
-                ("target_endian", "little") or ("panic", "abort") => true,
+                ("target_endian", "little") => true,
+                ("panic", _) => value == (context.Unwinds ? "unwind" : "abort"),
                 _ => false
             };
         }

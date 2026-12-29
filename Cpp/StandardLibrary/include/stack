@@ -1,0 +1,46 @@
+#pragma once
+
+#include <deque>
+
+namespace std
+{
+template<class T, class Container = deque<T>>
+class stack
+{
+public:
+    using container_type = Container;
+    using value_type = typename Container::value_type;
+    using size_type = typename Container::size_type;
+    using reference = typename Container::reference;
+    using const_reference = typename Container::const_reference;
+
+    stack() = default;
+    explicit stack(const Container& items) : c(items) {}
+    explicit stack(Container&& items) : c(std::move(items)) {}
+    template<class It> requires __input_iterator<It>
+    stack(It first, It last) : c(first, last) {}
+
+    [[nodiscard]] bool empty() const { return c.empty(); }
+    size_type size() const { return c.size(); }
+    reference top() { return c.back(); }
+    const_reference top() const { return c.back(); }
+    void push(const value_type& value) { c.push_back(value); }
+    void push(value_type&& value) { c.push_back(std::move(value)); }
+    template<class... Args> decltype(auto) emplace(Args&&... args) { return c.emplace_back(std::forward<Args>(args)...); }
+    void pop() { c.pop_back(); }
+    void swap(stack& other) noexcept(is_nothrow_swappable_v<Container>)
+    {
+        using std::swap;
+        swap(c, other.c);
+    }
+
+    friend bool operator==(const stack& left, const stack& right) { return left.c == right.c; }
+    friend auto operator<=>(const stack& left, const stack& right) requires three_way_comparable<Container> { return left.c <=> right.c; }
+
+protected:
+    Container c;
+};
+
+template<class Container> stack(Container) -> stack<typename Container::value_type, Container>;
+template<class T, class C> void swap(stack<T, C>& left, stack<T, C>& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
+}

@@ -1,0 +1,308 @@
+#pragma once
+
+#include <__functional_base>
+#include <__memory_base>
+#include <tuple>
+
+namespace std
+{
+class bad_function_call : public exception
+{
+public:
+    [[nodiscard]] const char* what() const noexcept override { return "bad_function_call"; }
+};
+
+template<class> class function;
+
+template<class T> constexpr bool __is_function_object = false;
+template<class T> constexpr bool __is_function_object<function<T>> = true;
+
+template<class R, class F, class... Args>
+constexpr R invoke_r(F&& function, Args&&... args)
+{
+    if constexpr (is_void_v<R>)
+        (void)std::invoke(std::forward<F>(function), std::forward<Args>(args)...);
+    else
+        return std::invoke(std::forward<F>(function), std::forward<Args>(args)...);
+}
+
+template<class R, class... Args>
+class function<R(Args...)>
+{
+    enum class Operation { Copy, Move, Destroy };
+    static constexpr size_t Capacity = 3 * sizeof(void*);
+
+    template<class F> static constexpr bool IsLocal = sizeof(F) <= Capacity && alignof(F) <= alignof(void*) && is_nothrow_move_constructible_v<F>;
+
+    template<class F>
+    static F& get(void* storage) noexcept
+    {
+        if constexpr (IsLocal<F>)
+            return *static_cast<F*>(storage);
+        else
+            return **static_cast<F**>(storage);
+    }
+
+    template<class F>
+    static R invoke(void* storage, Args&&... args) { return std::invoke_r<R>(get<F>(storage), std::forward<Args>(args)...); }
+
+    template<class F>
+    static void manage(Operation operation, void* target, void* source)
+    {
+        switch (operation)
+        {
+            case Operation::Copy:
+                if constexpr (IsLocal<F>)
+                    ::new (target) F(get<F>(source));
+                else
+                    *static_cast<F**>(target) = new F(get<F>(source));
+                break;
+
+            case Operation::Move:
+                if constexpr (IsLocal<F>)
+                {
+                    ::new (target) F(std::move(get<F>(source)));
+                    get<F>(source).~F();
+                }
+                else
+                {
+                    *static_cast<F**>(target) = *static_cast<F**>(source);
+                }
+                break;
+
+            case Operation::Destroy:
+                if constexpr (IsLocal<F>)
+                    get<F>(target).~F();
+                else
+                    delete *static_cast<F**>(target);
+                break;
+        }
+    }
+
+public:
+    using result_type = R;
+
+    function() noexcept : _invoke(nullptr), _manage(nullptr) {}
+    function(nullptr_t) noexcept : function() {}
+
+    function(const function& other) : _invoke(other._invoke), _manage(other._manage)
+    {
+        if (_manage != nullptr)
+            _manage(Operation::Copy, _storage, other._storage);
+        else
+            memcpy(_storage, other._storage, Capacity);
+    }
+
+    function(function&& other) noexcept : _invoke(other._invoke), _manage(other._manage) { take(other); }
+
+    template<class F> requires (!is_same_v<remove_cvref_t<F>, function> && is_copy_constructible_v<decay_t<F>> && is_invocable_r_v<R, decay_t<F>&, Args...>)
+    function(F&& target) : function()
+    {
+        using Target = decay_t<F>;
+        if constexpr (is_pointer_v<Target> || is_member_pointer_v<Target> || __is_function_object<Target>)
+        {
+            if (!target)
+                return;
+        }
+
+        if constexpr (IsLocal<Target>)
+            ::new (static_cast<void*>(_storage)) Target(std::forward<F>(target));
+        else
+            *reinterpret_cast<Target**>(_storage) = new Target(std::forward<F>(target));
+        _invoke = &invoke<Target>;
+        if constexpr (!IsLocal<Target> || !is_trivially_copyable_v<Target>)
+            _manage = &manage<Target>;
+    }
+
+    ~function()
+    {
+        if (_manage != nullptr)
+            _manage(Operation::Destroy, _storage, nullptr);
+    }
+
+    function& operator=(const function& other)
+    {
+        function(other).swap(*this);
+        return *this;
+    }
+
+    function& operator=(function&& other) noexcept
+    {
+        function(std::move(other)).swap(*this);
+        return *this;
+    }
+
+    function& operator=(nullptr_t) noexcept
+    {
+        function().swap(*this);
+        return *this;
+    }
+
+    template<class F> requires (!is_same_v<remove_cvref_t<F>, function> && is_invocable_r_v<R, decay_t<F>&, Args...>)
+    function& operator=(F&& target)
+    {
+        function(std::forward<F>(target)).swap(*this);
+        return *this;
+    }
+
+    void swap(function& other) noexcept
+    {
+        function previous(std::move(other));
+        other._invoke = _invoke;
+        other._manage = _manage;
+        other.take(*this);
+        _invoke = previous._invoke;
+        _manage = previous._manage;
+        take(previous);
+    }
+
+    explicit operator bool() const noexcept { return _invoke != nullptr; }
+
+    R operator()(Args... args) const
+    {
+        if (_invoke == nullptr)
+            throw bad_function_call();
+        return _invoke(_storage, std::forward<Args>(args)...);
+    }
+
+    friend bool operator==(const function& function, nullptr_t) noexcept { return !function; }
+
+private:
+    // Moves what the other function holds into this one, which has its pointers already
+    void take(function& other) noexcept
+    {
+        if (_manage != nullptr)
+            _manage(Operation::Move, _storage, other._storage);
+        else
+            memcpy(_storage, other._storage, Capacity);
+        other._invoke = nullptr;
+        other._manage = nullptr;
+    }
+
+    alignas(void*) mutable unsigned char _storage[Capacity];
+    R (*_invoke)(void*, Args&&...);
+    void (*_manage)(Operation, void*, void*);
+};
+
+// The signature of a class with a single call operator
+template<class F> struct __call_signature;
+#define __CALL_SIGNATURE(qualifiers) \
+    template<class R, class C, class... Args> struct __call_signature<R (C::*)(Args...) qualifiers> { using type = R(Args...); };
+__CALL_SIGNATURE()
+__CALL_SIGNATURE(const)
+__CALL_SIGNATURE(&)
+__CALL_SIGNATURE(const&)
+__CALL_SIGNATURE(noexcept)
+__CALL_SIGNATURE(const noexcept)
+__CALL_SIGNATURE(& noexcept)
+__CALL_SIGNATURE(const& noexcept)
+#undef __CALL_SIGNATURE
+template<class R, class Self, class... Args> struct __call_signature<R (*)(Self, Args...)> { using type = R(Args...); };
+template<class R, class Self, class... Args> struct __call_signature<R (*)(Self, Args...) noexcept> { using type = R(Args...); };
+
+template<class R, class... Args> function(R (*)(Args...)) -> function<R(Args...)>;
+template<class F> function(F) -> function<typename __call_signature<decltype(&F::operator())>::type>;
+template<class R, class... Args> void swap(function<R(Args...)>& left, function<R(Args...)>& right) noexcept { left.swap(right); }
+
+template<class M>
+struct __member_call
+{
+    M member;
+
+    template<class... Args> requires is_invocable_v<const M&, Args...>
+    constexpr invoke_result_t<const M&, Args...> operator()(Args&&... args) const noexcept(is_nothrow_invocable_v<const M&, Args...>) { return std::invoke(member, std::forward<Args>(args)...); }
+};
+template<class M, class C> constexpr __member_call<M C::*> mem_fn(M C::*member) noexcept { return {member}; }
+
+template<class F>
+struct __negated_function
+{
+    [[no_unique_address]] F function;
+
+    template<class... Args> constexpr auto operator()(Args&&... args) & -> decltype(!std::invoke(function, std::forward<Args>(args)...)) { return !std::invoke(function, std::forward<Args>(args)...); }
+    template<class... Args> constexpr auto operator()(Args&&... args) const& -> decltype(!std::invoke(function, std::forward<Args>(args)...)) { return !std::invoke(function, std::forward<Args>(args)...); }
+    template<class... Args> constexpr auto operator()(Args&&... args) && -> decltype(!std::invoke(std::move(function), std::forward<Args>(args)...)) { return !std::invoke(std::move(function), std::forward<Args>(args)...); }
+};
+template<class F> constexpr __negated_function<decay_t<F>> not_fn(F&& function) { return {std::forward<F>(function)}; }
+
+template<class F, class... Bound>
+constexpr auto bind_front(F&& function, Bound&&... bound)
+{
+    return [function = std::forward<F>(function), ... bound = std::forward<Bound>(bound)]<class... Args>(Args&&... args) mutable -> decltype(auto)
+    {
+        return std::invoke(function, bound..., std::forward<Args>(args)...);
+    };
+}
+
+template<class F, class... Bound>
+constexpr auto bind_back(F&& function, Bound&&... bound)
+{
+    return [function = std::forward<F>(function), ... bound = std::forward<Bound>(bound)]<class... Args>(Args&&... args) mutable -> decltype(auto)
+    {
+        return std::invoke(function, std::forward<Args>(args)..., bound...);
+    };
+}
+
+// Arguments of a call that std::bind leaves open
+template<int N> struct __placeholder {};
+template<class T> struct is_placeholder : integral_constant<int, 0> {};
+template<int N> struct is_placeholder<__placeholder<N>> : integral_constant<int, N> {};
+template<class T> constexpr int is_placeholder_v = is_placeholder<remove_cv_t<T>>::value;
+
+namespace placeholders
+{
+inline constexpr __placeholder<1> _1{};
+inline constexpr __placeholder<2> _2{};
+inline constexpr __placeholder<3> _3{};
+inline constexpr __placeholder<4> _4{};
+inline constexpr __placeholder<5> _5{};
+inline constexpr __placeholder<6> _6{};
+inline constexpr __placeholder<7> _7{};
+inline constexpr __placeholder<8> _8{};
+}
+
+template<class F, class... Bound> class __bound_call;
+template<class T> struct is_bind_expression : false_type {};
+template<class F, class... Bound> struct is_bind_expression<__bound_call<F, Bound...>> : true_type {};
+template<class T> constexpr bool is_bind_expression_v = is_bind_expression<remove_cv_t<T>>::value;
+
+template<class T, class Arguments>
+constexpr decltype(auto) __select_argument(T& bound, Arguments& arguments)
+{
+    if constexpr (is_placeholder_v<T> != 0)
+        return std::get<is_placeholder_v<T> - 1>(std::move(arguments));
+    else if constexpr (is_bind_expression_v<T>)
+        return std::apply(bound, arguments);
+    else if constexpr (!is_same_v<typename __unwrap_reference<remove_cv_t<T>>::type, remove_cv_t<T>>)
+        return bound.get();
+    else
+        return (bound);
+}
+
+template<class F, class... Bound>
+class __bound_call
+{
+public:
+    template<class G, class... Values>
+    constexpr explicit __bound_call(in_place_t, G&& function, Values&&... values) : _function(std::forward<G>(function)), _bound(std::forward<Values>(values)...) {}
+
+    template<class... Args> constexpr decltype(auto) operator()(Args&&... args) { return call(*this, index_sequence_for<Bound...>(), std::forward_as_tuple(std::forward<Args>(args)...)); }
+    template<class... Args> constexpr decltype(auto) operator()(Args&&... args) const { return call(*this, index_sequence_for<Bound...>(), std::forward_as_tuple(std::forward<Args>(args)...)); }
+
+private:
+    template<class Self, size_t... I, class Arguments>
+    static constexpr decltype(auto) call(Self& self, index_sequence<I...>, Arguments&& arguments)
+    {
+        return std::invoke(self._function, std::__select_argument(std::get<I>(self._bound), arguments)...);
+    }
+
+    F _function;
+    tuple<Bound...> _bound;
+};
+
+template<class F, class... Bound>
+constexpr __bound_call<decay_t<F>, decay_t<Bound>...> bind(F&& function, Bound&&... bound)
+{
+    return __bound_call<decay_t<F>, decay_t<Bound>...>(in_place, std::forward<F>(function), std::forward<Bound>(bound)...);
+}
+}

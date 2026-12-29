@@ -12,6 +12,7 @@ public enum BoundNodeKind : byte
     VariableDeclaration,
     MemberInitializer,
     Condition,
+    CatchClause,
 
     // Statements
 
@@ -31,6 +32,7 @@ public enum BoundNodeKind : byte
     CaseStatement,
     DefaultStatement,
     ReturnStatement,
+    TryStatement,
     AsmStatement,
     EmptyStatement,
     ErrorStatement,
@@ -50,9 +52,13 @@ public enum BoundNodeKind : byte
     Assignment,
     Conditional,
     Conversion,
+    DynamicCast,
+    TypeInfo,
     Call,
     Construction,
     ZeroInitialization,
+    MemberPointer,
+    MemberPointerAccess,
     Aggregate,
     ArrayCopy,
     Temporary,
@@ -61,6 +67,8 @@ public enum BoundNodeKind : byte
     DefaultMemberInitializer,
     New,
     Delete,
+    Throw,
+    ExceptionObject,
 }
 
 ///<summary>Tells whether an expression names an object and whether that object can be moved from</summary>
@@ -123,7 +131,7 @@ public enum ConversionKind : byte
     IntegerToFloating,
     FloatingToInteger,
 
-    /// <summary>Compares an arithmetic, enumeration or pointer value with zero</summary>
+    /// <summary>Compares an arithmetic, enumeration or pointer value with zero, and one of a pointer to a member with null</summary>
     ToBool,
     NullToPointer,
     PointerToInteger,
@@ -135,6 +143,10 @@ public enum ConversionKind : byte
     /// <summary>Moves a pointer or glvalue to a base class subobject. A null pointer stays null</summary>
     DerivedToBase,
     BaseToDerived,
+
+    /// <summary>Makes a pointer to a member work on objects of a derived class, or back of a base class</summary>
+    MemberToDerived,
+    MemberToBase,
     ToVoid,
 }
 
@@ -193,6 +205,22 @@ public sealed class BoundFunctionDefinition(
     /// <summary>Gets what a constructor initializes, in the order of the bases and members</summary>
     public ImmutableArray<BoundMemberInitializer> Initializers { get; } = initializers;
     public BoundCompoundStatement Body { get; } = body;
+
+    /// <summary>Gets the handlers of a function whose body is a try block, which also covers its initializers</summary>
+    public ImmutableArray<BoundCatchClause> Handlers { get; init; } = [];
+}
+
+///<summary>Represents one exception handler</summary>
+public sealed class BoundCatchClause(SyntaxNode? syntax, VariableSymbol? variable, BoundExpression? initializer, BoundCompoundStatement block) : BoundNode(syntax)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.CatchClause;
+
+    /// <summary>Gets the variable whose type tells what is caught, null for a handler of every exception</summary>
+    public VariableSymbol? Variable { get; } = variable;
+
+    /// <summary>Gets the value of the variable, made from a <see cref="BoundExceptionObject"/></summary>
+    public BoundExpression? Initializer { get; } = initializer;
+    public BoundCompoundStatement Block { get; } = block;
 }
 
 ///<summary>Represents the initialization of a base or member by a constructor, or of the whole object when another constructor does it</summary>
@@ -203,6 +231,9 @@ public sealed class BoundMemberInitializer(SyntaxNode? syntax, Symbol member, Bo
     /// <summary>Gets the field, the class of the base, or the class itself for a delegating constructor</summary>
     public Symbol Member { get; } = member;
     public BoundExpression Value { get; } = value;
+
+    /// <summary>Tells that only the constructor of a whole object runs the initializer</summary>
+    public bool IsVirtualBase { get; init; }
 }
 
 ///<summary>Represents the definition of a variable</summary>
@@ -373,6 +404,14 @@ public sealed class BoundReturnStatement(SyntaxNode? syntax, BoundExpression? ex
     public BoundExpression? Expression { get; } = expression;
 }
 
+///<summary>Represents a try block and its handlers</summary>
+public sealed class BoundTryStatement(SyntaxNode? syntax, BoundCompoundStatement block, ImmutableArray<BoundCatchClause> handlers) : BoundStatement(syntax)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.TryStatement;
+    public BoundCompoundStatement Block { get; } = block;
+    public ImmutableArray<BoundCatchClause> Handlers { get; } = handlers;
+}
+
 ///<summary>Represents an operand of an assembly statement</summary>
 ///<param name="Name">The symbolic name the text can use, null when it has none</param>
 ///<param name="Expression">The object an output is stored in, or the value of an input, which is a glvalue for an operand in memory</param>
@@ -483,6 +522,9 @@ internal sealed class BoundOverloadGroup(
     /// <summary>Tells that the name has a qualifier, which rules out virtual dispatch and lookup by argument types</summary>
     public bool IsQualified { get; } = isQualified;
 
+    /// <summary>Tells that the program writes '&amp;C::f', the only form that gives a pointer to a member function</summary>
+    public bool IsMemberAddress { get; init; }
+
     /// <summary>Gets the class the functions were looked up in</summary>
     public ClassSymbol? NamingClass { get; init; }
 
@@ -516,6 +558,24 @@ public sealed class BoundUnaryExpression(
     public override BoundNodeKind Kind => BoundNodeKind.Unary;
     public UnaryOperatorKind Operator { get; } = @operator;
     public BoundExpression Operand { get; } = operand;
+}
+
+///<summary>Represents the address of a member within the objects of the class the type names</summary>
+public sealed class BoundMemberPointer(SyntaxNode? syntax, TypedSymbol member, QualifiedType type) : BoundExpression(syntax, type)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.MemberPointer;
+
+    /// <summary>Gets the field or function, which can belong to a base or derived class of the one in the type</summary>
+    public TypedSymbol Member { get; } = member;
+}
+
+///<summary>Represents '.*' with an object of the class the pointer is for. What it gives for a function can only be called</summary>
+public sealed class BoundMemberPointerAccess(SyntaxNode? syntax, BoundExpression receiver, BoundExpression pointer, QualifiedType type, ValueCategory category)
+    : BoundExpression(syntax, type, category)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.MemberPointerAccess;
+    public BoundExpression Receiver { get; } = receiver;
+    public BoundExpression Pointer { get; } = pointer;
 }
 
 ///<summary>Represents a built-in increment or decrement, which gives the object in prefix form and its old value in postfix form</summary>
@@ -606,7 +666,7 @@ public sealed class BoundCall(
     public override BoundNodeKind Kind => BoundNodeKind.Call;
     public FunctionSymbol? Function { get; } = function;
 
-    /// <summary>Gets the pointer to call through when the function is not known</summary>
+    /// <summary>Gets the pointer or pointer to a member to call through when the function is not known</summary>
     public BoundExpression? Callee { get; } = callee;
 
     /// <summary>Gets the object 'this' points to, a glvalue of the class the function belongs to</summary>
@@ -727,7 +787,8 @@ public sealed class BoundNewExpression(
     ImmutableArray<BoundExpression> placementArguments,
     BoundExpression? count,
     BoundExpression? initializer,
-    FunctionSymbol? deallocator) : BoundExpression(syntax, type)
+    FunctionSymbol? deallocator,
+    bool hasPlacement) : BoundExpression(syntax, type)
 {
     public override BoundNodeKind Kind => BoundNodeKind.New;
 
@@ -746,6 +807,9 @@ public sealed class BoundNewExpression(
 
     /// <summary>Gets the function that frees the memory again if initialization throws</summary>
     public FunctionSymbol? Deallocator { get; } = deallocator;
+
+    /// <summary>Tells that the source gives placement arguments, which the deallocator then takes as well</summary>
+    public bool HasPlacement { get; } = hasPlacement;
 }
 
 ///<summary>Represents the destruction of an object or array and the release of its memory. A null pointer does nothing</summary>
@@ -763,4 +827,38 @@ public sealed class BoundDeleteExpression(
     /// <summary>Gets the destructor of the object, null when there is nothing to destroy. A virtual one also frees the memory</summary>
     public FunctionSymbol? Destructor { get; } = destructor;
     public FunctionSymbol Deallocator { get; } = deallocator;
+}
+
+///<summary>Represents throwing an exception, or throwing the current one again</summary>
+public sealed class BoundThrowExpression(SyntaxNode? syntax, BoundExpression? value) : BoundExpression(syntax, TypeCatalog.Void)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.Throw;
+
+    /// <summary>Gets the value the exception object is initialized with, null to throw the current exception again</summary>
+    public BoundExpression? Value { get; } = value;
+}
+
+///<summary>Represents a 'dynamic_cast' that needs the type of the whole object. A pointer that does not lead to the wanted class becomes null</summary>
+public sealed class BoundDynamicCast(SyntaxNode? syntax, BoundExpression operand, QualifiedType type, ValueCategory category) : BoundExpression(syntax, type, category)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.DynamicCast;
+
+    /// <summary>Gets a pointer or, if the result is one, an object</summary>
+    public BoundExpression Operand { get; } = operand;
+}
+
+///<summary>Represents the type information 'typeid' gives</summary>
+public sealed class BoundTypeInfo(SyntaxNode? syntax, TypeSymbol operandType, BoundExpression? operand, QualifiedType type) : BoundExpression(syntax, type, ValueCategory.LValue)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.TypeInfo;
+    public TypeSymbol OperandType { get; } = operandType;
+
+    /// <summary>Gets the object whose table knows the type, or null when it is known already</summary>
+    public BoundExpression? Operand { get; } = operand;
+}
+
+///<summary>Represents the exception object, seen by a handler as what it catches</summary>
+public sealed class BoundExceptionObject(SyntaxNode? syntax, QualifiedType type) : BoundExpression(syntax, type, ValueCategory.LValue)
+{
+    public override BoundNodeKind Kind => BoundNodeKind.ExceptionObject;
 }

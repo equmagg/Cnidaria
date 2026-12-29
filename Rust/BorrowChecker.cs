@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Numerics;
+using System.Threading;
 
 namespace Cnidaria.Rust;
 
@@ -168,11 +169,12 @@ internal sealed class BorrowChecker
         for (int b = 0; b < graph.Blocks.Count; b++) Array.Fill(_pointBlock, b, _blockStart[b], graph.Blocks[b].Statements.Count + 1);
     }
 
-    internal static void Check(Binder binder, IEnumerable<BoundFunction> functions)
+    internal static void Check(Binder binder, IEnumerable<BoundFunction> functions, CancellationToken cancellationToken)
     {
         var variances = new Dictionary<AggregateSymbol, (Variance[], Variance[])>();
         foreach (BoundFunction function in functions)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (function.Body is null || function.HasErrors) continue;
             ParamEnv environment = binder.EnvironmentOf(function.Symbol);
             var copies = new Dictionary<string, bool>(StringComparer.Ordinal);

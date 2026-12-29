@@ -160,6 +160,9 @@ public sealed class VariableSymbol(string name, QualifiedType type) : TypedSymbo
     /// <summary>Gets the requested alignment, or zero for that of the type</summary>
     public int Alignment { get; internal set; }
 
+    /// <summary>Tells that a lambda expression introduces the variable, which exists only as a field of its class</summary>
+    internal bool IsInitCapture { get; init; }
+
     /// <summary>Gets the function a block-scope variable belongs to</summary>
     public FunctionSymbol? ContainingFunction => ContainingSymbol as FunctionSymbol;
 
@@ -183,6 +186,9 @@ public sealed class ParameterSymbol(string name, QualifiedType type, int ordinal
     public int Ordinal { get; } = ordinal;
     public bool HasDefault { get; internal set; }
 
+    /// <summary>Tells that 'this' in front of the parameter makes it take the object the function is called on</summary>
+    public bool IsExplicitObject { get; internal init; }
+
     /// <summary>Gets the bound default argument, null while the class around it is still being defined</summary>
     public BoundExpression? Default { get; internal set; }
 
@@ -199,6 +205,10 @@ public sealed class FieldSymbol(string name, QualifiedType type, int ordinal) : 
     public int? BitWidth { get; internal set; }
     public int Alignment { get; internal set; }
     public bool HasInitializer { get; internal set; }
+    public bool HasNoUniqueAddress { get; internal set; }
+
+    /// <summary>Tests for a member that shares its place with others because it has nothing to store</summary>
+    internal bool IsWithoutStorage => HasNoUniqueAddress && Type.Type is ClassSymbol @class && @class.IsEmpty;
 
     /// <summary>Gets the bound default member initializer, null while the class is still being defined</summary>
     public BoundExpression? Initializer { get; internal set; }
@@ -276,6 +286,9 @@ public sealed class FunctionSymbol : TypedSymbol
     public bool IsConsteval { get; internal set; }
     public bool IsNoReturn { get; internal set; }
     public bool IsDeleted { get; internal set; }
+
+    /// <summary>Gets why a defaulted comparison is deleted</summary>
+    internal string? DeletionReason { get; set; }
     public bool IsDefaulted { get; internal set; }
 
     /// <summary>Tells that the class got the function without declaring it</summary>
@@ -318,13 +331,22 @@ public sealed class FunctionSymbol : TypedSymbol
     /// <summary>Gets the functions of base classes this one overrides</summary>
     public ImmutableArray<FunctionSymbol> OverriddenFunctions { get; internal set; } = [];
 
+    /// <summary>Tests for the function itself or one it overrides, directly or not</summary>
+    internal bool Overrides(FunctionSymbol other) => ReferenceEquals(this, other) || OverriddenFunctions.Any(overridden => overridden.Overrides(other));
+
     public bool IsMember => ContainingClass is not null;
     public bool IsConstructor => FunctionKind == FunctionKind.Constructor;
     public bool IsDestructor => FunctionKind == FunctionKind.Destructor;
 
-    /// <summary>Tests for a function called on an object</summary>
-    public bool HasThis => IsMember && !IsStatic;
+    /// <summary>Tests for a function with an implicit object, the one 'this' points to</summary>
+    public bool HasThis => IsMember && !IsStatic && !HasExplicitObject;
+
+    /// <summary>Tests for a member function whose first parameter takes the object it is called on</summary>
+    public bool HasExplicitObject => IsMember && !IsStatic && Parameters is [ParameterSymbol first, ..] && first.IsExplicitObject;
     public bool IsUserProvided => !IsImplicit && !IsDefaulted && !IsDeleted;
+
+    /// <summary>Tells whether a function that frees memory wants to know its size</summary>
+    public bool TakesSize => Parameters is [_, ParameterSymbol size] && size.Type.Type.IsInteger;
 
     public int RequiredParameterCount
     {
@@ -350,7 +372,7 @@ public enum ClassKind : byte
 }
 
 ///<summary>Represents one base class of a class</summary>
-public sealed record BaseClass(ClassSymbol Type, Accessibility Accessibility);
+public sealed record BaseClass(ClassSymbol Type, Accessibility Accessibility, bool IsVirtual = false);
 
 ///<summary>Represents a class, struct or union</summary>
 public sealed class ClassSymbol : TypeSymbol
@@ -383,9 +405,19 @@ public sealed class ClassSymbol : TypeSymbol
     internal TemplateDefinition? Definition { get; set; }
     internal ImmutableArray<TemplateArgument> DefinitionArguments { get; set; } = [];
 
-    private protected override string DisplayName => Template is null ? Name : Name + TemplateArgument.Format(TemplateArguments);
+    /// <summary>Gets the function with the body of the lambda expression the class is for, null for any other class</summary>
+    public FunctionSymbol? CallOperator { get; internal set; }
+    public bool IsClosure => CallOperator is not null;
+
+    /// <summary>Gets the number of lambda expressions in front of this one in the same function, class or namespace</summary>
+    internal int ClosureOrdinal { get; init; }
+
+    private protected override string DisplayName => IsClosure ? "(lambda)" : Template is null ? Name : Name + TemplateArgument.Format(TemplateArguments);
 
     public ImmutableArray<BaseClass> Bases { get; internal set; } = [];
+
+    /// <summary>Gets the direct and indirect virtual bases in the order they are constructed</summary>
+    public ImmutableArray<ClassSymbol> VirtualBases { get; internal set; } = [];
     public ImmutableArray<FieldSymbol> Fields { get; internal set; } = [];
     public ImmutableArray<FunctionSymbol> Constructors { get; internal set; } = [];
     public ImmutableArray<FunctionSymbol> Conversions { get; internal set; } = [];
@@ -396,11 +428,37 @@ public sealed class ClassSymbol : TypeSymbol
 
     public bool IsFinal { get; internal set; }
     public bool IsPolymorphic { get; internal set; }
+
+    /// <summary>Tells that the objects have a pointer to a table, which also gives the places of virtual bases</summary>
+    public bool HasTable => IsPolymorphic || !VirtualBases.IsEmpty;
     public bool IsAbstract { get; internal set; }
     public bool IsAggregate { get; internal set; }
     public bool IsAnonymous { get; internal set; }
     public int RequestedAlignment { get; internal set; }
     public ClassLayout? Layout { get; private set; }
+
+    private Subobject? _object;
+
+    /// <summary>Gets an object of the complete class with its base class subobjects</summary>
+    internal Subobject Object
+    {
+        get
+        {
+            if (_object is null)
+            {
+                _object = Subobject.Create(this);
+                _object.Place(Layout!, 0);
+                _object.SharePointers(Layout!, isPlaced: true);
+            }
+
+            return _object;
+        }
+
+        set
+        {
+            _object = value;
+        }
+    }
 
     /// <summary>Gets the field of the class around an anonymous one that holds it</summary>
     public FieldSymbol? AnonymousField { get; internal set; }
@@ -426,8 +484,13 @@ public sealed class ClassSymbol : TypeSymbol
     /// <summary>Tests for a class that copying its bytes copies and that needs no destruction</summary>
     public bool IsTriviallyCopyable
         => HasTrivialDestructor
-            && Constructors.All(static function => function.SpecialMember is not (SpecialMember.CopyConstructor or SpecialMember.MoveConstructor) || function.IsTrivial || function.IsDeleted)
-            && Scope.LookupLocal("operator=").OfType<FunctionSymbol>().All(static function => function.SpecialMember == SpecialMember.None || function.IsTrivial || function.IsDeleted);
+            && AreTrivial(Constructors.Where(static function => function.SpecialMember is SpecialMember.CopyConstructor or SpecialMember.MoveConstructor))
+            && AreTrivial(Scope.LookupLocal("operator=").OfType<FunctionSymbol>().Where(static function => function.SpecialMember != SpecialMember.None));
+
+    // A function that satisfies a constraint hides one like it that has none
+    private static bool AreTrivial(IEnumerable<FunctionSymbol> functions)
+        => functions.All(function => function.IsTrivial || function.IsDeleted
+            || (function.Constraint is null && functions.Any(other => other.Constraint is not null && other.FunctionType.HasSameParameters(function.FunctionType))));
 
     /// <summary>Counts the steps up to a base class, or gives -1 when it is not one</summary>
     internal int GetDistanceTo(ClassSymbol other)
@@ -446,11 +509,21 @@ public sealed class ClassSymbol : TypeSymbol
         return best;
     }
 
+    /// <summary>Finds the base on the way to a base class, which is that class itself if it is a direct one</summary>
+    internal BaseClass? FindNextBase(ClassSymbol other)
+        => Bases.Where(@base => @base.Type.GetDistanceTo(other) >= 0).MinBy(@base => @base.Type.GetDistanceTo(other));
+
     internal bool IsDerivedFrom(ClassSymbol other) => !ReferenceEquals(this, other) && GetDistanceTo(other) > 0;
 
     /// <summary>Counts the subobjects of a base class type</summary>
     internal int CountSubobjects(ClassSymbol other)
-        => ReferenceEquals(this, other) ? 1 : Bases.Sum(@base => @base.Type.CountSubobjects(other));
+    {
+        // A base that is not virtual belongs to one derived class, so only the virtual ones have to be counted apart
+        return Count(this) + VirtualBases.Sum(Count);
+
+        int Count(ClassSymbol @class)
+            => ReferenceEquals(@class, other) ? 1 : @class.Bases.Sum(@base => @base.IsVirtual ? 0 : Count(@base.Type));
+    }
 }
 
 ///<summary>Represents an enumeration</summary>
@@ -507,6 +580,9 @@ public sealed class Scope(ScopeKind kind, Scope? parent, Symbol? owner = null)
     public ScopeKind Kind { get; } = kind;
     public Scope? Parent { get; internal set; } = parent;
     public Symbol? Owner { get; } = owner;
+
+    /// <summary>Gets whether the names belong to the head of a statement or handler, whose block cannot declare them again</summary>
+    internal bool IsHead { get; init; }
 
     /// <summary>Gets what the unnamed parameters stand for that 'auto' introduces</summary>
     internal Dictionary<SyntaxNode, Symbol>? Placeholders { get; set; }

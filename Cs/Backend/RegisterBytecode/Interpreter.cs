@@ -2158,8 +2158,7 @@ namespace Cnidaria.Cs
             if (method.UnwindCount == 0 || method.FrameSize <= 0)
                 return;
 
-            long frameBase64 = checked(TopCallerSp() - method.FrameSize);
-            int frameBase = checked((int)frameBase64);
+            int frameBase = checked((int)X(MachineRegisters.StackPointer));
             CheckRange(frameBase, method.FrameSize);
 
             int start = method.UnwindStartIndex;
@@ -2185,6 +2184,68 @@ namespace Cnidaria.Cs
                     SetGpr(register, value);
             }
         }
+
+        /// <summary>Finds what an unmanaged exception does at the call a frame waits for</summary>
+        private bool TryGetCallSite(int frame, out UnwindRecord site)
+        {
+            int top = TopFrameOffset();
+            if (frame < _stackBase || frame >= top || (top - frame) % ShadowFrameSize != 0)
+                throw new InvalidOperationException("Invalid frame in an unmanaged stack walk.");
+
+            int pc = ReadI32(frame + ShadowFrameSize + ShadowFrameReturnPc) - 1;
+            MethodRecord method = _image.Methods[MethodIndexForFrame(frame)];
+            for (int i = method.UnwindStartIndex; i < method.UnwindStartIndex + method.UnwindCount; i++)
+            {
+                site = _image.Unwind[i];
+                if ((UnwindCodeKind)site.Kind == UnwindCodeKind.CallSite && site.Pc == pc)
+                    return true;
+            }
+
+            site = default;
+            return false;
+        }
+
+        // A negative index asks for the caller of a frame, where zero stands for the running one and for the end of the stack
+        private long QueryCallSite(int frame, int index)
+        {
+            if (index < 0)
+            {
+                if (frame == 0)
+                    frame = TopFrameOffset();
+                return frame == _stackBase || ReadI32(frame + ShadowFrameReturnPc) < 0 ? 0 : frame - ShadowFrameSize;
+            }
+
+            if (!TryGetCallSite(frame, out UnwindRecord site))
+                return 0;
+
+            int word = BinaryPrimitives.ReadInt32LittleEndian(_image.Blob.AsSpan(site.StackOffset + 4 * index, 4));
+            if (index % 2 == 0)
+                return word;
+            return word < 0 ? 0 : ReadI64(frame + ShadowFrameSize + ShadowFrameCallerGp) + word;
+        }
+
+        private void LandAtCallSite(int frame, long exception, long selector)
+        {
+            if (!TryGetCallSite(frame, out UnwindRecord site) || site.Size == 0)
+                throw new InvalidOperationException("An unmanaged exception lands in a frame without a landing pad.");
+
+            while (TopFrameOffset() != frame)
+            {
+                RestoreSavedRegistersForCurrentFrame();
+                long callerSp = TopCallerSp();
+                long callerFp = TopCallerFp();
+                PopFrame();
+                _currentMethodIndex = MethodIndexForFrame(TopFrameOffset());
+                X(MachineRegisters.StackPointer, callerSp);
+                X(MachineRegisters.FramePointer, callerFp);
+                X(MachineRegisters.ThreadPointer, TopIncomingStackArgBase());
+            }
+
+            _pc = _image.Methods[_currentMethodIndex].EntryPc + site.Size;
+            X(MachineRegisters.ReturnValue0, exception);
+            X(MachineRegisters.ReturnValue1, selector);
+        }
+
         private int SaveRegisterSnapshot()
         {
             var snapshot = new RegisterSnapshot(_x, _f);
@@ -3518,6 +3579,16 @@ namespace Cnidaria.Cs
                 {
                     ulong size = (ulong)ReadAbiScalarArgument(rm, 0);
                     SetGpr(MachineRegisters.ReturnValue0, size <= int.MaxValue && TryAllocateNativeMemory((int)size, out int address) ? address : 0);
+                    return true;
+                }
+                if (rm.Name == "_QueryCallSite")
+                {
+                    SetGpr(MachineRegisters.ReturnValue0, QueryCallSite((int)ReadAbiScalarArgument(rm, 0), (int)ReadAbiScalarArgument(rm, 1)));
+                    return true;
+                }
+                if (rm.Name == "_LandAtCallSite")
+                {
+                    LandAtCallSite((int)ReadAbiScalarArgument(rm, 0), ReadAbiScalarArgument(rm, 1), ReadAbiScalarArgument(rm, 2));
                     return true;
                 }
                 if (rm.Name == "FreeHGlobal")

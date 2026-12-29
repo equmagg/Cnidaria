@@ -1,7 +1,10 @@
+#include <assert.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include "../stdlib/decimal-internal.h"
 
 #if defined(__CNIDARIA_FILES)
 
@@ -766,27 +769,23 @@ void perror(const char* text)
 
 #else
 
-void __printf(const char* text);
-
-// The host decodes every chunk on its own, so a code point that a chunk or call would split waits here
-static char __printf_carry[3];
-static int __printf_carry_length;
-
-static int __printf_unfinished_length(const char* text, int length)
+int getchar(void)
 {
-    int back = 0;
-    int lead;
-    int needed;
-    while (back < 3 && back < length && ((unsigned char)text[length - 1 - back] & 0xc0) == 0x80)
-        back = back + 1;
-    if (back == length)
-        return 0;
-    lead = (unsigned char)text[length - 1 - back];
-    needed = lead >= 0xf5 || lead < 0xc2 ? 1 : lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
-    return back + 1 < needed ? back + 1 : 0;
+    unsigned char value;
+    return __host_io(0, &value, 1) == 1 ? value : EOF;
 }
 
 #endif
+
+void __assert_fail(const char* condition, const char* file, unsigned int line, const char* function)
+{
+#if defined(__CNIDARIA_FILES)
+    fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", file, line, function, condition);
+#else
+    printf("%s:%u: %s: Assertion '%s' failed.\n", file, line, function, condition);
+#endif
+    abort();
+}
 
 #define __PRINTF_LEN_NONE 0
 #define __PRINTF_LEN_HH 1
@@ -797,7 +796,6 @@ static int __printf_unfinished_length(const char* text, int length)
 #define __PRINTF_LEN_Z 6
 #define __PRINTF_LEN_T 7
 #define __PRINTF_LEN_CAPITAL_L 8
-#define __PRINTF_PRECISION_LIMIT 18
 #define __PRINTF_CHUNK 240
 
 // Output goes either into the caller's buffer or through a staging chunk on the caller's stack,
@@ -810,31 +808,19 @@ typedef struct __printf_sink
     void* stream;
     int outward;
     int pending;
-    char chunk[__PRINTF_CHUNK + 1];
+    char chunk[__PRINTF_CHUNK];
 } __printf_sink;
 
 static void __printf_flush(__printf_sink* sink)
 {
-#if defined(__CNIDARIA_FILES)
     if (sink->pending == 0)
         return;
+#if defined(__CNIDARIA_FILES)
     __file_write_bytes((FILE*)sink->stream, sink->chunk, (size_t)sink->pending);
-    sink->pending = 0;
 #else
-    int held = __printf_unfinished_length(sink->chunk, sink->pending);
-    int ready = sink->pending - held;
-    int index;
-    char first;
-    if (ready == 0)
-        return;
-    first = sink->chunk[ready];
-    sink->chunk[ready] = 0;
-    __printf(sink->chunk);
-    sink->chunk[ready] = first;
-    for (index = 0; index < held; index++)
-        sink->chunk[index] = sink->chunk[ready + index];
-    sink->pending = held;
+    __host_io(1, sink->chunk, (size_t)sink->pending);
 #endif
+    sink->pending = 0;
 }
 
 static void __printf_open_stream(__printf_sink* sink, void* stream)
@@ -845,14 +831,6 @@ static void __printf_open_stream(__printf_sink* sink, void* stream)
     sink->stream = stream;
     sink->outward = 1;
     sink->pending = 0;
-#if !defined(__CNIDARIA_FILES)
-    while (sink->pending < __printf_carry_length)
-    {
-        sink->chunk[sink->pending] = __printf_carry[sink->pending];
-        sink->pending = sink->pending + 1;
-    }
-    __printf_carry_length = 0;
-#endif
 }
 
 static void __printf_open_buffer(__printf_sink* sink, char* buffer, size_t limit)
@@ -868,16 +846,7 @@ static void __printf_open_buffer(__printf_sink* sink, char* buffer, size_t limit
 static int __printf_close(__printf_sink* sink)
 {
     if (sink->outward != 0)
-    {
         __printf_flush(sink);
-#if !defined(__CNIDARIA_FILES)
-        while (__printf_carry_length < sink->pending)
-        {
-            __printf_carry[__printf_carry_length] = sink->chunk[__printf_carry_length];
-            __printf_carry_length = __printf_carry_length + 1;
-        }
-#endif
-    }
     else if (sink->buffer != (char*)0 && sink->limit != 0)
         sink->buffer[sink->produced < sink->limit - 1 ? sink->produced : sink->limit - 1] = 0;
 
@@ -935,23 +904,27 @@ static int __printf_strlen(const char* text, int precision)
     return length;
 }
 
-static int __printf_pad_write(__printf_sink* sink, const char* text, int length, int left, int zero, int width, char sign, const char* prefix, int prefix_len)
+// The length includes a prefix, but not the sign
+static int __printf_open_field(__printf_sink* sink, int length, int left, int zero, int width, char sign, const char* prefix, int prefix_len)
 {
-    int total = length + prefix_len;
     int written = 0;
-    if (sign != 0)
-        total = total + 1;
-    if (!left && !zero && width > total)
-        written = written + __printf_repeat(sink, ' ', width - total);
+    int padding = width - length - (sign != 0);
+    if (!left && !zero)
+        written = written + __printf_repeat(sink, ' ', padding);
     if (sign != 0)
         written = written + __printf_putchar(sink, sign);
-    if (prefix_len != 0)
-        written = written + __printf_write(sink, prefix, prefix_len);
-    if (!left && zero && width > total)
-        written = written + __printf_repeat(sink, '0', width - total);
+    written = written + __printf_write(sink, prefix, prefix_len);
+    if (!left && zero)
+        written = written + __printf_repeat(sink, '0', padding);
+    return written;
+}
+
+static int __printf_pad_write(__printf_sink* sink, const char* text, int length, int left, int zero, int width, char sign)
+{
+    int written = __printf_open_field(sink, length, left, zero, width, sign, "", 0);
     written = written + __printf_write(sink, text, length);
-    if (left && width > total)
-        written = written + __printf_repeat(sink, ' ', width - total);
+    if (left)
+        written = written + __printf_repeat(sink, ' ', width - written);
     return written;
 }
 
@@ -961,14 +934,14 @@ static int __printf_emit_string(__printf_sink* sink, const char* text, int left,
     if (text == (const char*)0)
         text = "(null)";
     length = __printf_strlen(text, precision);
-    return __printf_pad_write(sink, text, length, left, 0, width, 0, "", 0);
+    return __printf_pad_write(sink, text, length, left, 0, width, 0);
 }
 
 static int __printf_emit_char(__printf_sink* sink, int ch, int left, int width)
 {
     char text[1];
     text[0] = (char)ch;
-    return __printf_pad_write(sink, text, 1, left, 0, width, 0, "", 0);
+    return __printf_pad_write(sink, text, 1, left, 0, width, 0);
 }
 
 static char* __printf_utoa(unsigned long long value, unsigned int base, int upper, char* end, int* length)
@@ -1099,242 +1072,147 @@ static int __printf_emit_integer(__printf_sink* sink, unsigned long long value, 
     return written;
 }
 
-static int __printf_trim_float(char* buffer, int length)
+static int __printf_exponent(int exponent, char letter, int minimum, char* text)
 {
-    int dot = -1;
-    int index = 0;
-    while (index < length)
+    char digits[8];
+    int count = 0;
+    int length = 2;
+    text[0] = letter;
+    text[1] = exponent < 0 ? '-' : '+';
+    if (exponent < 0)
+        exponent = 0 - exponent;
+    do
     {
-        if (buffer[index] == '.')
-            dot = index;
-        index = index + 1;
+        digits[count] = (char)('0' + exponent % 10);
+        count = count + 1;
+        exponent = exponent / 10;
+    } while (exponent != 0 || count < minimum);
+    while (count > 0)
+    {
+        count = count - 1;
+        text[length] = digits[count];
+        length = length + 1;
     }
-    if (dot < 0)
-        return length;
-    while (length > dot + 1 && buffer[length - 1] == '0')
-        length = length - 1;
-    if (length > dot && buffer[length - 1] == '.')
-        length = length - 1;
     return length;
 }
 
-static double __printf_pow10(int precision)
+static int __printf_emit_hex_float(__printf_sink* sink, unsigned long long mantissa, int exponent, int upper, int alt, int zero, int left, int width, int precision, char sign)
 {
-    double value = 1.0;
-    while (precision > 0)
-    {
-        value = value * 10.0;
-        precision = precision - 1;
-    }
-    return value;
-}
-
-static int __printf_fixed_abs(double value, int precision, int alt, char* buffer)
-{
-    double scale;
-    double place = 1.0;
-    int length = 0;
-    int digit;
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char suffix[8];
+    int suffix_len = __printf_exponent(mantissa == 0 ? 0 : exponent + 52, upper ? 'P' : 'p', 1, suffix);
+    int places = 13;
+    int written;
     int index;
 
     if (precision < 0)
-        precision = 6;
-    if (precision > __PRINTF_PRECISION_LIMIT)
-        precision = __PRINTF_PRECISION_LIMIT;
-
-    scale = __printf_pow10(precision);
-    value = value + 0.5 / scale;
-
-    while (place <= value / 10.0 && place < 1000000000000000000.0)
-        place = place * 10.0;
-
-    while (place >= 1.0)
     {
-        digit = (int)(value / place);
-        if (digit > 9)
-            digit = 9;
-        buffer[length] = (char)('0' + digit);
-        length = length + 1;
-        value = value - (double)digit * place;
-        place = place / 10.0;
+        precision = 13;
+        while (precision > 0 && ((mantissa >> (4 * (13 - precision))) & 15) == 0)
+            precision = precision - 1;
     }
-
-    if (length == 0)
+    else if (precision < 13)
     {
-        buffer[length] = '0';
-        length = length + 1;
+        unsigned long long unit = 1ull << (4 * (13 - precision));
+        unsigned long long rest = mantissa & (unit - 1);
+        mantissa = mantissa - rest;
+        if (rest > unit / 2 || (rest == unit / 2 && (mantissa & unit) != 0))
+            mantissa = mantissa + unit;
     }
+    if (precision < places)
+        places = precision;
 
+    written = __printf_open_field(sink, 3 + (precision > 0 || alt) + precision + suffix_len, left, zero, width, sign, upper ? "0X" : "0x", 2);
+    written = written + __printf_putchar(sink, '0' + (int)(mantissa >> 52));
     if (precision > 0 || alt)
-    {
-        buffer[length] = '.';
-        length = length + 1;
-    }
-
-    index = 0;
-    while (index < precision)
-    {
-        value = value * 10.0;
-        digit = (int)value;
-        if (digit > 9)
-            digit = 9;
-        buffer[length] = (char)('0' + digit);
-        length = length + 1;
-        value = value - (double)digit;
-        index = index + 1;
-    }
-    return length;
-}
-
-static int __printf_decimal_exp(double value)
-{
-    int exponent = 0;
-    if (value == 0.0)
-        return 0;
-    while (value >= 10.0 && exponent < 308)
-    {
-        value = value / 10.0;
-        exponent = exponent + 1;
-    }
-    while (value < 1.0 && exponent > -308)
-    {
-        value = value * 10.0;
-        exponent = exponent - 1;
-    }
-    return exponent;
-}
-
-static int __printf_append_dec_exp(int exponent, int upper, char* buffer, int length)
-{
-    char temp[8];
-    int temp_len = 0;
-    int value;
-    if (upper)
-        buffer[length] = 'E';
-    else
-        buffer[length] = 'e';
-    length = length + 1;
-    if (exponent < 0)
-    {
-        buffer[length] = '-';
-        value = 0 - exponent;
-    }
-    else
-    {
-        buffer[length] = '+';
-        value = exponent;
-    }
-    length = length + 1;
-    do
-    {
-        temp[temp_len] = (char)('0' + (value % 10));
-        temp_len = temp_len + 1;
-        value = value / 10;
-    } while (value != 0);
-    while (temp_len < 2)
-    {
-        temp[temp_len] = '0';
-        temp_len = temp_len + 1;
-    }
-    while (temp_len > 0)
-    {
-        temp_len = temp_len - 1;
-        buffer[length] = temp[temp_len];
-        length = length + 1;
-    }
-    return length;
-}
-
-static int __printf_exp_abs(double value, int precision, int alt, int upper, char* buffer)
-{
-    int exponent = __printf_decimal_exp(value);
-    int length;
-    while (value >= 10.0)
-        value = value / 10.0;
-    while (value != 0.0 && value < 1.0)
-        value = value * 10.0;
-    length = __printf_fixed_abs(value, precision, alt, buffer);
-    return __printf_append_dec_exp(exponent, upper, buffer, length);
-}
-
-static int __printf_float_abs(double value, int spec, int precision, int alt, int upper, char* buffer)
-{
-    int exponent;
-    int length;
-    if (precision < 0)
-        precision = 6;
-    if (precision > __PRINTF_PRECISION_LIMIT)
-        precision = __PRINTF_PRECISION_LIMIT;
-
-    if (spec == 'e' || spec == 'E')
-        return __printf_exp_abs(value, precision, alt, upper, buffer);
-
-    if (spec == 'g' || spec == 'G')
-    {
-        if (precision == 0)
-            precision = 1;
-        exponent = __printf_decimal_exp(value);
-        if (exponent < -4 || exponent >= precision)
-        {
-            length = __printf_exp_abs(value, precision - 1, alt, upper, buffer);
-            if (!alt)
-                length = __printf_trim_float(buffer, length);
-            return length;
-        }
-        precision = precision - exponent - 1;
-        if (precision < 0)
-            precision = 0;
-        length = __printf_fixed_abs(value, precision, alt, buffer);
-        if (!alt)
-            length = __printf_trim_float(buffer, length);
-        return length;
-    }
-
-    return __printf_fixed_abs(value, precision, alt, buffer);
+        written = written + __printf_putchar(sink, '.');
+    for (index = 1; index <= places; index++)
+        written = written + __printf_putchar(sink, digits[(mantissa >> (4 * (13 - index))) & 15]);
+    written = written + __printf_repeat(sink, '0', precision - places);
+    written = written + __printf_write(sink, suffix, suffix_len);
+    if (left)
+        written = written + __printf_repeat(sink, ' ', width - written);
+    return written;
 }
 
 static int __printf_emit_float(__printf_sink* sink, double value, int spec, int upper, int alt, int zero, int left, int plus, int space, int width, int precision)
 {
-    char buffer[96];
+    union { double value; unsigned long long bits; } parts;
+    unsigned long long mantissa;
+    int binary;
+    int exponent;
+    int is_scientific;
+    int units;
+    int lowest;
+    int place;
+    int written;
+    int suffix_len = 0;
+    char suffix[8];
     char sign = 0;
-    int length;
+    __decimal number;
 
-    if (value != value)
-    {
-        if (upper)
-            return __printf_pad_write(sink, "NAN", 3, left, 0, width, 0, "", 0);
-        return __printf_pad_write(sink, "nan", 3, left, 0, width, 0, "", 0);
-    }
+    parts.value = value;
+    mantissa = parts.bits & 0xfffffffffffffull;
+    binary = (int)(parts.bits >> 52) & 0x7ff;
+    if (binary == 0x7ff && mantissa != 0)
+        return __printf_pad_write(sink, upper ? "NAN" : "nan", 3, left, 0, width, 0);
 
-    if (value < 0.0 || (value == 0.0 && 1.0 / value < 0.0))
-    {
+    if (parts.bits >> 63 != 0)
         sign = '-';
-        value = 0.0 - value;
-    }
     else if (plus)
         sign = '+';
     else if (space)
         sign = ' ';
+    if (binary == 0x7ff)
+        return __printf_pad_write(sink, upper ? "INF" : "inf", 3, left, 0, width, sign);
 
-    if (value != 0.0 && value / 2.0 == value)
-    {
-        if (upper)
-            return __printf_pad_write(sink, "INF", 3, left, 0, width, sign, "", 0);
-        return __printf_pad_write(sink, "inf", 3, left, 0, width, sign, "", 0);
-    }
-
+    if (binary == 0)
+        binary = 1;
+    else
+        mantissa = mantissa | 0x10000000000000ull;
     if (spec == 'a' || spec == 'A')
+        return __printf_emit_hex_float(sink, mantissa, binary - 1075, upper, alt, zero, left, width, precision, sign);
+
+    if (precision < 0)
+        precision = 6;
+    __decimal_set(&number, mantissa, binary - 1075);
+    exponent = __decimal_exponent(&number);
+    is_scientific = spec == 'e' || spec == 'E';
+    if (spec == 'g' || spec == 'G')
     {
-        int hex_precision = precision;
-        if (hex_precision < 0)
-            hex_precision = 6;
-        length = __printf_exp_abs(value, hex_precision, alt, upper, buffer);
+        if (precision == 0)
+            precision = 1;
+        __decimal_round(&number, exponent - precision + 1);
+        exponent = __decimal_exponent(&number);
+        is_scientific = exponent < -4 || exponent >= precision;
+        precision = is_scientific ? precision - 1 : precision - 1 - exponent;
+        units = is_scientific ? exponent : 0;
+        while (!alt && precision > 0 && __decimal_digit(&number, units - precision) == 0)
+            precision = precision - 1;
     }
     else
     {
-        length = __printf_float_abs(value, spec, precision, alt, upper, buffer);
+        __decimal_round(&number, is_scientific ? exponent - precision : -precision);
+        exponent = __decimal_exponent(&number);
+        units = is_scientific ? exponent : 0;
     }
-    return __printf_pad_write(sink, buffer, length, left, zero, width, sign, "", 0);
+
+    if (is_scientific)
+        suffix_len = __printf_exponent(exponent, upper ? 'E' : 'e', 2, suffix);
+    place = exponent > units ? exponent : units;
+    lowest = units - precision;
+    written = __printf_open_field(sink, place - lowest + 1 + (precision > 0 || alt) + suffix_len, left, zero, width, sign, "", 0);
+    while (place >= lowest)
+    {
+        written = written + __printf_putchar(sink, '0' + __decimal_digit(&number, place));
+        if (place == units && (precision > 0 || alt))
+            written = written + __printf_putchar(sink, '.');
+        place = place - 1;
+    }
+    written = written + __printf_write(sink, suffix, suffix_len);
+    if (left)
+        written = written + __printf_repeat(sink, ' ', width - written);
+    return written;
 }
 
 static void __printf_store_count(va_list* ap, int length, int count)
@@ -1731,61 +1609,3 @@ int puts(const char* text)
     __PRINTF_CONSOLE_UNLOCK();
     return index + 1;
 }
-
-
-// for testing purposes only:
-#if defined(__linux__) && defined(__x86_64__)
-void shutdown(void)
-{
-    __asm__ volatile(
-        "mov eax, 169\n"
-        "syscall"
-        :
-    : [magic1] "{rdi}"(0xfee1deadu), [magic2] "{rsi}"(0x28121969u), [cmd] "{rdx}"(0x4321fedcu), [arg] "{r10}"((void*)0)
-        : "rax", "rcx", "r11", "memory");
-}
-#elif defined(__linux__) && defined(__i386__)
-void shutdown(void)
-{
-    __asm__ volatile(
-        "push ebx\n"
-        "mov eax, 88\n"
-        ".byte 0xcd, 0x80\n"
-        "pop ebx"
-        :
-    : [magic1] "{ebx}"(0xfee1deadu), [magic2] "{ecx}"(0x28121969u), [cmd] "{edx}"(0x4321fedcu), [arg] "{esi}"((void*)0)
-        : "eax", "memory");
-}
-#elif defined(__linux__) && defined(__aarch64__)
-void shutdown(void)
-{
-    __asm__ volatile(
-        "mov x8, #142\n"
-        "svc #0"
-        :
-    : [magic1] "{x0}"(0xfee1deadu), [magic2] "{x1}"(0x28121969u), [cmd] "{x2}"(0x4321fedcu), [arg] "{x3}"((void*)0)
-        : "x8", "memory");
-}
-#elif defined(__linux__) && defined(__arm__)
-void shutdown(void)
-{
-    __asm__ volatile(
-        "mov r7, #88\n"
-        "svc #0"
-        :
-    : [magic1] "{r0}"(0xfee1deadu), [magic2] "{r1}"(0x28121969u), [cmd] "{r2}"(0x4321fedcu), [arg] "{r3}"((void*)0)
-        : "r7", "memory");
-}
-#elif defined(__linux__) && defined(__riscv)
-void shutdown(void)
-{
-    __asm__ volatile(
-        "addi a7, zero, 142\n"
-        "ecall"
-        :
-    : [magic1] "{a0}"(0xfee1deadu), [magic2] "{a1}"(0x28121969u), [cmd] "{a2}"(0x4321fedcu), [arg] "{a3}"((void*)0)
-        : "a7", "memory");
-}
-#elif defined(__linux__)
-void shutdown(void);
-#endif

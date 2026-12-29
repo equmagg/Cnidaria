@@ -10,7 +10,7 @@ public enum BoundNodeKind : byte
     CompilationUnit, Function, Global, Error, Literal, Variable, FunctionReference, Tuple, Array, RepeatArray,
     Unary, Binary, Conversion, Assignment, Call, FieldAccess, Index, Construction, Block, If, Loop, For, Match,
     Return, Break, Continue, Range, Let, ExpressionStatement, ItemStatement, Pattern, MatchArm,
-    LabelStatement, GotoStatement, ConditionalGotoStatement, Panic, Discriminant, ConstantReference, GenericConstant, Length, Subslice, Closure, InlineAsm, Drop, Temporary
+    LabelStatement, GotoStatement, ConditionalGotoStatement, Panic, Discriminant, ConstantReference, GenericConstant, Length, Subslice, Closure, InlineAsm, Drop, Temporary, CleanupStatement, Cleanup
 }
 public enum ConversionKind : byte { None, Identity, Never, MutableToSharedReference, ArrayToSliceReference, ReferenceToPointer, MutableToConstPointer, FunctionToPointer, NumericCast, PointerCast, ClosureToPointer, Unsize }
 public enum ValueCategory : byte { Value, Place, MutablePlace }
@@ -340,21 +340,44 @@ internal sealed record DropPath(LocalSymbol? Flag, bool Moved, ImmutableArray<Dr
     internal static readonly DropPath Owned = new(null, false, []);
 }
 internal readonly record struct DropChild(VariantSymbol? Variant, int Index, DropPath Path);
+// With a start, drops only the elements of an array from there on
 public sealed class BoundDropStatement : BoundStatement
 {
     public BoundExpression Place { get; }
     internal DropPath Path { get; }
     public bool IsCapture { get; }
-    internal BoundDropStatement(SyntaxNode syntax, BoundExpression place, DropPath path, bool capture = false)
-        : base(BoundNodeKind.Drop, syntax, new[] { place }) { Place = place; Path = path; IsCapture = capture; }
+    public BoundExpression? Start { get; }
+    internal BoundDropStatement(SyntaxNode syntax, BoundExpression place, DropPath path, bool capture = false, BoundExpression? start = null)
+        : base(BoundNodeKind.Drop, syntax, start is null ? new[] { place } : new[] { place, start }) { Place = place; Path = path; IsCapture = capture; Start = start; }
+}
+
+// What a panic runs on its way out of the function from some point on, the innermost first
+internal sealed class CleanupNode(ImmutableArray<BoundStatement> statements, CleanupNode? outer)
+{
+    internal ImmutableArray<BoundStatement> Statements { get; } = statements;
+    internal CleanupNode? Outer { get; } = outer;
+}
+// Sets what a panic runs from here on; the expression sets it once it has its value
+public sealed class BoundCleanupStatement : BoundStatement
+{
+    internal CleanupNode? Cleanup { get; }
+    internal BoundCleanupStatement(SyntaxNode syntax, CleanupNode? cleanup) : base(BoundNodeKind.CleanupStatement, syntax) => Cleanup = cleanup;
+}
+public sealed class BoundCleanupExpression : BoundExpression
+{
+    public BoundExpression Value { get; }
+    internal CleanupNode? Cleanup { get; }
+    internal BoundCleanupExpression(BoundExpression value, CleanupNode? cleanup)
+        : base(BoundNodeKind.Cleanup, value.Syntax, value.Type, new[] { value }) { Value = value; Cleanup = cleanup; }
 }
 public sealed class BoundTemporaryExpression : BoundExpression
 {
     public LocalSymbol Temporary { get; }
     public BoundExpression Value { get; }
     public LocalSymbol? Flag { get; }
-    internal BoundTemporaryExpression(SyntaxNode syntax, LocalSymbol temporary, BoundExpression value, LocalSymbol? flag = null)
-        : base(BoundNodeKind.Temporary, syntax, value.Type, new[] { value }, ValueCategory.MutablePlace) { Temporary = temporary; Value = value; Flag = flag; }
+    internal CleanupNode? Cleanup { get; }
+    internal BoundTemporaryExpression(SyntaxNode syntax, LocalSymbol temporary, BoundExpression value, CleanupNode? cleanup, LocalSymbol? flag = null)
+        : base(BoundNodeKind.Temporary, syntax, value.Type, new[] { value }, ValueCategory.MutablePlace) { Temporary = temporary; Value = value; Cleanup = cleanup; Flag = flag; }
 }
 public sealed class BoundPanicExpression : BoundExpression
 {

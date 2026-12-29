@@ -1,0 +1,735 @@
+#pragma once
+
+#include <__memory_base>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string_view>
+
+namespace std
+{
+template<class T, class CharT, class Traits> concept __viewable = is_convertible_v<const T&, basic_string_view<CharT, Traits>> && !is_convertible_v<const T&, const CharT*>;
+
+template<class CharT, class Traits = char_traits<CharT>, class Allocator = allocator<CharT>>
+class basic_string
+{
+    using View = basic_string_view<CharT, Traits>;
+    using Memory = allocator_traits<Allocator>;
+    using Search = __text_search<CharT, Traits>;
+    static constexpr size_t LocalCapacity = 16 / sizeof(CharT) - 1;
+
+public:
+    using traits_type = Traits;
+    using value_type = CharT;
+    using allocator_type = Allocator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using pointer = CharT*;
+    using const_pointer = const CharT*;
+    using reference = CharT&;
+    using const_reference = const CharT&;
+    using iterator = __pointer_iterator<CharT, basic_string>;
+    using const_iterator = __pointer_iterator<const CharT, basic_string>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    static constexpr size_t npos = static_cast<size_t>(-1);
+
+    basic_string() noexcept(is_nothrow_default_constructible_v<Allocator>) : basic_string(Allocator()) {}
+    explicit basic_string(const Allocator& allocator) noexcept : _data(_local), _size(0), _allocator(allocator) { _local[0] = CharT(); }
+    basic_string(const CharT* text, size_t size, const Allocator& allocator = Allocator()) : _allocator(allocator) { create(text, size); }
+    template<class A = Allocator> requires __allocator<A>
+    basic_string(const CharT* text, const Allocator& allocator = Allocator()) : _allocator(allocator) { create(text, Traits::length(text)); }
+    template<class A = Allocator> requires __allocator<A>
+    basic_string(size_t count, CharT value, const Allocator& allocator = Allocator()) : _allocator(allocator) { Traits::assign(create(count), count, value); }
+    template<class It> requires __input_iterator<It>
+    basic_string(It first, It last, const Allocator& allocator = Allocator()) : basic_string(allocator) { append(first, last); }
+    basic_string(initializer_list<CharT> list, const Allocator& allocator = Allocator()) : basic_string(list.begin(), list.size(), allocator) {}
+    basic_string(const basic_string& other, size_t position, const Allocator& allocator = Allocator()) : basic_string(View(other).substr(position), allocator) {}
+    basic_string(const basic_string& other, size_t position, size_t count, const Allocator& allocator = Allocator()) : basic_string(View(other).substr(position, count), allocator) {}
+    template<class T> requires __viewable<T, CharT, Traits>
+    explicit basic_string(const T& text, const Allocator& allocator = Allocator()) : _allocator(allocator)
+    {
+        const View view = text;
+        create(view.data(), view.size());
+    }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string(const T& text, size_t position, size_t count, const Allocator& allocator = Allocator()) : basic_string(View(text).substr(position, count), allocator) {}
+    basic_string(nullptr_t) = delete;
+
+    basic_string(const basic_string& other) : _allocator(Memory::select_on_container_copy_construction(other._allocator)) { create(other._data, other._size); }
+    basic_string(const basic_string& other, const Allocator& allocator) : _allocator(allocator) { create(other._data, other._size); }
+    basic_string(basic_string&& other) noexcept : _allocator(std::move(other._allocator)) { take(other); }
+    ~basic_string() { release(); }
+
+    basic_string& operator=(const basic_string& other)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (Memory::propagate_on_container_copy_assignment::value)
+        {
+            if (_allocator != other._allocator)
+            {
+                release();
+                reset();
+            }
+
+            _allocator = other._allocator;
+        }
+
+        return assign(other._data, other._size);
+    }
+
+    basic_string& operator=(basic_string&& other) noexcept(Memory::propagate_on_container_move_assignment::value || Memory::is_always_equal::value)
+    {
+        if (this == &other)
+            return *this;
+        if constexpr (!Memory::propagate_on_container_move_assignment::value && !Memory::is_always_equal::value)
+        {
+            if (_allocator != other._allocator)
+                return assign(other._data, other._size);
+        }
+
+        release();
+        if constexpr (Memory::propagate_on_container_move_assignment::value)
+            _allocator = std::move(other._allocator);
+        take(other);
+        return *this;
+    }
+
+    basic_string& operator=(const CharT* text) { return assign(text); }
+    basic_string& operator=(CharT value) { return assign(&value, 1); }
+    basic_string& operator=(initializer_list<CharT> list) { return assign(list.begin(), list.size()); }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string& operator=(const T& text) { return assign(text); }
+
+    operator View() const noexcept { return View(_data, _size); }
+    allocator_type get_allocator() const noexcept { return _allocator; }
+
+    // Elements
+    iterator begin() noexcept { return iterator(_data); }
+    const_iterator begin() const noexcept { return const_iterator(_data); }
+    iterator end() noexcept { return iterator(_data + _size); }
+    const_iterator end() const noexcept { return const_iterator(_data + _size); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+    const_reverse_iterator crend() const noexcept { return rend(); }
+
+    size_t size() const noexcept { return _size; }
+    size_t length() const noexcept { return _size; }
+    size_t capacity() const noexcept { return is_local() ? LocalCapacity : _capacity; }
+    size_t max_size() const noexcept { return Memory::max_size(_allocator) - 1; }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+    CharT* data() noexcept { return _data; }
+    const CharT* data() const noexcept { return _data; }
+    const CharT* c_str() const noexcept { return _data; }
+    CharT& operator[](size_t index) { return _data[index]; }
+    const CharT& operator[](size_t index) const { return _data[index]; }
+    CharT& at(size_t index)
+    {
+        check(index < _size, "string::at");
+        return _data[index];
+    }
+    const CharT& at(size_t index) const
+    {
+        check(index < _size, "string::at");
+        return _data[index];
+    }
+    CharT& front() { return _data[0]; }
+    const CharT& front() const { return _data[0]; }
+    CharT& back() { return _data[_size - 1]; }
+    const CharT& back() const { return _data[_size - 1]; }
+
+    // Size
+    void reserve(size_t capacity)
+    {
+        if (capacity > this->capacity())
+            reallocate(capacity);
+    }
+
+    void shrink_to_fit()
+    {
+        if (!is_local() && _size < _capacity)
+            reallocate(_size);
+    }
+
+    void resize(size_t size, CharT value = CharT())
+    {
+        if (size > _size)
+            append(size - _size, value);
+        else
+            set_size(size);
+    }
+
+    template<class F>
+    void resize_and_overwrite(size_t size, F function)
+    {
+        reserve(size);
+        set_size(static_cast<size_t>(std::move(function)(_data, size)));
+    }
+
+    void clear() noexcept { set_size(0); }
+
+    // Changes
+    void push_back(CharT value)
+    {
+        const size_t size = _size;
+        if (size == capacity())
+            grow(size + 1);
+        _data[size] = value;
+        set_size(size + 1);
+    }
+    void pop_back() { set_size(_size - 1); }
+
+    basic_string& append(const CharT* text, size_t count) { return replace_part(_size, 0, text, count); }
+    basic_string& append(const CharT* text) { return append(text, Traits::length(text)); }
+    basic_string& append(const basic_string& other) { return append(other._data, other._size); }
+    basic_string& append(const basic_string& other, size_t position, size_t count = npos) { return append(View(other).substr(position, count)); }
+    basic_string& append(size_t count, CharT value)
+    {
+        Traits::assign(open(_size, 0, count), count, value);
+        return *this;
+    }
+    basic_string& append(initializer_list<CharT> list) { return append(list.begin(), list.size()); }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string& append(const T& text)
+    {
+        const View view = text;
+        return append(view.data(), view.size());
+    }
+    template<class It> requires __input_iterator<It>
+    basic_string& append(It first, It last)
+    {
+        if constexpr (__is_contiguous<It> && is_same_v<__value_of<It>, CharT>)
+        {
+            append(std::to_address(first), static_cast<size_t>(last - first));
+        }
+        else
+        {
+            for (; first != last; ++first)
+                push_back(static_cast<CharT>(*first));
+        }
+
+        return *this;
+    }
+
+    basic_string& operator+=(const basic_string& other) { return append(other._data, other._size); }
+    basic_string& operator+=(const CharT* text) { return append(text); }
+    basic_string& operator+=(CharT value)
+    {
+        push_back(value);
+        return *this;
+    }
+    basic_string& operator+=(initializer_list<CharT> list) { return append(list); }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string& operator+=(const T& text) { return append(text); }
+
+    basic_string& assign(const CharT* text, size_t count) { return replace_part(0, _size, text, count); }
+    basic_string& assign(const CharT* text) { return assign(text, Traits::length(text)); }
+    basic_string& assign(const basic_string& other) { return *this = other; }
+    basic_string& assign(basic_string&& other) noexcept { return *this = std::move(other); }
+    basic_string& assign(const basic_string& other, size_t position, size_t count = npos) { return assign(View(other).substr(position, count)); }
+    basic_string& assign(size_t count, CharT value)
+    {
+        Traits::assign(open(0, _size, count), count, value);
+        return *this;
+    }
+    basic_string& assign(initializer_list<CharT> list) { return assign(list.begin(), list.size()); }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string& assign(const T& text)
+    {
+        const View view = text;
+        return assign(view.data(), view.size());
+    }
+    template<class It> requires __input_iterator<It>
+    basic_string& assign(It first, It last) { return *this = basic_string(first, last, _allocator); }
+
+    basic_string& insert(size_t position, const CharT* text, size_t count)
+    {
+        check(position <= _size, "string::insert");
+        return replace_part(position, 0, text, count);
+    }
+    basic_string& insert(size_t position, const CharT* text) { return insert(position, text, Traits::length(text)); }
+    basic_string& insert(size_t position, const basic_string& other) { return insert(position, other._data, other._size); }
+    basic_string& insert(size_t position, const basic_string& other, size_t position2, size_t count = npos) { return insert(position, View(other).substr(position2, count)); }
+    basic_string& insert(size_t position, size_t count, CharT value)
+    {
+        check(position <= _size, "string::insert");
+        Traits::assign(open(position, 0, count), count, value);
+        return *this;
+    }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string& insert(size_t position, const T& text)
+    {
+        const View view = text;
+        return insert(position, view.data(), view.size());
+    }
+    iterator insert(const_iterator position, size_t count, CharT value)
+    {
+        const size_t index = index_of(position);
+        insert(index, count, value);
+        return begin() + index;
+    }
+    iterator insert(const_iterator position, CharT value) { return insert(position, size_t(1), value); }
+    template<class It> requires __input_iterator<It>
+    iterator insert(const_iterator position, It first, It last)
+    {
+        const size_t index = index_of(position);
+        const basic_string text(first, last, _allocator);
+        insert(index, text);
+        return begin() + index;
+    }
+    iterator insert(const_iterator position, initializer_list<CharT> list) { return insert(position, list.begin(), list.end()); }
+
+    basic_string& erase(size_t position = 0, size_t count = npos)
+    {
+        check(position <= _size, "string::erase");
+        open(position, std::min(count, _size - position), 0);
+        return *this;
+    }
+    iterator erase(const_iterator position)
+    {
+        const size_t index = index_of(position);
+        open(index, 1, 0);
+        return begin() + index;
+    }
+    iterator erase(const_iterator first, const_iterator last)
+    {
+        const size_t index = index_of(first);
+        open(index, static_cast<size_t>(last - first), 0);
+        return begin() + index;
+    }
+
+    basic_string& replace(size_t position, size_t count, const CharT* text, size_t count2)
+    {
+        check(position <= _size, "string::replace");
+        return replace_part(position, std::min(count, _size - position), text, count2);
+    }
+    basic_string& replace(size_t position, size_t count, const CharT* text) { return replace(position, count, text, Traits::length(text)); }
+    basic_string& replace(size_t position, size_t count, const basic_string& other) { return replace(position, count, other._data, other._size); }
+    basic_string& replace(size_t position, size_t count, const basic_string& other, size_t position2, size_t count2 = npos) { return replace(position, count, View(other).substr(position2, count2)); }
+    basic_string& replace(size_t position, size_t count, size_t count2, CharT value)
+    {
+        check(position <= _size, "string::replace");
+        Traits::assign(open(position, std::min(count, _size - position), count2), count2, value);
+        return *this;
+    }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string& replace(size_t position, size_t count, const T& text)
+    {
+        const View view = text;
+        return replace(position, count, view.data(), view.size());
+    }
+    template<class T> requires __viewable<T, CharT, Traits>
+    basic_string& replace(const_iterator first, const_iterator last, const T& text) { return replace(index_of(first), static_cast<size_t>(last - first), text); }
+    basic_string& replace(const_iterator first, const_iterator last, const basic_string& text) { return replace(index_of(first), static_cast<size_t>(last - first), text); }
+    basic_string& replace(const_iterator first, const_iterator last, const CharT* text) { return replace(index_of(first), static_cast<size_t>(last - first), text); }
+    template<class It> requires __input_iterator<It>
+    basic_string& replace(const_iterator first, const_iterator last, It first2, It last2) { return replace(first, last, basic_string(first2, last2, _allocator)); }
+
+    void swap(basic_string& other) noexcept
+    {
+        if (this == &other)
+            return;
+        basic_string previous(std::move(other));
+        other.take(*this);
+        take(previous);
+        if constexpr (Memory::propagate_on_container_swap::value)
+            std::swap(_allocator, other._allocator);
+    }
+
+    // Queries
+    size_t copy(CharT* target, size_t count, size_t position = 0) const { return View(*this).copy(target, count, position); }
+    basic_string substr(size_t position = 0, size_t count = npos) const { return basic_string(View(*this).substr(position, count)); }
+
+    int compare(const basic_string& other) const noexcept { return View(*this).compare(View(other)); }
+    int compare(const CharT* text) const { return View(*this).compare(text); }
+    int compare(size_t position, size_t count, const basic_string& other) const { return View(*this).compare(position, count, View(other)); }
+    int compare(size_t position, size_t count, const basic_string& other, size_t position2, size_t count2 = npos) const { return View(*this).compare(position, count, View(other), position2, count2); }
+    int compare(size_t position, size_t count, const CharT* text) const { return View(*this).compare(position, count, text); }
+    int compare(size_t position, size_t count, const CharT* text, size_t count2) const { return View(*this).compare(position, count, text, count2); }
+    template<class T> requires __viewable<T, CharT, Traits>
+    int compare(const T& text) const { return View(*this).compare(View(text)); }
+
+    bool starts_with(View text) const noexcept { return View(*this).starts_with(text); }
+    bool starts_with(CharT value) const noexcept { return View(*this).starts_with(value); }
+    bool starts_with(const CharT* text) const { return View(*this).starts_with(text); }
+    bool ends_with(View text) const noexcept { return View(*this).ends_with(text); }
+    bool ends_with(CharT value) const noexcept { return View(*this).ends_with(value); }
+    bool ends_with(const CharT* text) const { return View(*this).ends_with(text); }
+    bool contains(View text) const noexcept { return View(*this).contains(text); }
+    bool contains(CharT value) const noexcept { return View(*this).contains(value); }
+    bool contains(const CharT* text) const { return View(*this).contains(text); }
+
+#define __STRING_SEARCH(name, start) \
+    size_t name(const basic_string& text, size_t position = start) const noexcept { return View(*this).name(View(text), position); } \
+    size_t name(const CharT* text, size_t position, size_t count) const { return View(*this).name(text, position, count); } \
+    size_t name(const CharT* text, size_t position = start) const { return View(*this).name(text, position); } \
+    size_t name(CharT value, size_t position = start) const noexcept { return View(*this).name(value, position); } \
+    template<class T> requires __viewable<T, CharT, Traits> \
+    size_t name(const T& text, size_t position = start) const { return View(*this).name(View(text), position); }
+
+    __STRING_SEARCH(find, 0)
+    __STRING_SEARCH(rfind, npos)
+    __STRING_SEARCH(find_first_of, 0)
+    __STRING_SEARCH(find_last_of, npos)
+    __STRING_SEARCH(find_first_not_of, 0)
+    __STRING_SEARCH(find_last_not_of, npos)
+#undef __STRING_SEARCH
+
+private:
+    bool is_local() const noexcept { return _data == _local; }
+    size_t index_of(const_iterator position) const noexcept { return static_cast<size_t>(position.base() - _data); }
+
+    static void check(bool isValid, const char* where)
+    {
+        if (!isValid)
+            __throw_out_of_range(where);
+    }
+
+    void set_size(size_t size) noexcept
+    {
+        _size = size;
+        _data[size] = CharT();
+    }
+
+    void reset() noexcept
+    {
+        _data = _local;
+        set_size(0);
+    }
+
+    void release() noexcept
+    {
+        if (!is_local())
+            Memory::deallocate(_allocator, _data, _capacity + 1);
+    }
+
+    CharT* create(size_t size)
+    {
+        _data = _local;
+        if (size > LocalCapacity)
+        {
+            if (size > max_size())
+                __throw_length_error("string");
+            _data = Memory::allocate(_allocator, size + 1);
+            _capacity = size;
+        }
+
+        set_size(size);
+        return _data;
+    }
+    void create(const CharT* text, size_t size) { Traits::copy(create(size), text, size); }
+
+    // Overwrites this string, whose memory is already gone
+    void take(basic_string& other) noexcept
+    {
+        if (other.is_local())
+        {
+            _data = _local;
+            Traits::copy(_local, other._local, LocalCapacity + 1);
+        }
+        else
+        {
+            _data = other._data;
+            _capacity = other._capacity;
+        }
+
+        _size = other._size;
+        other.reset();
+    }
+
+    void reallocate(size_t capacity)
+    {
+        CharT* previous = _data;
+        const size_t previousCapacity = _capacity;
+        const bool wasLocal = is_local();
+        if (capacity <= LocalCapacity)
+        {
+            _data = _local;
+        }
+        else
+        {
+            if (capacity > max_size())
+                __throw_length_error("string");
+            _data = Memory::allocate(_allocator, capacity + 1);
+        }
+
+        Traits::copy(_data, previous, _size + 1);
+        if (capacity > LocalCapacity)
+            _capacity = capacity;
+        if (!wasLocal)
+            Memory::deallocate(_allocator, previous, previousCapacity + 1);
+    }
+
+    void grow(size_t size) { reallocate(std::max(size, std::min(2 * capacity(), max_size()))); }
+
+    // Replaces a part by as many characters as the caller will write
+    CharT* open(size_t position, size_t count, size_t newCount)
+    {
+        const size_t size = _size;
+        const size_t rest = size - position - count;
+        if (newCount > max_size() - (size - count))
+            __throw_length_error("string");
+        if (size - count + newCount > capacity())
+            grow(size - count + newCount);
+        if (rest != 0 && count != newCount)
+            Traits::move(_data + position + newCount, _data + position + count, rest);
+        set_size(size - count + newCount);
+        return _data + position;
+    }
+
+    // The text can be a part of this string
+    basic_string& replace_part(size_t position, size_t count, const CharT* text, size_t newCount)
+    {
+        if (text >= _data && text <= _data + _size && newCount != 0)
+        {
+            const basic_string copy(text, newCount, _allocator);
+            Traits::copy(open(position, count, newCount), copy._data, newCount);
+        }
+        else
+        {
+            Traits::copy(open(position, count, newCount), text, newCount);
+        }
+
+        return *this;
+    }
+
+    CharT* _data;
+    size_t _size;
+    union
+    {
+        CharT _local[LocalCapacity + 1];
+        size_t _capacity;
+    };
+    [[no_unique_address]] Allocator _allocator;
+};
+
+template<class It, class A = allocator<__value_of<It>>> basic_string(It, It, A = A()) -> basic_string<__value_of<It>, char_traits<__value_of<It>>, A>;
+template<class CharT, class Traits> basic_string(basic_string_view<CharT, Traits>) -> basic_string<CharT, Traits>;
+
+template<class CharT, class Traits, class A>
+basic_string<CharT, Traits, A> __concatenate_text(const CharT* left, size_t leftSize, const CharT* right, size_t rightSize, const A& allocator)
+{
+    basic_string<CharT, Traits, A> result(allocator);
+    result.reserve(leftSize + rightSize);
+    result.append(left, leftSize);
+    result.append(right, rightSize);
+    return result;
+}
+
+template<class C, class T, class A> basic_string<C, T, A> operator+(const basic_string<C, T, A>& left, const basic_string<C, T, A>& right)
+{
+    return std::__concatenate_text<C, T, A>(left.data(), left.size(), right.data(), right.size(), left.get_allocator());
+}
+template<class C, class T, class A> basic_string<C, T, A> operator+(const basic_string<C, T, A>& left, const C* right)
+{
+    return std::__concatenate_text<C, T, A>(left.data(), left.size(), right, T::length(right), left.get_allocator());
+}
+template<class C, class T, class A> basic_string<C, T, A> operator+(const basic_string<C, T, A>& left, C right)
+{
+    return std::__concatenate_text<C, T, A>(left.data(), left.size(), &right, 1, left.get_allocator());
+}
+template<class C, class T, class A> basic_string<C, T, A> operator+(const C* left, const basic_string<C, T, A>& right)
+{
+    return std::__concatenate_text<C, T, A>(left, T::length(left), right.data(), right.size(), right.get_allocator());
+}
+template<class C, class T, class A> basic_string<C, T, A> operator+(C left, const basic_string<C, T, A>& right)
+{
+    return std::__concatenate_text<C, T, A>(&left, 1, right.data(), right.size(), right.get_allocator());
+}
+template<class C, class T, class A> basic_string<C, T, A> operator+(basic_string<C, T, A>&& left, const basic_string<C, T, A>& right) { return std::move(left.append(right)); }
+template<class C, class T, class A> basic_string<C, T, A> operator+(basic_string<C, T, A>&& left, basic_string<C, T, A>&& right) { return std::move(left.append(right)); }
+template<class C, class T, class A> basic_string<C, T, A> operator+(basic_string<C, T, A>&& left, const C* right) { return std::move(left.append(right)); }
+template<class C, class T, class A> basic_string<C, T, A> operator+(basic_string<C, T, A>&& left, C right)
+{
+    left.push_back(right);
+    return std::move(left);
+}
+template<class C, class T, class A> basic_string<C, T, A> operator+(const basic_string<C, T, A>& left, basic_string<C, T, A>&& right) { return std::move(right.insert(0, left)); }
+template<class C, class T, class A> basic_string<C, T, A> operator+(const C* left, basic_string<C, T, A>&& right) { return std::move(right.insert(0, left)); }
+template<class C, class T, class A> basic_string<C, T, A> operator+(C left, basic_string<C, T, A>&& right) { return std::move(right.insert(0, 1, left)); }
+
+template<class C, class T, class A> bool operator==(const basic_string<C, T, A>& left, const basic_string<C, T, A>& right) noexcept
+{
+    return left.size() == right.size() && T::compare(left.data(), right.data(), left.size()) == 0;
+}
+template<class C, class T, class A> bool operator==(const basic_string<C, T, A>& left, const C* right) { return basic_string_view<C, T>(left) == basic_string_view<C, T>(right); }
+template<class C, class T, class A> typename T::comparison_category operator<=>(const basic_string<C, T, A>& left, const basic_string<C, T, A>& right) noexcept
+{
+    return basic_string_view<C, T>(left) <=> basic_string_view<C, T>(right);
+}
+template<class C, class T, class A> typename T::comparison_category operator<=>(const basic_string<C, T, A>& left, const C* right)
+{
+    return basic_string_view<C, T>(left) <=> basic_string_view<C, T>(right);
+}
+
+template<class C, class T, class A> void swap(basic_string<C, T, A>& left, basic_string<C, T, A>& right) noexcept { left.swap(right); }
+template<class C, class T, class A, class Predicate> size_t erase_if(basic_string<C, T, A>& text, Predicate predicate)
+{
+    const size_t size = text.size();
+    text.erase(std::__remove_if(text.begin(), text.end(), predicate), text.end());
+    return size - text.size();
+}
+template<class C, class T, class A, class U> size_t erase(basic_string<C, T, A>& text, const U& value)
+{
+    return std::erase_if(text, [&](const C& item) { return item == value; });
+}
+
+// Input and output
+template<class C, class T, class A> basic_ostream<C, T>& operator<<(basic_ostream<C, T>& stream, const basic_string<C, T, A>& text) { return stream.__write_padded(text.data(), text.size()); }
+
+template<class C, class T, class A> basic_istream<C, T>& operator>>(basic_istream<C, T>& stream, basic_string<C, T, A>& text)
+{
+    const typename basic_istream<C, T>::sentry ready(stream);
+    if (ready)
+    {
+        const size_t limit = stream.width() > 0 ? static_cast<size_t>(stream.width()) : text.max_size();
+        text.clear();
+        stream.__read_word([&](C value)
+        {
+            if (text.size() >= limit)
+                return false;
+            text.push_back(value);
+            return true;
+        });
+    }
+
+    return stream;
+}
+
+template<class C, class T, class A> basic_istream<C, T>& getline(basic_istream<C, T>& stream, basic_string<C, T, A>& text, C delimiter)
+{
+    const typename basic_istream<C, T>::sentry ready(stream, true);
+    if (!ready)
+        return stream;
+
+    text.clear();
+    for (;;)
+    {
+        const typename T::int_type value = stream.rdbuf()->sbumpc();
+        if (T::eq_int_type(value, T::eof()))
+        {
+            stream.setstate(text.empty() ? ios_base::eofbit | ios_base::failbit : ios_base::eofbit);
+            break;
+        }
+
+        if (T::eq_int_type(value, T::to_int_type(delimiter)))
+            break;
+        text.push_back(T::to_char_type(value));
+    }
+
+    return stream;
+}
+template<class C, class T, class A> basic_istream<C, T>& getline(basic_istream<C, T>& stream, basic_string<C, T, A>& text) { return std::getline(stream, text, C('\n')); }
+template<class C, class T, class A> basic_istream<C, T>& getline(basic_istream<C, T>&& stream, basic_string<C, T, A>& text) { return std::getline(stream, text, C('\n')); }
+
+using string = basic_string<char>;
+using wstring = basic_string<wchar_t>;
+using u8string = basic_string<char8_t>;
+using u16string = basic_string<char16_t>;
+using u32string = basic_string<char32_t>;
+
+template<class C, class T, class A>
+struct hash<basic_string<C, T, A>>
+{
+    size_t operator()(const basic_string<C, T, A>& text) const noexcept { return hash<basic_string_view<C, T>>()(text); }
+};
+
+inline namespace literals
+{
+inline namespace string_literals
+{
+inline string operator""s(const char* text, size_t size) { return string(text, size); }
+inline wstring operator""s(const wchar_t* text, size_t size) { return wstring(text, size); }
+inline u8string operator""s(const char8_t* text, size_t size) { return u8string(text, size); }
+inline u16string operator""s(const char16_t* text, size_t size) { return u16string(text, size); }
+inline u32string operator""s(const char32_t* text, size_t size) { return u32string(text, size); }
+}
+}
+
+// Numbers
+/// <summary>Writes the digits of a number in front of an end, and gives their start</summary>
+template<class T>
+char* __write_digits(char* end, T value, unsigned int base = 10, const char* digits = "0123456789abcdef")
+{
+    do
+    {
+        *--end = digits[value % base];
+        value /= base;
+    }
+    while (value != 0);
+    return end;
+}
+
+template<class T>
+string __integer_to_string(T value)
+{
+    using Number = make_unsigned_t<T>;
+    char buffer[sizeof(T) * 3 + 1];
+    char* end = buffer + sizeof(buffer);
+    char* start = std::__write_digits(end, value < 0 ? Number(0) - static_cast<Number>(value) : static_cast<Number>(value));
+    if (value < 0)
+        *--start = '-';
+    return string(start, static_cast<size_t>(end - start));
+}
+
+inline string to_string(int value) { return std::__integer_to_string(value); }
+inline string to_string(unsigned int value) { return std::__integer_to_string(value); }
+inline string to_string(long value) { return std::__integer_to_string(value); }
+inline string to_string(unsigned long value) { return std::__integer_to_string(value); }
+inline string to_string(long long value) { return std::__integer_to_string(value); }
+inline string to_string(unsigned long long value) { return std::__integer_to_string(value); }
+
+inline string to_string(double value)
+{
+    string result;
+    const int size = snprintf(nullptr, 0, "%f", value);
+    result.resize(static_cast<size_t>(size));
+    snprintf(result.data(), static_cast<size_t>(size) + 1, "%f", value);
+    return result;
+}
+inline string to_string(float value) { return std::to_string(static_cast<double>(value)); }
+inline string to_string(long double value) { return std::to_string(static_cast<double>(value)); }
+
+template<class T, class F>
+T __parse_number(const string& text, size_t* position, const char* where, F parse)
+{
+    const char* start = text.c_str();
+    char* end;
+    int& error = errno;
+    const int previous = error;
+    error = 0;
+    const T value = parse(start, &end);
+    const bool isOutOfRange = error == ERANGE;
+    error = previous;
+    if (end == start)
+        __throw_invalid_argument(where);
+    if (isOutOfRange)
+        __throw_out_of_range(where);
+    if (position != nullptr)
+        *position = static_cast<size_t>(end - start);
+    return value;
+}
+
+inline long stol(const string& text, size_t* position = nullptr, int base = 10) { return std::__parse_number<long>(text, position, "stol", [=](const char* start, char** end) { return strtol(start, end, base); }); }
+inline unsigned long stoul(const string& text, size_t* position = nullptr, int base = 10) { return std::__parse_number<unsigned long>(text, position, "stoul", [=](const char* start, char** end) { return strtoul(start, end, base); }); }
+inline long long stoll(const string& text, size_t* position = nullptr, int base = 10) { return std::__parse_number<long long>(text, position, "stoll", [=](const char* start, char** end) { return strtoll(start, end, base); }); }
+inline unsigned long long stoull(const string& text, size_t* position = nullptr, int base = 10) { return std::__parse_number<unsigned long long>(text, position, "stoull", [=](const char* start, char** end) { return strtoull(start, end, base); }); }
+inline double stod(const string& text, size_t* position = nullptr) { return std::__parse_number<double>(text, position, "stod", [](const char* start, char** end) { return strtod(start, end); }); }
+inline float stof(const string& text, size_t* position = nullptr) { return std::__parse_number<float>(text, position, "stof", [](const char* start, char** end) { return strtof(start, end); }); }
+inline long double stold(const string& text, size_t* position = nullptr) { return std::stod(text, position); }
+
+inline int stoi(const string& text, size_t* position = nullptr, int base = 10)
+{
+    const long value = std::__parse_number<long>(text, position, "stoi", [=](const char* start, char** end) { return strtol(start, end, base); });
+    if (value != static_cast<int>(value))
+        __throw_out_of_range("stoi");
+    return static_cast<int>(value);
+}
+}

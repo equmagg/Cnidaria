@@ -5,6 +5,7 @@ using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using System.Xml.Linq;
 
 namespace Cnidaria.Cs
@@ -61,8 +62,10 @@ namespace Cnidaria.Cs
         private int _liveInstantiatedTypeVersion;
         private int _finalizerScanVersion = -1;
         private int _virtualTargetScanVersion;
-        public GenTreeBuilder(IReadOnlyDictionary<string, RuntimeModule> modules, RuntimeTypeSystem rts)
+        private readonly CancellationToken _cancellationToken;
+        public GenTreeBuilder(IReadOnlyDictionary<string, RuntimeModule> modules, RuntimeTypeSystem rts, CancellationToken cancellationToken = default)
         {
+            _cancellationToken = cancellationToken;
             _modules = modules ?? throw new ArgumentNullException(nameof(modules));
             _rts = rts ?? throw new ArgumentNullException(nameof(rts));
         }
@@ -81,8 +84,9 @@ namespace Cnidaria.Cs
             IReadOnlyDictionary<string, RuntimeModule> modules,
             RuntimeTypeSystem rts,
             RuntimeModule entryModule,
-            ImmutableArray<int> entryMethodTokens)
-            => new GenTreeBuilder(modules, rts).BuildReachable(entryModule, entryMethodTokens);
+            ImmutableArray<int> entryMethodTokens,
+            CancellationToken cancellationToken = default)
+            => new GenTreeBuilder(modules, rts, cancellationToken).BuildReachable(entryModule, entryMethodTokens);
         public GenTreeProgram BuildAllBodies()
         {
             IndexBodies();
@@ -352,6 +356,7 @@ namespace Cnidaria.Cs
             if (_built.TryGetValue(method.MethodId, out var cached))
                 return cached;
 
+            _cancellationToken.ThrowIfCancellationRequested();
             var builder = new GenTreeMethodBuilder(_rts, module, body, method);
             var result = builder.Build();
 

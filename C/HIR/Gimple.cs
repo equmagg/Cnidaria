@@ -54,6 +54,7 @@ public static class GimplePipeline
     private static ControlFlowGraph Prepare(GimpleTree gimpleTree, GimplePipelineOptions options)
     {
         var compilationOptions = gimpleTree.SemanticModel.Compilation.Options;
+        compilationOptions.CancellationToken.ThrowIfCancellationRequested();
         var inlinedTree = Inliner.Inline(gimpleTree, compilationOptions.Inlining);
         var replacedTree = options.Ssa.PromoteTemporaries
             ? ScalarReplacement.Replace(inlinedTree, options.ScalarReplacement) : inlinedTree;
@@ -103,6 +104,8 @@ public enum GimpleNodeKind : ushort
     SwitchStatement,
     ReturnStatement,
     AsmStatement,
+    LandingPadStatement,
+    ResumeStatement,
     NopStatement,
 
     SymbolValue,
@@ -746,12 +749,47 @@ public sealed class GimpleAssignStatement : GimpleStatement
 /// <remarks>The object is the call's first argument; the callee is the value loaded from the slot</remarks>
 public sealed record GimpleVirtualTarget(QualifiedType Class, int Token);
 
+/// <summary>Says where an exception goes that leaves a call</summary>
+/// <remarks>Only a landing pad is part of the graph, so a call protected by nothing or by a terminate region stays inside its block</remarks>
+public sealed class GimpleUnwind
+{
+    /// <summary>The exception continues into the caller of this function</summary>
+    public static GimpleUnwind Caller { get; } = new GimpleUnwind(null, null);
+    /// <summary>The callee is known not to throw</summary>
+    public static GimpleUnwind Never { get; } = new GimpleUnwind(null, null);
+    /// <summary>The exception may not leave and ends the program</summary>
+    public static GimpleUnwind Terminate { get; } = new GimpleUnwind(null, null);
+
+    /// <summary>Gets the block that receives the exception, or null when no block of this function does</summary>
+    public GimpleLabel? LandingPad { get; }
+    /// <summary>Gets the block a call with a landing pad returns to, or null when it never returns</summary>
+    public GimpleLabel? Normal { get; }
+
+    private GimpleUnwind(GimpleLabel? landingPad, GimpleLabel? normal)
+    {
+        LandingPad = landingPad;
+        Normal = normal;
+    }
+
+    public static GimpleUnwind To(GimpleLabel landingPad, GimpleLabel? normal)
+        => new GimpleUnwind(landingPad ?? throw new ArgumentNullException(nameof(landingPad)), normal);
+
+    public override string ToString()
+        => LandingPad is not null ? $"unwind {LandingPad}"
+            : ReferenceEquals(this, Never) ? "nothrow"
+            : ReferenceEquals(this, Terminate) ? "unwind terminate"
+            : "unwind caller";
+}
+
 /// <summary>Invokes a callee with ordered arguments and optionally stores the result</summary>
-/// <remarks>Calls never nest inside another statement so side effects stay explicitly sequenced</remarks>
+/// <remarks>
+/// Calls never nest inside another statement so side effects stay explicitly sequenced. A call with a landing pad ends its
+/// block, and its result is a temporary or storage since the landing pad must still see the old value of a variable
+/// </remarks>
 public sealed class GimpleCallStatement : GimpleStatement
 {
     public override GimpleNodeKind Kind => GimpleNodeKind.CallStatement;
-    public override bool IsTerminator => IsNoReturn;
+    public override bool IsTerminator => IsNoReturn || Unwind.LandingPad is not null;
 
     /// <summary>Gets the destination of the call result or null when the result is discarded</summary>
     public GimplePlace? Lhs { get; }
@@ -765,6 +803,7 @@ public sealed class GimpleCallStatement : GimpleStatement
     public bool IsNoReturn { get; }
     /// <summary>Gets the vtable slot an indirect call dispatches through, or null for any other call</summary>
     public GimpleVirtualTarget? Virtual { get; }
+    public GimpleUnwind Unwind { get; }
 
     public GimpleCallStatement(
         GimplePlace? lhs,
@@ -775,7 +814,8 @@ public sealed class GimpleCallStatement : GimpleStatement
         SyntaxNode? syntax = null,
         bool isTailCall = false,
         bool isNoReturn = false,
-        GimpleVirtualTarget? virtualTarget = null)
+        GimpleVirtualTarget? virtualTarget = null,
+        GimpleUnwind? unwind = null)
         : base(syntax ?? lhs?.Syntax ?? function?.Syntax)
     {
         Lhs = lhs;
@@ -786,11 +826,28 @@ public sealed class GimpleCallStatement : GimpleStatement
         IsTailCall = isTailCall;
         IsNoReturn = isNoReturn;
         Virtual = virtualTarget;
+        Unwind = unwind ?? GimpleUnwind.Caller;
+        if (Unwind.LandingPad is not null && isNoReturn != Unwind.Normal is null)
+            throw new ArgumentException("A call with a landing pad has a normal successor exactly when it returns.", nameof(unwind));
     }
 
     /// <summary>Creates a statement with the same signature and a replaced destination and operand list</summary>
     public GimpleCallStatement WithOperands(GimplePlace? lhs, GimpleValue function, ImmutableArray<GimpleValue> arguments)
-        => new GimpleCallStatement(lhs, function, arguments, FunctionType, Type, Syntax, IsTailCall, IsNoReturn, Virtual);
+        => new GimpleCallStatement(lhs, function, arguments, FunctionType, Type, Syntax, IsTailCall, IsNoReturn, Virtual, Unwind);
+
+    public GimpleCallStatement WithUnwind(GimpleUnwind unwind)
+        => new GimpleCallStatement(Lhs, Function, Arguments, FunctionType, Type, Syntax, IsTailCall, IsNoReturn, Virtual, unwind);
+
+    /// <summary>Creates the same call with replaced successors, or returns this one when it does not end its block</summary>
+    public GimpleCallStatement Redirect(Func<GimpleLabel, GimpleLabel> redirect)
+        => Unwind.LandingPad is null
+            ? this
+            : WithUnwind(GimpleUnwind.To(redirect(Unwind.LandingPad), Unwind.Normal is null ? null : redirect(Unwind.Normal)));
+
+    /// <summary>Creates the same call marked as never returning, which leaves only its landing pad as a successor</summary>
+    public GimpleCallStatement WithNoReturn()
+        => new GimpleCallStatement(Lhs, Function, Arguments, FunctionType, Type, Syntax, IsTailCall, isNoReturn: true, Virtual,
+            Unwind.LandingPad is null ? Unwind : GimpleUnwind.To(Unwind.LandingPad, normal: null));
 
     private static ImmutableArray<GimpleValue> NormalizeArguments(ImmutableArray<GimpleValue> arguments)
     {
@@ -806,6 +863,79 @@ public sealed class GimpleCallStatement : GimpleStatement
 
     public override string ToString()
         => Lhs is null ? $"{Function}(...)" : $"{Lhs} = {Function}(...)";
+}
+
+/// <summary>Names a type a landing pad catches, or any with no type, and the selector the pad gets for it</summary>
+/// <remarks>A selector is positive and stands for the same type in the whole translation unit, so inlining never changes one</remarks>
+public readonly record struct GimpleCatchClause(Symbol? Type, int Selector);
+
+/// <summary>Receives an exception that left a call of this function, as the pointer to its record and the selector of the clause that matched</summary>
+/// <remarks>
+/// Until inlining is done a landing pad block holds only this statement and a jump, so an exception resumed by an inlined body can
+/// enter behind it. A pad without a match is entered only when it has cleanup to run, and then gets a selector of zero
+/// </remarks>
+public sealed class GimpleLandingPadStatement : GimpleStatement
+{
+    public override GimpleNodeKind Kind => GimpleNodeKind.LandingPadStatement;
+
+    public GimplePlace Exception { get; }
+    public GimplePlace Selector { get; }
+    /// <summary>Gets the clauses in the order they are tested</summary>
+    public ImmutableArray<GimpleCatchClause> Clauses { get; }
+    public bool HasCleanup { get; }
+    public bool CatchesAll => Clauses.Length != 0 && Clauses[^1].Type is null;
+
+    public GimpleLandingPadStatement(GimplePlace exception, GimplePlace selector, ImmutableArray<GimpleCatchClause> clauses, bool hasCleanup, SyntaxNode? syntax = null)
+        : base(syntax ?? exception?.Syntax)
+    {
+        Exception = exception ?? throw new ArgumentNullException(nameof(exception));
+        Selector = selector ?? throw new ArgumentNullException(nameof(selector));
+        Clauses = clauses.IsDefault ? [] : clauses;
+        HasCleanup = hasCleanup;
+    }
+
+    public GimpleLandingPadStatement WithResults(GimplePlace exception, GimplePlace selector)
+        => new GimpleLandingPadStatement(exception, selector, Clauses, HasCleanup, Syntax);
+
+    /// <summary>Creates a landing pad that also answers for the pad an unmatched exception goes to next</summary>
+    public GimpleLandingPadStatement WithOuter(GimpleLandingPadStatement outer)
+    {
+        if (CatchesAll)
+            return this;
+        return new GimpleLandingPadStatement(Exception, Selector, [.. Clauses.Union(outer.Clauses)], HasCleanup || outer.HasCleanup, Syntax);
+    }
+
+    public override string ToString()
+        => $"{Exception}, {Selector} = landing pad [{string.Join(", ", Clauses.Select(static clause => clause.Type?.Name ?? "..."))}]{(HasCleanup ? " cleanup" : string.Empty)}";
+}
+
+/// <summary>Continues unwinding with an exception a landing pad received</summary>
+/// <remarks>Function names the runtime entry, which finds this function's frame through its return address</remarks>
+public sealed class GimpleResumeStatement : GimpleStatement
+{
+    public override GimpleNodeKind Kind => GimpleNodeKind.ResumeStatement;
+    public override bool IsTerminator => true;
+
+    public GimpleSymbolValue Function { get; }
+    public GimpleValue Exception { get; }
+    /// <summary>Gets the selector for the landing pad the exception enters when inlining turns this statement into a jump</summary>
+    public GimpleValue Selector { get; }
+    /// <summary>Gets whether the exception may not leave this function, which makes the runtime end the program</summary>
+    public bool Terminates { get; }
+
+    public GimpleResumeStatement(GimpleSymbolValue function, GimpleValue exception, GimpleValue selector, bool terminates = false, SyntaxNode? syntax = null)
+        : base(syntax ?? exception?.Syntax)
+    {
+        Function = function ?? throw new ArgumentNullException(nameof(function));
+        Exception = exception ?? throw new ArgumentNullException(nameof(exception));
+        Selector = selector ?? throw new ArgumentNullException(nameof(selector));
+        Terminates = terminates;
+    }
+
+    public GimpleResumeStatement WithException(GimpleValue exception)
+        => ReferenceEquals(exception, Exception) ? this : new GimpleResumeStatement(Function, exception, Selector, Terminates, Syntax);
+
+    public override string ToString() => $"resume {Exception};";
 }
 
 /// <summary>Transfers control unconditionally to a label</summary>
@@ -1061,6 +1191,7 @@ public enum VectorOperation : byte
     Select,
     MaskedLoad,
     Convert,
+    MultiplyAdd,
 }
 
 /// <summary>One vector operation with an explicit active length and optional inactive-lane value</summary>
@@ -1076,6 +1207,7 @@ public sealed class GimpleVectorStatement : GimpleStatement
     // Integer lane arithmetic wraps at element width, including partial reductions
     // Masks select active lanes, a masked load leaves inactive lanes unspecified and never accesses their memory
     // Extract takes a vector and a lane index below the active length
+    // LIR alone forms a multiply-add, whose inactive lanes keep the addend
     public ImmutableArray<GimpleValue> Operands { get; }
 
     internal GimpleVectorStatement(VectorOperation operation, GimpleTreeCode code, VectorType vectorType,

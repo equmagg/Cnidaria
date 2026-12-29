@@ -52,7 +52,7 @@ typedef unsigned long usize;
 #define R_RISCV_RELATIVE 3ul
 #define R_RISCV_JUMP_SLOT 5ul
 
-#define MAX_OBJECTS 8
+#define MAX_OBJECTS 32
 #define MAX_PHDRS 16
 #define PATH_LIMIT 64
 #define NAME_LIMIT 32
@@ -130,10 +130,21 @@ struct shared_object
     u32 loaded;
 };
 
+// What dl_iterate_phdr of libc gives out
+struct module_info
+{
+    u64 base;
+    const char* name;
+    const struct elf_phdr* phdr;
+    u16 phnum;
+};
+
 typedef void (*init_function)(int, char**, char**);
+typedef void (*set_modules_function)(const struct module_info*, usize);
 
 static struct shared_object objects[MAX_OBJECTS];
 static u32 object_count;
+static struct module_info modules[MAX_OBJECTS];
 static struct elf_phdr phdr_buffer[MAX_PHDRS];
 
 static s64 syscall1(u64 number, u64 arg0)
@@ -248,8 +259,10 @@ static void read_dynamic(struct shared_object* object)
             object->jmprel_size = entry->value;
         else if (entry->tag == DT_INIT)
             object->init = object->base + entry->value;
-        else if (entry->tag == DT_NEEDED && object->needed_count < (u32)MAX_OBJECTS)
+        else if (entry->tag == DT_NEEDED)
         {
+            if (object->needed_count == (u32)MAX_OBJECTS)
+                fail("too many shared libraries");
             object->needed[object->needed_count] = entry->value;
             object->needed_count = object->needed_count + 1u;
         }
@@ -421,6 +434,8 @@ static void load_library(const char* name)
     if (mapping <= 0l)
         fail("library mapping failed");
 
+    if (object_count == (u32)MAX_OBJECTS)
+        fail("too many shared libraries");
     object = &objects[object_count];
     object_count = object_count + 1u;
     object->base = (u64)mapping - lowest;
@@ -527,6 +542,23 @@ static u64 program_base(u64 phdr, u64 phnum, u64* auxv)
     return 0ul;
 }
 
+static void publish_modules(u64 phdr, u64 phnum)
+{
+    set_modules_function set_modules = (set_modules_function)lookup_symbol("__libc_set_modules");
+    u32 index = 0u;
+    if (set_modules == 0)
+        return;
+    while (index < object_count)
+    {
+        modules[index].base = objects[index].base;
+        modules[index].name = objects[index].name;
+        modules[index].phdr = index == 0u ? (const struct elf_phdr*)phdr : objects[index].segments;
+        modules[index].phnum = index == 0u ? (u16)phnum : (u16)objects[index].segment_count;
+        index = index + 1u;
+    }
+    set_modules(modules, (usize)object_count);
+}
+
 static void enter_program(u64 entry, u64 stack)
 {
     __asm__ volatile(
@@ -607,6 +639,8 @@ int main(int argc, char** argv, char** envp)
         protect_object(&objects[index]);
         index = index + 1u;
     }
+
+    publish_modules(phdr, phnum);
 
     index = object_count;
     while (index > 1u)

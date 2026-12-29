@@ -64,6 +64,7 @@ macro_rules! binary_impls {
         $(
             impl $trait for $t {
                 type Output = $t;
+                #[track_caller]
                 fn $method(self, other: $t) -> $t {
                     self $op other
                 }
@@ -76,6 +77,7 @@ macro_rules! assign_impls {
     ($trait:ident, $method:ident, $op:tt, $($t:ty)*) => {
         $(
             impl $trait for $t {
+                #[track_caller]
                 fn $method(&mut self, other: $t) {
                     *self $op other;
                 }
@@ -100,6 +102,7 @@ macro_rules! neg_impls {
         $(
             impl Neg for $t {
                 type Output = $t;
+                #[track_caller]
                 fn neg(self) -> $t {
                     -self
                 }
@@ -115,6 +118,7 @@ macro_rules! forward_ref_binop {
         $(
             impl<'a> $trait<$t> for &'a $t {
                 type Output = $t;
+                #[track_caller]
                 fn $method(self, other: $t) -> $t {
                     *self $op other
                 }
@@ -122,6 +126,7 @@ macro_rules! forward_ref_binop {
 
             impl<'a> $trait<&'a $t> for $t {
                 type Output = $t;
+                #[track_caller]
                 fn $method(self, other: &'a $t) -> $t {
                     self $op *other
                 }
@@ -129,6 +134,7 @@ macro_rules! forward_ref_binop {
 
             impl<'a, 'b> $trait<&'a $t> for &'b $t {
                 type Output = $t;
+                #[track_caller]
                 fn $method(self, other: &'a $t) -> $t {
                     *self $op *other
                 }
@@ -141,6 +147,7 @@ macro_rules! forward_ref_op_assign {
     ($trait:ident, $method:ident, $op:tt, $($t:ty)*) => {
         $(
             impl<'a> $trait<&'a $t> for $t {
+                #[track_caller]
                 fn $method(&mut self, other: &'a $t) {
                     *self $op *other;
                 }
@@ -165,6 +172,7 @@ macro_rules! forward_ref_neg {
         $(
             impl<'a> Neg for &'a $t {
                 type Output = $t;
+                #[track_caller]
                 fn neg(self) -> $t {
                     -*self
                 }

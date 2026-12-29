@@ -1,0 +1,757 @@
+#pragma once
+
+#include <__algorithm_base>
+#include <__functional_base>
+#include <__memory_base>
+#include <tuple>
+
+namespace std
+{
+/// <summary>Links a node of a red-black tree; the head of a tree has the root as its parent, and its first and last node as children</summary>
+struct __tree_link
+{
+    __tree_link* parent;
+    __tree_link* left;
+    __tree_link* right;
+    bool isRed;
+
+    static __tree_link* get_first(__tree_link* node) noexcept
+    {
+        while (node->left != nullptr)
+            node = node->left;
+        return node;
+    }
+    static __tree_link* get_last(__tree_link* node) noexcept
+    {
+        while (node->right != nullptr)
+            node = node->right;
+        return node;
+    }
+
+    __tree_link* get_next() noexcept
+    {
+        if (right != nullptr)
+            return get_first(right);
+        __tree_link* node = this;
+        __tree_link* above = parent;
+        while (node == above->right)
+        {
+            node = above;
+            above = above->parent;
+        }
+
+        // The last node of a tree without right children ends up at the head already
+        return node->right != above ? above : node;
+    }
+
+    __tree_link* get_previous() noexcept
+    {
+        // Only the head is red and the parent of its parent
+        if (isRed && parent != nullptr && parent->parent == this)
+            return right;
+        if (left != nullptr)
+            return get_last(left);
+        __tree_link* node = this;
+        __tree_link* above = parent;
+        while (node == above->left)
+        {
+            node = above;
+            above = above->parent;
+        }
+
+        return above;
+    }
+};
+
+inline void __rotate_tree(__tree_link* node, __tree_link*& root, bool isLeft) noexcept
+{
+    __tree_link* child = isLeft ? node->right : node->left;
+    __tree_link*& inner = isLeft ? child->left : child->right;
+    (isLeft ? node->right : node->left) = inner;
+    if (inner != nullptr)
+        inner->parent = node;
+    child->parent = node->parent;
+    if (node == root)
+        root = child;
+    else if (node == node->parent->left)
+        node->parent->left = child;
+    else
+        node->parent->right = child;
+    inner = node;
+    node->parent = child;
+}
+
+/// <summary>Adds a node below a parent, which can be the head of an empty tree</summary>
+inline void __insert_tree_node(__tree_link* node, __tree_link* parent, bool isLeft, __tree_link& head) noexcept
+{
+    __tree_link*& root = head.parent;
+    node->parent = parent;
+    node->left = node->right = nullptr;
+    node->isRed = true;
+    if (parent == &head)
+    {
+        head.parent = head.left = head.right = node;
+    }
+    else if (isLeft)
+    {
+        parent->left = node;
+        if (parent == head.left)
+            head.left = node;
+    }
+    else
+    {
+        parent->right = node;
+        if (parent == head.right)
+            head.right = node;
+    }
+
+    while (node != root && node->parent->isRed)
+    {
+        parent = node->parent;
+        __tree_link* grandparent = parent->parent;
+        const bool isParentLeft = parent == grandparent->left;
+        __tree_link* uncle = isParentLeft ? grandparent->right : grandparent->left;
+        if (uncle != nullptr && uncle->isRed)
+        {
+            parent->isRed = uncle->isRed = false;
+            grandparent->isRed = true;
+            node = grandparent;
+            continue;
+        }
+
+        if (node == (isParentLeft ? parent->right : parent->left))
+        {
+            std::__rotate_tree(parent, root, isParentLeft);
+            parent = node;
+        }
+
+        parent->isRed = false;
+        grandparent->isRed = true;
+        std::__rotate_tree(grandparent, root, !isParentLeft);
+        break;
+    }
+
+    root->isRed = false;
+}
+
+inline void __erase_tree_node(__tree_link* node, __tree_link& head) noexcept
+{
+    __tree_link*& root = head.parent;
+    __tree_link* child;
+    __tree_link* parent;
+    bool isBlackGone;
+    const auto replace = [&](__tree_link* other)
+    {
+        if (node == root)
+            root = other;
+        else if (node == node->parent->left)
+            node->parent->left = other;
+        else
+            node->parent->right = other;
+    };
+
+    if (node->left != nullptr && node->right != nullptr)
+    {
+        // The next node, which has no left child, takes the place of this one
+        __tree_link* next = __tree_link::get_first(node->right);
+        child = next->right;
+        node->left->parent = next;
+        next->left = node->left;
+        if (next == node->right)
+        {
+            parent = next;
+        }
+        else
+        {
+            parent = next->parent;
+            if (child != nullptr)
+                child->parent = parent;
+            parent->left = child;
+            next->right = node->right;
+            node->right->parent = next;
+        }
+
+        replace(next);
+        next->parent = node->parent;
+        isBlackGone = !next->isRed;
+        next->isRed = node->isRed;
+    }
+    else
+    {
+        child = node->left != nullptr ? node->left : node->right;
+        parent = node->parent;
+        isBlackGone = !node->isRed;
+        if (child != nullptr)
+            child->parent = parent;
+        replace(child);
+        if (head.left == node)
+            head.left = child != nullptr ? __tree_link::get_first(child) : parent;
+        if (head.right == node)
+            head.right = child != nullptr ? __tree_link::get_last(child) : parent;
+    }
+
+    if (!isBlackGone)
+        return;
+
+    while (child != root && (child == nullptr || !child->isRed))
+    {
+        const bool isLeft = child == parent->left;
+        __tree_link* sibling = isLeft ? parent->right : parent->left;
+        if (sibling->isRed)
+        {
+            sibling->isRed = false;
+            parent->isRed = true;
+            std::__rotate_tree(parent, root, isLeft);
+            sibling = isLeft ? parent->right : parent->left;
+        }
+
+        __tree_link* inner = isLeft ? sibling->left : sibling->right;
+        __tree_link* outer = isLeft ? sibling->right : sibling->left;
+        const bool isInnerRed = inner != nullptr && inner->isRed;
+        const bool isOuterRed = outer != nullptr && outer->isRed;
+        if (!isInnerRed && !isOuterRed)
+        {
+            sibling->isRed = true;
+            child = parent;
+            parent = parent->parent;
+            continue;
+        }
+
+        if (!isOuterRed)
+        {
+            inner->isRed = false;
+            sibling->isRed = true;
+            std::__rotate_tree(sibling, root, !isLeft);
+            outer = sibling;
+            sibling = inner;
+        }
+
+        sibling->isRed = parent->isRed;
+        parent->isRed = false;
+        outer->isRed = false;
+        std::__rotate_tree(parent, root, isLeft);
+        break;
+    }
+
+    if (child != nullptr)
+        child->isRed = false;
+}
+
+template<class T>
+struct __tree_node : __tree_link
+{
+    union { T value; };
+
+    __tree_node() noexcept {}
+    ~__tree_node() {}
+};
+
+template<class T, bool IsConst>
+class __tree_iterator
+{
+    template<class K, class V, class KeyOf, class L, class A, bool IsMulti> friend class __tree;
+    friend class __tree_iterator<T, true>;
+
+public:
+    using iterator_category = bidirectional_iterator_tag;
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using pointer = conditional_t<IsConst, const T*, T*>;
+    using reference = conditional_t<IsConst, const T&, T&>;
+
+    __tree_iterator() noexcept : _link(nullptr) {}
+    __tree_iterator(const __tree_iterator<T, false>& other) noexcept requires IsConst : _link(other._link) {}
+
+    reference operator*() const noexcept { return static_cast<__tree_node<T>*>(_link)->value; }
+    pointer operator->() const noexcept { return std::addressof(**this); }
+    __tree_iterator& operator++() noexcept
+    {
+        _link = _link->get_next();
+        return *this;
+    }
+    __tree_iterator& operator--() noexcept
+    {
+        _link = _link->get_previous();
+        return *this;
+    }
+    __tree_iterator operator++(int) noexcept
+    {
+        __tree_iterator previous = *this;
+        ++*this;
+        return previous;
+    }
+    __tree_iterator operator--(int) noexcept
+    {
+        __tree_iterator previous = *this;
+        --*this;
+        return previous;
+    }
+    friend bool operator==(const __tree_iterator& left, const __tree_iterator& right) noexcept { return left._link == right._link; }
+
+private:
+    explicit __tree_iterator(__tree_link* link) noexcept : _link(link) {}
+
+    __tree_link* _link;
+};
+
+/// <summary>Holds what ordered containers have in common</summary>
+template<class Key, class T, class KeyOf, class Less, class Allocator, bool IsMulti>
+class __tree
+{
+    using Link = __tree_link;
+    using Node = __tree_node<T>;
+    using NodeAllocator = typename allocator_traits<Allocator>::template rebind_alloc<Node>;
+    using Memory = allocator_traits<NodeAllocator>;
+
+public:
+    using key_type = Key;
+    using value_type = T;
+    using key_compare = Less;
+    using allocator_type = Allocator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T&;
+    using const_reference = const T&;
+    using pointer = T*;
+    using const_pointer = const T*;
+    using const_iterator = __tree_iterator<T, true>;
+    using iterator = conditional_t<is_same_v<Key, T>, const_iterator, __tree_iterator<T, false>>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    class value_compare
+    {
+    public:
+        explicit value_compare(const Less& less) : comp(less) {}
+        bool operator()(const T& left, const T& right) const { return comp(KeyOf()(left), KeyOf()(right)); }
+
+    protected:
+        Less comp;
+    };
+
+    __tree() : __tree(Less()) {}
+    explicit __tree(const Less& less, const Allocator& allocator = Allocator()) : _size(0), _less(less), _allocator(allocator) { reset(); }
+    explicit __tree(const Allocator& allocator) : __tree(Less(), allocator) {}
+    template<class It> requires __input_iterator<It>
+    __tree(It first, It last, const Less& less = Less(), const Allocator& allocator = Allocator()) : __tree(less, allocator) { insert(first, last); }
+    template<class It> requires __input_iterator<It>
+    __tree(It first, It last, const Allocator& allocator) : __tree(first, last, Less(), allocator) {}
+    __tree(initializer_list<T> items, const Less& less = Less(), const Allocator& allocator = Allocator()) : __tree(items.begin(), items.end(), less, allocator) {}
+    __tree(initializer_list<T> items, const Allocator& allocator) : __tree(items.begin(), items.end(), Less(), allocator) {}
+    __tree(const __tree& other) : __tree(other._less, Allocator(Memory::select_on_container_copy_construction(other._allocator))) { copy(other); }
+    __tree(__tree&& other) noexcept(is_nothrow_copy_constructible_v<Less>) : _size(0), _less(other._less), _allocator(other._allocator)
+    {
+        reset();
+        take(other);
+    }
+    ~__tree() { destroy(_head.parent); }
+
+    __tree& operator=(const __tree& other)
+    {
+        if (this == &other)
+            return *this;
+        clear();
+        if constexpr (Memory::propagate_on_container_copy_assignment::value)
+            _allocator = other._allocator;
+        _less = other._less;
+        copy(other);
+        return *this;
+    }
+
+    __tree& operator=(__tree&& other) noexcept(Memory::is_always_equal::value && is_nothrow_move_assignable_v<Less>)
+    {
+        if (this == &other)
+            return *this;
+        clear();
+        _less = std::move(other._less);
+        if constexpr (Memory::propagate_on_container_move_assignment::value)
+        {
+            _allocator = std::move(other._allocator);
+        }
+        else if constexpr (!Memory::is_always_equal::value)
+        {
+            if (_allocator != other._allocator)
+            {
+                insert(std::make_move_iterator(other.begin()), std::make_move_iterator(other.end()));
+                return *this;
+            }
+        }
+
+        take(other);
+        return *this;
+    }
+
+    __tree& operator=(initializer_list<T> items)
+    {
+        clear();
+        insert(items.begin(), items.end());
+        return *this;
+    }
+
+    allocator_type get_allocator() const noexcept { return allocator_type(_allocator); }
+    key_compare key_comp() const { return _less; }
+    value_compare value_comp() const { return value_compare(_less); }
+
+    iterator begin() noexcept { return iterator(_head.left); }
+    const_iterator begin() const noexcept { return const_iterator(_head.left); }
+    iterator end() noexcept { return iterator(get_head()); }
+    const_iterator end() const noexcept { return const_iterator(get_head()); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    size_t size() const noexcept { return _size; }
+    size_t max_size() const noexcept { return Memory::max_size(_allocator); }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+
+    // Changes
+    template<class... Args>
+    auto emplace(Args&&... args)
+    {
+        Node* node = std::__create_node(_allocator, std::forward<Args>(args)...);
+        if constexpr (IsMulti)
+            return iterator(add_or_end(node, [this](const Key& key) { return find_end(key); }).first);
+        else
+            return pair<iterator, bool>(add_or_end(node, [this](const Key& key) { return find_place(key); }));
+    }
+
+    template<class... Args>
+    iterator emplace_hint(const_iterator hint, Args&&... args)
+    {
+        Node* node = std::__create_node(_allocator, std::forward<Args>(args)...);
+        return add_or_end(node, [&](const Key& key) { return find_place(hint._link, key); }).first;
+    }
+
+    auto insert(const T& value) { return insert_value(value); }
+    auto insert(T&& value) { return insert_value(std::move(value)); }
+    template<class U> requires (!is_same_v<Key, T> && is_constructible_v<T, U> && !is_same_v<remove_cvref_t<U>, T>)
+    auto insert(U&& value) { return emplace(std::forward<U>(value)); }
+    iterator insert(const_iterator hint, const T& value) { return emplace_hint(hint, value); }
+    iterator insert(const_iterator hint, T&& value) { return emplace_hint(hint, std::move(value)); }
+    template<class It> requires __input_iterator<It>
+    void insert(It first, It last)
+    {
+        // Sorted input goes in without a search
+        for (; first != last; ++first)
+            emplace_hint(end(), *first);
+    }
+    void insert(initializer_list<T> items) { insert(items.begin(), items.end()); }
+
+    iterator erase(const_iterator position)
+    {
+        Link* next = position._link->get_next();
+        std::__erase_tree_node(position._link, _head);
+        destroy_node(static_cast<Node*>(position._link));
+        --_size;
+        return iterator(next);
+    }
+    iterator erase(iterator position) requires (!is_same_v<iterator, const_iterator>) { return erase(const_iterator(position)); }
+    iterator erase(const_iterator first, const_iterator last)
+    {
+        if (first == begin() && last == end())
+            clear();
+        while (first != last)
+            first = erase(first);
+        return iterator(last._link);
+    }
+    size_t erase(const Key& key)
+    {
+        const size_t size = _size;
+        auto [first, last] = find_range(key);
+        erase(first, last);
+        return size - _size;
+    }
+
+    void clear() noexcept
+    {
+        destroy(_head.parent);
+        reset();
+    }
+
+    void swap(__tree& other) noexcept
+    {
+        __tree items(std::move(other));
+        other.take(*this);
+        take(items);
+        std::swap(_less, other._less);
+        if constexpr (Memory::propagate_on_container_swap::value)
+            std::swap(_allocator, other._allocator);
+    }
+
+    // Searches
+    iterator find(const Key& key) { return iterator(find_node(key)); }
+    const_iterator find(const Key& key) const { return const_iterator(find_node(key)); }
+    size_t count(const Key& key) const { return count_range(key); }
+    bool contains(const Key& key) const { return find_node(key) != get_head(); }
+    iterator lower_bound(const Key& key) { return iterator(find_lower(key)); }
+    const_iterator lower_bound(const Key& key) const { return const_iterator(find_lower(key)); }
+    iterator upper_bound(const Key& key) { return iterator(find_upper(key)); }
+    const_iterator upper_bound(const Key& key) const { return const_iterator(find_upper(key)); }
+    pair<iterator, iterator> equal_range(const Key& key) { return pair<iterator, iterator>(iterator(find_lower(key)), iterator(find_upper(key))); }
+    pair<const_iterator, const_iterator> equal_range(const Key& key) const { return find_range(key); }
+
+    template<class K> requires __transparent<Less> iterator find(const K& key) { return iterator(find_node(key)); }
+    template<class K> requires __transparent<Less> const_iterator find(const K& key) const { return const_iterator(find_node(key)); }
+    template<class K> requires __transparent<Less> size_t count(const K& key) const { return count_range(key); }
+    template<class K> requires __transparent<Less> bool contains(const K& key) const { return find_node(key) != get_head(); }
+    template<class K> requires __transparent<Less> iterator lower_bound(const K& key) { return iterator(find_lower(key)); }
+    template<class K> requires __transparent<Less> const_iterator lower_bound(const K& key) const { return const_iterator(find_lower(key)); }
+    template<class K> requires __transparent<Less> iterator upper_bound(const K& key) { return iterator(find_upper(key)); }
+    template<class K> requires __transparent<Less> const_iterator upper_bound(const K& key) const { return const_iterator(find_upper(key)); }
+
+protected:
+    // Where a new node belongs, or the node that is in its way
+    struct Place
+    {
+        Link* parent;
+        bool isLeft;
+        Link* existing;
+    };
+
+    static const Key& get_key(const Link* link) noexcept { return KeyOf()(static_cast<const Node*>(link)->value); }
+
+    Place find_place(const Key& key) const
+    {
+        Place place{get_head(), true, nullptr};
+        for (Link* link = _head.parent; link != nullptr; link = place.isLeft ? link->left : link->right)
+        {
+            place.parent = link;
+            place.isLeft = _less(key, get_key(link));
+        }
+
+        // Only the node in front can be equal, as the search went right of every node that is not greater
+        Link* previous = place.parent;
+        if (place.isLeft)
+        {
+            if (previous == _head.left)
+                return place;
+            previous = previous->get_previous();
+        }
+
+        if (!_less(get_key(previous), key))
+            place.existing = previous;
+        return place;
+    }
+
+    Place find_end(const Key& key) const
+    {
+        Place place{get_head(), true, nullptr};
+        for (Link* link = _head.parent; link != nullptr; link = place.isLeft ? link->left : link->right)
+        {
+            place.parent = link;
+            place.isLeft = _less(key, get_key(link));
+        }
+
+        return place;
+    }
+
+    // Tries the place in front of the hint
+    Place find_place(Link* hint, const Key& key) const
+    {
+        if (_size != 0)
+        {
+            Link* previous = hint == _head.left ? nullptr : hint->get_previous();
+            const bool isBefore = hint == get_head() || (IsMulti ? !_less(get_key(hint), key) : _less(key, get_key(hint)));
+            const bool isAfter = previous == nullptr || (IsMulti ? !_less(key, get_key(previous)) : _less(get_key(previous), key));
+            if (isBefore && isAfter)
+                return previous != nullptr && previous->right == nullptr ? Place{previous, false, nullptr} : Place{hint, true, nullptr};
+        }
+
+        if constexpr (IsMulti)
+            return find_end(key);
+        else
+            return find_place(key);
+    }
+
+    Link* add(Node* node, const Place& place) noexcept
+    {
+        std::__insert_tree_node(node, place.parent, place.isLeft, _head);
+        ++_size;
+        return node;
+    }
+
+    /// <summary>Adds a node, which ends when its key is there already or the search throws</summary>
+    template<class Find>
+    pair<iterator, bool> add_or_end(Node* node, Find find)
+    {
+        Place place;
+        try
+        {
+            place = find(KeyOf()(node->value));
+        }
+        catch (...)
+        {
+            destroy_node(node);
+            throw;
+        }
+
+        if (place.existing == nullptr)
+            return pair<iterator, bool>(iterator(add(node, place)), true);
+        destroy_node(node);
+        return pair<iterator, bool>(iterator(place.existing), false);
+    }
+
+    template<class K, class... Args>
+    pair<iterator, bool> add_key(K&& key, Args&&... args)
+    {
+        const Place place = find_place(key);
+        return place.existing != nullptr
+            ? pair<iterator, bool>(iterator(place.existing), false)
+            : pair<iterator, bool>(iterator(add(std::__create_node(_allocator, piecewise_construct, std::forward_as_tuple(std::forward<K>(key)), std::forward_as_tuple(std::forward<Args>(args)...)), place)), true);
+    }
+
+    template<class K, class U>
+    pair<iterator, bool> set_key(K&& key, U&& value)
+    {
+        pair<iterator, bool> result = add_key(std::forward<K>(key), std::forward<U>(value));
+        if (!result.second)
+            result.first->second = std::forward<U>(value);
+        return result;
+    }
+
+private:
+    Link* get_head() const noexcept { return const_cast<Link*>(&_head); }
+
+    void reset() noexcept
+    {
+        _head = Link{nullptr, &_head, &_head, true};
+        _size = 0;
+    }
+
+    void destroy_node(Node* node) noexcept
+    {
+        Memory::destroy(_allocator, std::addressof(node->value));
+        std::destroy_at(node);
+        Memory::deallocate(_allocator, node, 1);
+    }
+
+    void destroy(Link* link) noexcept
+    {
+        while (link != nullptr)
+        {
+            destroy(link->right);
+            Link* left = link->left;
+            destroy_node(static_cast<Node*>(link));
+            link = left;
+        }
+    }
+
+    // Fills this tree, which is empty
+    void copy(const __tree& other)
+    {
+        for (const T& item : other)
+            add(std::__create_node(_allocator, item), _size == 0 ? Place{&_head, true, nullptr} : Place{_head.right, false, nullptr});
+    }
+
+    void take(__tree& other) noexcept
+    {
+        if (other._size == 0)
+        {
+            reset();
+            return;
+        }
+
+        _head = other._head;
+        _head.parent->parent = &_head;
+        _size = other._size;
+        other.reset();
+    }
+
+    // An existing key is found before a node is made
+    template<class U>
+    auto insert_value(U&& value)
+    {
+        if constexpr (IsMulti)
+        {
+            return emplace(std::forward<U>(value));
+        }
+        else
+        {
+            const Place place = find_place(KeyOf()(value));
+            return place.existing != nullptr
+                ? pair<iterator, bool>(iterator(place.existing), false)
+                : pair<iterator, bool>(iterator(add(std::__create_node(_allocator, std::forward<U>(value)), place)), true);
+        }
+    }
+
+    template<class K>
+    Link* find_lower(const K& key) const
+    {
+        Link* result = get_head();
+        for (Link* link = _head.parent; link != nullptr;)
+        {
+            if (_less(get_key(link), key))
+            {
+                link = link->right;
+            }
+            else
+            {
+                result = link;
+                link = link->left;
+            }
+        }
+
+        return result;
+    }
+
+    template<class K>
+    Link* find_upper(const K& key) const
+    {
+        Link* result = get_head();
+        for (Link* link = _head.parent; link != nullptr;)
+        {
+            if (_less(key, get_key(link)))
+            {
+                result = link;
+                link = link->left;
+            }
+            else
+            {
+                link = link->right;
+            }
+        }
+
+        return result;
+    }
+
+    template<class K>
+    Link* find_node(const K& key) const
+    {
+        Link* link = find_lower(key);
+        return link != get_head() && !_less(key, get_key(link)) ? link : get_head();
+    }
+
+    template<class K>
+    pair<const_iterator, const_iterator> find_range(const K& key) const { return pair<const_iterator, const_iterator>(const_iterator(find_lower(key)), const_iterator(find_upper(key))); }
+    template<class K>
+    size_t count_range(const K& key) const
+    {
+        auto [first, last] = find_range(key);
+        return static_cast<size_t>(std::distance(first, last));
+    }
+
+    Link _head;
+    size_t _size;
+    [[no_unique_address]] Less _less;
+    [[no_unique_address]] NodeAllocator _allocator;
+};
+
+template<class K, class T, class O, class L, class A, bool M>
+bool operator==(const __tree<K, T, O, L, A, M>& left, const __tree<K, T, O, L, A, M>& right) { return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin()); }
+template<class K, class T, class O, class L, class A, bool M>
+__synth_three_way_result<T> operator<=>(const __tree<K, T, O, L, A, M>& left, const __tree<K, T, O, L, A, M>& right)
+{
+    return std::lexicographical_compare_three_way(left.begin(), left.end(), right.begin(), right.end(), __synth_three_way());
+}
+
+template<class K, class T, class O, class L, class A, bool M, class Predicate>
+size_t erase_if(__tree<K, T, O, L, A, M>& items, Predicate predicate)
+{
+    const size_t size = items.size();
+    for (auto current = items.begin(); current != items.end();)
+        current = predicate(*current) ? items.erase(current) : std::next(current);
+    return size - items.size();
+}
+}

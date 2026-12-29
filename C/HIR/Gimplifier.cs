@@ -29,6 +29,7 @@ internal sealed class Gimplifier
 
     private readonly Dictionary<Symbol, VariableSymbol> _staticLocals = new();
     private readonly List<GimpleNode> _hoistedStatics = new();
+    private int _compoundLiterals;
 
     private readonly TargetInfo _target;
     private IReadOnlyDictionary<VariableArrayType, BoundExpression> _boundLengths = new Dictionary<VariableArrayType, BoundExpression>();
@@ -42,6 +43,7 @@ internal sealed class Gimplifier
     private readonly Dictionary<RuntimeIntrinsicKind, FunctionSymbol> _stackIntrinsics = new();
     private bool _declaresVariableArrays;
     private GimpleValue? _stackTop;
+    private AtomicEmitter? _atomics;
 
     private readonly record struct StackRegion(BoundDeclaration Declaration, GimpleValue SavedStack);
 
@@ -72,6 +74,7 @@ internal sealed class Gimplifier
 
         foreach (var member in boundTree.Root.Members)
         {
+            boundTree.SemanticModel.Compilation.Options.CancellationToken.ThrowIfCancellationRequested();
             members.Add(lowerer.LowerTopLevelMember(member));
             members.AddRange(lowerer._hoistedStatics);
             lowerer._hoistedStatics.Clear();
@@ -135,6 +138,9 @@ internal sealed class Gimplifier
     {
         switch (initializer)
         {
+            case BoundExpressionInitializer expressionInitializer when IntegerConstantEvaluator.TryGetCompoundLiteral(expressionInitializer.Expression, out BoundInitializer? literal):
+                return LowerInitializerForDeclaration(literal);
+
             case BoundExpressionInitializer expressionInitializer:
                 return new GimpleExpressionInitializer(
                     expressionInitializer.Syntax,
@@ -599,7 +605,7 @@ internal sealed class Gimplifier
     private void HoistStaticLocal(BoundDeclaration declaration, BoundDeclarator declarator, VariableSymbol variable)
     {
         var hoisted = new VariableSymbol(variable.Name + "." + _staticLocals.Count.ToString(CultureInfo.InvariantCulture),
-            variable.Type, StorageClass.Static, variable.DeclaringSyntax);
+            variable.Type, StorageClass.Static, variable.DeclaringSyntax) { Alignment = variable.Alignment };
         _staticLocals.Add(variable, hoisted);
         var initializer = declarator.Initializer is null ? null : LowerInitializerForDeclaration(declarator.Initializer);
         _hoistedStatics.Add(new GimpleGlobalDeclaration(declaration.Syntax, StorageClass.Static, ImmutableArray.Create(
@@ -1372,13 +1378,11 @@ internal sealed class Gimplifier
         if (IntegerConstantEvaluator.TryEvaluateConstant(expression, _target, out object? integerValue))
             return new GimpleConstantValue(integerValue, expression.Type, expression.Syntax);
 
-        if (TryEvaluateFloatingConstantValue(expression, out var floatingValue))
-        {
-            object constant = GimpleTypes.IsIntegerLike(expression.Type) && _target.SizeOf(expression.Type) == 16
-                ? GimpleTypes.IsSigned(expression.Type, _target) ? (object)(Int128)floatingValue : (UInt128)floatingValue
-                : floatingValue;
-            return new GimpleConstantValue(constant, expression.Type, expression.Syntax);
-        }
+        if (IntegerConstantEvaluator.TryEvaluateFloating(expression, _target, out double floatingValue))
+            return new GimpleConstantValue(floatingValue, expression.Type, expression.Syntax);
+
+        if (StaticAddress.TryEvaluate(expression, _target, out StaticAddress address) && LowerStaticAddress(address, expression) is GimpleValue addressValue)
+            return addressValue;
 
         if (expression.ConstantValue is not null)
             return new GimpleConstantValue(expression.ConstantValue, expression.Type, expression.Syntax);
@@ -1412,70 +1416,44 @@ internal sealed class Gimplifier
         }
     }
 
-    /// <summary>
-    /// Folds the floating-point constant subset that appears in static initializers. Without this the
-    /// value reaches code generation as a conversion node, which every backend silently emits as zero.
-    /// </summary>
-    private bool TryEvaluateFloatingConstantValue(BoundExpression expression, out double value)
+    private GimpleValue? LowerStaticAddress(StaticAddress address, BoundExpression expression)
     {
-        BoundExpression? converted = expression switch
+        switch (address.Root)
         {
-            BoundConversionExpression conversion => conversion.Expression,
-            BoundCastExpression cast => cast.Expression,
-            _ => null,
-        };
-        if (converted is not null && GimpleTypes.IsFloating(expression.Type) && GimpleTypes.IsIntegerLike(converted.Type) &&
-            _target.SizeOf(converted.Type) == 16 && IntegerConstantEvaluator.TryEvaluateConstant(converted, _target, out object? integer))
-        {
-            bool single = _target.SizeOf(expression.Type) == 4;
-            value = integer switch
+            case null:
+                return new GimpleConstantValue(address.Offset, expression.Type, expression.Syntax);
+
+            case BoundLiteralExpression when address.TryGetText(_target, out string? text):
+                return new GimpleConstantValue(text, expression.Type, expression.Syntax);
+
+            case BoundNameExpression name:
+                return StaticAddressOf(Resolve(name.Symbol!), name.Type, address.Offset, expression);
+
+            case BoundCompoundLiteralExpression compound:
             {
-                Int128 signed => single ? (float)signed : (double)signed,
-                UInt128 unsigned => single ? (float)unsigned : (double)unsigned,
-                _ => throw new InvalidOperationException("A wide integer constant lost its representation."),
-            };
-            return true;
-        }
-        switch (expression)
-        {
-            case BoundConversionExpression conversion:
-                return TryEvaluateFloatingConstantValue(conversion.Expression, out value);
-
-            case BoundParenthesizedExpression parenthesized:
-                return TryEvaluateFloatingConstantValue(parenthesized.Expression, out value);
-
-            case BoundCastExpression cast:
-                return TryEvaluateFloatingConstantValue(cast.Expression, out value);
-
-            case BoundUnaryExpression unary when unary.OperatorToken.Kind is SyntaxKind.PlusToken or SyntaxKind.MinusToken:
-                if (!TryEvaluateFloatingConstantValue(unary.Operand, out value))
-                    return false;
-                if (unary.OperatorToken.Kind == SyntaxKind.MinusToken)
-                    value = -value;
-                return true;
+                var symbol = new VariableSymbol("compound." + (_compoundLiterals++).ToString(CultureInfo.InvariantCulture), compound.Type, StorageClass.Static, compound.Syntax);
+                GimpleInitializer? initializer = compound.Initializer is null ? null : LowerInitializerForDeclaration(compound.Initializer);
+                _hoistedStatics.Add(new GimpleGlobalDeclaration(compound.Syntax, StorageClass.Static, ImmutableArray.Create(
+                    new GimpleVariableDeclaration(symbol, compound.Type, StorageClass.Static, initializer, compound.Syntax))));
+                return StaticAddressOf(symbol, compound.Type, address.Offset, expression);
+            }
 
             default:
-                return TryConvertConstantToDouble(expression.ConstantValue, out value);
+                return null;
         }
     }
 
-    private static bool TryConvertConstantToDouble(object? constantValue, out double value)
+    private GimpleAddressOfExpression StaticAddressOf(Symbol symbol, QualifiedType type, long offset, BoundExpression expression)
     {
-        switch (constantValue)
+        GimplePlace place = new GimpleSymbolValue(symbol, type, expression.Syntax);
+        if (offset != 0)
         {
-            case double doubleValue:
-                value = doubleValue;
-                return true;
-            case float singleValue:
-                value = singleValue;
-                return true;
-            case decimal decimalValue:
-                value = (double)decimalValue;
-                return true;
-            default:
-                value = 0;
-                return false;
+            QualifiedType bytes = _types.Builtin(BuiltinTypeKind.Char);
+            place = new GimpleElementAccessExpression(new GimpleConversionExpression(place, BytePointerType(), GimpleConversionKind.ArrayToPointer, expression.Syntax),
+                new GimpleConstantValue(offset, _types.Builtin(BuiltinTypeKind.LongLong), expression.Syntax), bytes, expression.Syntax);
         }
+
+        return new GimpleAddressOfExpression(place, expression.Type, expression.Syntax);
     }
 
     /// <summary>Builds a side-effect-free lowered value for static contexts</summary>
@@ -1714,6 +1692,9 @@ internal sealed class Gimplifier
             case BoundCallExpression call:
                 return EmitCall(call, discardResult: false);
 
+            case BoundAtomicExpression atomic:
+                return LowerAtomicExpression(atomic);
+
             case BoundElementAccessExpression elementAccess:
                 return LowerElementAccessExpression(elementAccess);
 
@@ -1773,6 +1754,9 @@ internal sealed class Gimplifier
 
     private GimpleValue LowerConversionExpression(BoundConversionExpression expression)
     {
+        if (ReadsAtomicObject(expression))
+            return LoadAtomic(AddressOfAtomic(LowerPlace(expression.Expression)), expression.Type, MemoryOrder.SequentiallyConsistent, expression.Syntax);
+
         if (expression.ConversionKind is BoundConversionKind.Identity or BoundConversionKind.LValueToRValue)
             return LowerExpression(expression.Expression);
 
@@ -1788,9 +1772,22 @@ internal sealed class Gimplifier
                 return EmitDecay(operand, expression.Type, expression.Syntax);
 
             default:
-                return EmitConvert(operand, expression.Type, expression.Syntax);
+                return ValueRangeTable.IsBool(expression.Type) && IsTruthValue(expression.Expression)
+                    ? EmitUnary(GimpleOperators.ConversionCode(operand.Type, expression.Type), operand, expression.Type, expression.Syntax)
+                    : EmitConvert(operand, expression.Type, expression.Syntax);
         }
     }
+
+    /// <summary>Gets whether an expression only ever computes zero or one</summary>
+    private static bool IsTruthValue(BoundExpression expression)
+        => expression switch
+        {
+            BoundParenthesizedExpression parenthesized => IsTruthValue(parenthesized.Expression),
+            BoundUnaryExpression unary => unary.OperatorToken.Kind == SyntaxKind.BangToken,
+            BoundBinaryExpression binary => IsLogicalOperator(binary.OperatorToken.Kind) ||
+                GimpleOperators.IsComparison(GimpleOperators.FromBinaryOperator(binary.OperatorToken.Kind, binary.Left.Type, binary.Right.Type)),
+            _ => false,
+        };
 
     /// <summary>Emits the address that an array or function operand decays to</summary>
     private GimpleValue EmitDecay(GimpleValue operand, QualifiedType type, SyntaxNode? syntax)
@@ -1807,8 +1804,9 @@ internal sealed class Gimplifier
     /// <summary>Emits the conversion that produces a value of the destination type</summary>
     private GimpleValue EmitConvert(GimpleValue operand, QualifiedType type, SyntaxNode? syntax)
     {
-        // _Bool takes whether the value compares unequal to zero, which truncating a floating value loses
-        if (type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } && GimpleTypes.IsFloating(operand.Type))
+        // _Bool takes whether the value compares unequal to zero, which truncating it loses
+        if (ValueRangeTable.IsBool(type) && !ValueRangeTable.IsBool(operand.Type) &&
+            (GimpleTypes.IsFloating(operand.Type) || GimpleTypes.IsIntegerLike(operand.Type) || GimpleTypes.IsPointerLike(operand.Type)))
             return EmitBinary(GimpleTreeCode.NeExpr, operand, CreateIntegerZero(operand.Type, syntax), type, syntax);
 
         var code = GimpleOperators.ConversionCode(operand.Type, type);
@@ -1864,6 +1862,9 @@ internal sealed class Gimplifier
     /// <remarks>A register-like place updates in place, while a memory place is loaded, stepped, and stored</remarks>
     private GimpleValue LowerIncrement(GimplePlace target, bool increment, bool returnUpdatedValue, SyntaxNode? syntax)
     {
+        if (IsAtomic(target.Type))
+            return UpdateAtomic(target, increment ? SyntaxKind.PlusToken : SyntaxKind.MinusToken, CreateIntegerOne(WithoutOrdering(target.Type), syntax), null, returnUpdatedValue, syntax);
+
         var place = GimplifyReference(target);
         if (HasVariableSizePointee(place.Type))
         {
@@ -1964,6 +1965,18 @@ internal sealed class Gimplifier
     private GimpleValue LowerAssignmentExpression(BoundAssignmentExpression expression)
     {
         var target = GimplifyReference(LowerPlace(expression.Left));
+        if (IsAtomic(target.Type))
+        {
+            if (expression.OperatorToken.Kind != SyntaxKind.EqualsToken)
+            {
+                return UpdateAtomic(target, GimpleOperators.CompoundAssignmentOperator(expression.OperatorToken.Kind), GimplifyValue(LowerExpression(expression.Right)),
+                    expression.ComputationType, returnUpdatedValue: true, expression.Syntax);
+            }
+
+            GimpleValue stored = LowerRValue(expression.Right);
+            StoreAtomic(AddressOfAtomic(target), stored, WithoutOrdering(target.Type), MemoryOrder.SequentiallyConsistent, expression.Syntax);
+            return stored;
+        }
 
         if (expression.OperatorToken.Kind == SyntaxKind.EqualsToken)
         {
@@ -2016,6 +2029,259 @@ internal sealed class Gimplifier
         var updated = EmitBinary(code, oldValue, operand, target.Type, expression.Syntax);
         EmitStore(target, updated, expression.Syntax);
         return updated;
+    }
+
+    private AtomicEmitter Atomics => _atomics ??= new AtomicEmitter(_target, type => CreateTemporary(type, null), Emit);
+
+    private static bool IsAtomic(QualifiedType type)
+        => (type.Qualifiers & TypeQualifiers.Atomic) != 0 && type.Type is not (ArrayType or FunctionType);
+
+    private static bool ReadsAtomicObject(BoundConversionExpression expression)
+        => expression.ConversionKind == BoundConversionKind.LValueToRValue && expression.Expression.ValueKind == BoundValueKind.LValue && IsAtomic(expression.Expression.Type);
+
+    private GimpleValue AddressOfAtomic(GimplePlace place)
+    {
+        if (place is GimpleSymbolValue symbol && symbol.Symbol is TypedSymbol variable)
+            variable.MarkAddressTaken();
+        return AddressOf(place, new QualifiedType(_types.PointerTo(place.Type)), place.Syntax);
+    }
+
+    private GimpleValue LowerAtomicExpression(BoundAtomicExpression expression)
+    {
+        SyntaxNode? syntax = expression.Syntax;
+        QualifiedType type = expression.ObjectType, byteType = _types.Builtin(BuiltinTypeKind.UnsignedChar);
+        MemoryOrder order = expression.Order;
+        if (expression.Operation == AtomicOperation.CompareExchange)
+            return LowerCompareExchange(expression);
+
+        int used = expression.Operation switch
+        {
+            AtomicOperation.ThreadFence or AtomicOperation.SignalFence => 0,
+            AtomicOperation.Load or AtomicOperation.TestAndSet or AtomicOperation.Clear => 1,
+            _ => 2,
+        };
+        GimpleValue[] values = [.. expression.Arguments.Take(used).Select(argument => GimpleTypes.IsAggregate(argument.Type) ? LowerRValue(argument) : GimplifyValue(LowerRValue(argument)))];
+        foreach (BoundExpression argument in expression.Arguments.Skip(used))
+            LowerExpressionForSideEffects(argument);
+
+        switch (expression.Operation)
+        {
+            case AtomicOperation.Load:
+                return LoadAtomic(values[0], type, order, syntax);
+            case AtomicOperation.Store:
+                StoreAtomic(values[0], values[1], type, order, syntax);
+                return new GimpleConstantValue(null, expression.Type, syntax);
+            case AtomicOperation.Exchange:
+                return ExchangeAtomic(values[0], values[1], type, order, syntax);
+            case AtomicOperation.TestAndSet:
+                return EmitBinary(GimpleTreeCode.NeExpr, ExchangeAtomic(values[0], CreateIntegerConstant(1, byteType, syntax), byteType, order, syntax), CreateIntegerZero(byteType, syntax), expression.Type, syntax);
+            case AtomicOperation.Clear:
+                StoreAtomic(values[0], CreateIntegerZero(byteType, syntax), byteType, order, syntax);
+                return new GimpleConstantValue(null, expression.Type, syntax);
+            case AtomicOperation.ThreadFence:
+            case AtomicOperation.SignalFence:
+                Atomics.Fence(order, isSignalFence: expression.Operation == AtomicOperation.SignalFence);
+                return new GimpleConstantValue(null, expression.Type, syntax);
+            case AtomicOperation.IsLockFree:
+                if (values[0] is GimpleConstantValue size && IntegerConstantEvaluator.TryConvertConstantToLong(size.Value, out long bytes))
+                    return CreateIntegerConstant(AtomicEmitter.IsLockFree(_target, bytes) ? 1 : 0, expression.Type, syntax);
+                return EmitConvert(Atomics.CallLibrary("__atomic_is_lock_free", _types.Builtin(BuiltinTypeKind.Int), values[0], values[1])!, expression.Type, syntax);
+            default:
+                return TryFetchAtomic(expression.Operation, values[0], values[1], type, order, syntax) ??
+                    UpdateAtomicInLoop(values[0], type, order, returnUpdatedValue: false, old => EmitBinary(AtomicEmitter.GetTreeCode(expression.Operation), old, values[1], type, syntax), syntax);
+        }
+    }
+
+    private GimpleValue LoadAtomic(GimpleValue address, QualifiedType type, MemoryOrder order, SyntaxNode? syntax)
+    {
+        type = WithoutOrdering(type);
+        if (AtomicEmitter.GetValueType(_target.SizeOf(type)) is QualifiedType bits)
+            return FromAtomicBits(Atomics.Load(EmitConvert(address, AtomicEmitter.GetAddressType(bits), syntax), bits, order), type, syntax);
+
+        GimpleTemporaryValue value = CreateObjectTemporary(type, syntax);
+        CallAtomicLibrary("__atomic_load", type, order, syntax, address, AddressOfObject(value));
+        return value;
+    }
+
+    private void StoreAtomic(GimpleValue address, GimpleValue value, QualifiedType type, MemoryOrder order, SyntaxNode? syntax)
+    {
+        if (AtomicEmitter.GetValueType(_target.SizeOf(type)) is QualifiedType bits)
+            Atomics.Store(EmitConvert(address, AtomicEmitter.GetAddressType(bits), syntax), ToAtomicBits(value, type, bits, syntax), order);
+        else
+            CallAtomicLibrary("__atomic_store", type, order, syntax, address, AddressOfValue(value, type, syntax));
+    }
+
+    private GimpleValue ExchangeAtomic(GimpleValue address, GimpleValue value, QualifiedType type, MemoryOrder order, SyntaxNode? syntax)
+    {
+        if (AtomicEmitter.GetValueType(_target.SizeOf(type)) is QualifiedType bits)
+        {
+            GimpleValue stored = ToAtomicBits(value, type, bits, syntax);
+            return FromAtomicBits(Atomics.Modify(AtomicOperation.Exchange, EmitConvert(address, AtomicEmitter.GetAddressType(bits), syntax), stored, order), type, syntax);
+        }
+
+        GimpleTemporaryValue previous = CreateObjectTemporary(type, syntax);
+        CallAtomicLibrary("__atomic_exchange", type, order, syntax, address, AddressOfValue(value, type, syntax), AddressOfObject(previous));
+        return previous;
+    }
+
+    /// <summary>Emits an exchange that writes what it found to the expected object when that was something else</summary>
+    private GimpleValue LowerCompareExchange(BoundAtomicExpression expression)
+    {
+        SyntaxNode? syntax = expression.Syntax;
+        QualifiedType type = expression.ObjectType;
+        bool isAggregate = GimpleTypes.IsAggregate(type);
+        GimpleValue address = GimplifyValue(LowerRValue(expression.Arguments[0]));
+        // A variable whose address goes nowhere else can stay in a register
+        MemoryArgument argument = DescribeMemoryArgument(expression.Arguments[1]);
+        bool isDirect = argument.Place is not null && SameRepresentation(argument.Type, type);
+        GimpleValue pointer = LowerMemoryArgument(argument, isDirect);
+        GimplePlace expected = isDirect ? (GimplePlace)pointer : new GimpleIndirectExpression(pointer, type, syntax);
+        GimpleValue desired = isAggregate ? LowerRValue(expression.Arguments[2]) : GimplifyValue(LowerRValue(expression.Arguments[2]));
+        foreach (BoundExpression ignored in expression.Arguments.Skip(3))
+            LowerExpressionForSideEffects(ignored);
+
+        GimpleValue AddressOfExpected() => isDirect ? AddressOf(expected, new QualifiedType(_types.PointerTo(type)), syntax) : pointer;
+        if (AtomicEmitter.GetValueType(_target.SizeOf(type)) is not QualifiedType bits)
+        {
+            GimpleValue isExchanged = CallAtomicLibrary("__atomic_compare_exchange", type, expression.Order, syntax, address, AddressOfExpected(), AddressOfValue(desired, type, syntax))!;
+            return EmitConvert(isExchanged, expression.Type, syntax);
+        }
+
+        GimpleValue stored = ToAtomicBits(desired, type, bits, syntax);
+        if (isAggregate)
+            expected = RawAccess(AddressOfExpected(), bits, syntax);
+        GimpleValue compared = isAggregate ? Materialize(expected) : ToAtomicBits(Materialize(expected), type, bits, syntax);
+        GimpleValue found = Atomics.CompareExchange(EmitConvert(address, AtomicEmitter.GetAddressType(bits), syntax), compared, stored, expression.Order);
+        GimpleValue result = EmitBinary(GimpleTreeCode.EqExpr, found, compared, expression.Type, syntax);
+        GimpleLabel failed = CreateGeneratedLabel("exchange_failed"), done = CreateGeneratedLabel("exchange_done");
+        Emit(new GimpleCondStatement(GimpleTreeCode.EqExpr, found, compared, done, failed, syntax));
+        StartBlock(failed);
+        EmitStore(expected, isAggregate ? found : FromAtomicBits(found, type, syntax), syntax);
+        StartBlock(done);
+        return result;
+    }
+
+    /// <summary>Emits a read, a computation and a write as one step</summary>
+    /// <param name="computation">The type that C converts both operands of a compound assignment to</param>
+    private GimpleValue UpdateAtomic(GimplePlace target, SyntaxKind kind, GimpleValue operand, QualifiedType? computation, bool returnUpdatedValue, SyntaxNode? syntax)
+    {
+        QualifiedType type = WithoutOrdering(target.Type);
+        GimpleValue address = AddressOfAtomic(GimplifyReference(target));
+        GimpleValue Compute(GimpleValue old)
+            => computation is QualifiedType wide && !SameRepresentation(wide, type)
+                ? EmitConvert(EmitArithmetic(kind, EmitConvert(old, wide, syntax), operand, wide, syntax), type, syntax)
+                : EmitArithmetic(kind, old, operand, type, syntax);
+
+        AtomicOperation? operation = kind switch
+        {
+            SyntaxKind.PlusToken => AtomicOperation.Add,
+            SyntaxKind.MinusToken => AtomicOperation.Subtract,
+            SyntaxKind.AmpersandToken => AtomicOperation.And,
+            SyntaxKind.PipeToken => AtomicOperation.Or,
+            SyntaxKind.HatToken => AtomicOperation.Xor,
+            _ => null,
+        };
+        if (operation is not null && !HasVariableSizePointee(type) && GimpleTypes.IsIntegerLike(operand.Type))
+        {
+            GimpleValue change = operand;
+            if (type.Type is PointerType pointer)
+            {
+                QualifiedType offset = PointerDifferenceType();
+                change = EmitBinary(GimpleTreeCode.MultExpr, EmitConvert(operand, offset, syntax), CreateIntegerConstant(Math.Max(1, _target.SizeOf(pointer.PointeeType)), offset, syntax), offset, syntax);
+            }
+            if (TryFetchAtomic(operation.Value, address, change, type, MemoryOrder.SequentiallyConsistent, syntax) is GimpleValue previous)
+                return returnUpdatedValue ? Compute(previous) : previous;
+        }
+
+        return UpdateAtomicInLoop(address, type, MemoryOrder.SequentiallyConsistent, returnUpdatedValue, Compute, syntax);
+    }
+
+    /// <summary>Emits the one instruction that changes an integer or a pointer, or gets null when there is none for the type</summary>
+    /// <param name="change">The second operand, which counts bytes for a pointer</param>
+    private GimpleValue? TryFetchAtomic(AtomicOperation operation, GimpleValue address, GimpleValue change, QualifiedType type, MemoryOrder order, SyntaxNode? syntax)
+    {
+        if (AtomicEmitter.GetValueType(_target.SizeOf(type)) is not QualifiedType bits || !GimpleTypes.IsIntegerLike(type) && type.Type is not PointerType ||
+            type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
+        {
+            return null;
+        }
+
+        GimpleValue operand = EmitConvert(change, bits, syntax);
+        if (operation == AtomicOperation.Subtract)
+        {
+            operation = AtomicOperation.Add;
+            operand = EmitUnary(GimpleTreeCode.NegateExpr, operand, bits, syntax);
+        }
+        return FromAtomicBits(Atomics.Modify(operation, EmitConvert(address, AtomicEmitter.GetAddressType(bits), syntax), GimplifyValue(operand), order), type, syntax);
+    }
+
+    private GimpleValue UpdateAtomicInLoop(GimpleValue address, QualifiedType type, MemoryOrder order, bool returnUpdatedValue, Func<GimpleValue, GimpleValue> compute, SyntaxNode? syntax)
+    {
+        GimpleLabel retry = CreateGeneratedLabel("atomic_retry"), failed = CreateGeneratedLabel("atomic_failed"), done = CreateGeneratedLabel("atomic_done");
+        if (AtomicEmitter.GetValueType(_target.SizeOf(type)) is not QualifiedType bits)
+        {
+            GimpleTemporaryValue previous = CreateObjectTemporary(type, syntax);
+            CallAtomicLibrary("__atomic_load", type, MemoryOrder.Relaxed, syntax, address, AddressOfObject(previous));
+            StartBlock(retry);
+            GimpleValue next = Materialize(compute(previous));
+            GimpleValue isExchanged = CallAtomicLibrary("__atomic_compare_exchange", type, order, syntax, address, AddressOfObject(previous), AddressOfValue(next, type, syntax))!;
+            Emit(new GimpleCondStatement(GimpleTreeCode.NeExpr, isExchanged, CreateIntegerZero(isExchanged.Type, syntax), done, retry, syntax));
+            StartBlock(done);
+            return returnUpdatedValue ? next : previous;
+        }
+
+        address = EmitConvert(address, AtomicEmitter.GetAddressType(bits), syntax);
+        GimpleTemporaryValue expected = CreateTemporary(bits, syntax);
+        Emit(GimpleAssignStatement.Single(expected, Atomics.Load(address, bits, MemoryOrder.Relaxed), syntax));
+        StartBlock(retry);
+        GimpleValue old = FromAtomicBits(expected, type, syntax);
+        GimpleValue updated = compute(old);
+        GimpleValue found = Atomics.CompareExchange(address, expected, ToAtomicBits(updated, type, bits, syntax), order);
+        Emit(new GimpleCondStatement(GimpleTreeCode.EqExpr, found, expected, done, failed, syntax));
+        StartBlock(failed);
+        Emit(GimpleAssignStatement.Single(expected, found, syntax));
+        Emit(new GimpleGotoStatement(retry));
+        StartBlock(done);
+        return returnUpdatedValue ? updated : old;
+    }
+
+    private GimpleValue? CallAtomicLibrary(string name, QualifiedType type, MemoryOrder order, SyntaxNode? syntax, params ReadOnlySpan<GimpleValue> addresses)
+    {
+        var pointer = new QualifiedType(_types.PointerTo(_types.Builtin(BuiltinTypeKind.Void)));
+        QualifiedType intType = _types.Builtin(BuiltinTypeKind.Int);
+        var arguments = ImmutableArray.CreateBuilder<GimpleValue>();
+        arguments.Add(CreateIntegerConstant(_target.SizeOf(type), SizeType(), syntax));
+        foreach (GimpleValue address in addresses)
+            arguments.Add(GimplifyValue(EmitConvert(address, pointer, syntax)));
+        arguments.Add(CreateIntegerConstant((int)order, intType, syntax));
+        bool isExchange = name == "__atomic_compare_exchange";
+        if (isExchange)
+            arguments.Add(arguments[^1]);
+        return Atomics.CallLibrary(name, isExchange ? intType : _types.Builtin(BuiltinTypeKind.Void), arguments.ToImmutable());
+    }
+
+    private GimpleValue AddressOfObject(GimpleTemporaryValue value)
+        => AddressOf(value, new QualifiedType(_types.PointerTo(value.Type)), value.Syntax);
+
+    private GimpleValue AddressOfValue(GimpleValue value, QualifiedType type, SyntaxNode? syntax)
+    {
+        GimpleTemporaryValue copy = CreateObjectTemporary(type, syntax);
+        EmitStore(copy, value, syntax);
+        return AddressOfObject(copy);
+    }
+
+    private GimpleValue ToAtomicBits(GimpleValue value, QualifiedType type, QualifiedType bits, SyntaxNode? syntax)
+        => GimpleTypes.IsAggregate(type)
+            ? Materialize(RawAccess(AddressOfValue(value, type, syntax), bits, syntax))
+            : GimplifyValue(Reinterpret(GimplifyValue(value), bits, syntax));
+
+    private GimpleValue FromAtomicBits(GimpleValue value, QualifiedType type, SyntaxNode? syntax)
+    {
+        if (!GimpleTypes.IsAggregate(type))
+            return GimplifyValue(Reinterpret(value, type, syntax));
+        GimpleTemporaryValue copy = CreateObjectTemporary(type, syntax);
+        EmitStore(RawAccess(AddressOfObject(copy), value.Type, syntax), value, syntax);
+        return copy;
     }
 
     /// <summary>Converts conditional evaluation into branches assigning one result temporary</summary>
@@ -2341,8 +2607,8 @@ internal sealed class Gimplifier
     private GimpleValue LowerCompoundLiteralExpression(BoundCompoundLiteralExpression expression)
     {
         var target = CreateObjectTemporary(expression.Type, expression.Syntax);
-        if (expression.InitializerList is not null)
-            LowerInitializer(target, expression.InitializerList);
+        if (expression.Initializer is not null)
+            LowerInitializer(target, expression.Initializer);
         else
             EmitZeroInitialize(target, expression.Syntax);
 
@@ -2835,7 +3101,7 @@ internal sealed class Gimplifier
                 EmitConditional(parenthesized.Expression, whenTrue, whenFalse);
                 return;
 
-            case BoundConversionExpression conversion when conversion.ConversionKind == BoundConversionKind.LValueToRValue ||
+            case BoundConversionExpression conversion when conversion.ConversionKind == BoundConversionKind.LValueToRValue && !ReadsAtomicObject(conversion) ||
                                                         conversion.ConversionKind == BoundConversionKind.Identity:
                 EmitConditional(conversion.Expression, whenTrue, whenFalse);
                 return;
