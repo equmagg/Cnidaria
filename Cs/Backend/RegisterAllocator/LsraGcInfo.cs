@@ -17,6 +17,9 @@ namespace Cnidaria.Cs
             return builder.Run();
         }
 
+        /// <summary>Whether a pointer inside a struct can point into the middle of an object</summary>
+        public static bool IsInteriorPointer(RuntimeType type, int offset) => MethodBuilder.GetStructGcRootKind(type, offset) == RegisterGcRootKind.InteriorPointer;
+
         private sealed class MethodBuilder
         {
             private readonly RegisterAllocatedMethod _method;
@@ -340,7 +343,7 @@ namespace Cnidaria.Cs
 
                         var newIn = new HashSet<GenLocalDescriptor>(newOut);
                         newIn.ExceptWith(blockDefs[blockId]);
-                        newIn.UnionWith(blockUses[blockId]);
+                        newIn.AddRange(blockUses[blockId]);
 
                         if (!SetEquals(liveOut[blockId], newOut))
                         {
@@ -854,7 +857,7 @@ namespace Cnidaria.Cs
                 }
             }
 
-            private static RegisterGcRootKind GetStructGcRootKind(RuntimeType type, int gcOffset)
+            public static RegisterGcRootKind GetStructGcRootKind(RuntimeType type, int gcOffset)
             {
                 if (TryGetStructGcRootKind(type, gcOffset, out var rootKind))
                     return rootKind;

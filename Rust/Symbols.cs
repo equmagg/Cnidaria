@@ -230,7 +230,7 @@ public sealed class IndirectTypeSymbol : TypeSymbol
     public LifetimeSymbol? Lifetime { get; }
     public override TypeKind Kind { get; }
     public override string Name => Kind == TypeKind.Reference
-        ? "&" + (Lifetime is { IsElided: false } ? Lifetime.Name + " " : "") + (IsMutable ? "mut " : "") + ElementType
+        ? "&" + (Lifetime?.IsElided == false ? Lifetime.Name + " " : "") + (IsMutable ? "mut " : "") + ElementType
         : (IsMutable ? "*mut " : "*const ") + ElementType;
     internal IndirectTypeSymbol(TypeKind kind, TypeSymbol element, bool mutable, LifetimeSymbol? lifetime = null)
     { Kind = kind; ElementType = element; IsMutable = mutable; Lifetime = lifetime; }
@@ -536,7 +536,7 @@ internal sealed class BindingScope
     {
         var matches = Named(name).Where(e => e.Namespace == space && e.VisibleFrom <= position && !(skipLocals && e.Symbol is LocalSymbol or ParameterSymbol))
             .Select(e => e.Symbol).ToArray();
-        var explicitMatches = matches.Where(s => s is not ImportSymbol { IsGlob: true }).ToArray();
+        var explicitMatches = matches.Where(s => s is not ImportSymbol import || !import.IsGlob).ToArray();
         if (explicitMatches.Length != 0) return [explicitMatches[^1]];
         if (matches.Length != 0) return matches.DistinctBy(s => s is ImportSymbol import ? import.Target : s).ToImmutableArray();
         return Parent?.Find(name, space, position, skipLocals) ?? [];

@@ -25,6 +25,7 @@ internal sealed class BuildEngine
     private readonly HashSet<string> _compiledModules = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _activeModules = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(string Dependency, string For)> _nativeReferences = new();
+    private readonly List<(string Dependency, string For)> _moduleReferences = new();
     private readonly List<BuildArtifact> _artifacts = new();
     private readonly List<string> _diagnostics = new();
     private int _importCount, _xmlNodes, _itemCount, _taskCount;
@@ -119,7 +120,7 @@ internal sealed class BuildEngine
             if (reader.NodeType != XmlNodeType.Element)
                 throw new BuildException($"Missing Project root in '{path}'.");
             CheckElement(reader, "Project", "DefaultTargets");
-            if (depth == 1 && Get(reader, "DefaultTargets") is { Length: > 0 } defaultTarget)
+            if (depth == 1 && Get(reader, "DefaultTargets") is string defaultTarget && defaultTarget.Length > 0)
             {
                 ValidateIdentifier(defaultTarget);
                 _defaultTarget = defaultTarget;
@@ -307,9 +308,9 @@ internal sealed class BuildEngine
 
         ReadChildren(group, element =>
         {
-            if (element.LocalName == "NativeReference")
+            if (element.LocalName is "NativeReference" or "ModuleReference")
             {
-                CheckElement(element, "NativeReference", "Include", "For", "Condition");
+                CheckElement(element, element.LocalName, "Include", "For", "Condition");
                 if (Condition(element))
                 {
                     var dependency = Required(element, "Include");
@@ -318,7 +319,7 @@ internal sealed class BuildEngine
                     ValidateModule(forModule);
                     if (++_itemCount > _limits.MaxItems)
                         throw new BuildException("Item budget exceeded.");
-                    _nativeReferences.Add((dependency, forModule));
+                    (element.LocalName == "NativeReference" ? _nativeReferences : _moduleReferences).Add((dependency, forModule));
                 }
                 ReadEmpty(element);
                 return;
@@ -458,16 +459,16 @@ internal sealed class BuildEngine
     private void CompileModule(string module, int depth)
     {
         _options.CancellationToken.ThrowIfCancellationRequested();
-        if (depth >= _limits.MaxTargets) throw new BuildException("Native reference dependency depth exceeded.");
+        if (depth >= _limits.MaxTargets) throw new BuildException("Module reference depth exceeded.");
         if (_compiledModules.Contains(module)) return;
-        if (!_activeModules.Add(module)) throw new BuildException($"Native reference cycle at '{module}'.");
+        if (!_activeModules.Add(module)) throw new BuildException($"Module reference cycle at '{module}'.");
         try
         {
             var items = _items.Where(x => x.Module.Equals(module, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (items.Length == 0) throw new BuildException($"Missing module '{module}'.");
-            var dependencies = _nativeReferences.Where(x => x.For.Equals(module, StringComparison.OrdinalIgnoreCase))
-                .Select(x => x.Dependency).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            foreach (var dependency in dependencies) CompileModule(dependency, depth + 1);
+            var dependencies = GetDependencies(_nativeReferences, module);
+            var moduleDependencies = GetDependencies(_moduleReferences, module);
+            foreach (var dependency in dependencies.Concat(moduleDependencies)) CompileModule(dependency, depth + 1);
             var first = items[0];
             Language language = items.Select(item => BuildCompilation.Resolve(item.Path, item.Compiler)).FirstOrDefault(static item => item != Language.C, Language.C);
             var backend = BuildCompilation.Backend(language);
@@ -479,6 +480,8 @@ internal sealed class BuildEngine
             }
             if (dependencies.Length > 0 && backend != BuildBackend.Managed)
                 throw new BuildException("NativeReference can only be attached to a managed module.");
+            if (moduleDependencies.Length > 0 && backend != BuildBackend.Managed)
+                throw new BuildException("ModuleReference can only be attached to a managed module.");
             var arch = ParseArchitecture(GetProperty("TargetArchitecture"));
             bool bytecode = arch is TargetArchitectureKind.RegisterBytecode or TargetArchitectureKind.RegisterBytecode64;
             var nativeLibraries = new List<BuildSource>();
@@ -489,13 +492,15 @@ internal sealed class BuildEngine
                     throw new BuildException($"NativeReference '{dep}' must point to a built unmanaged shared library.");
                 nativeLibraries.Add(new BuildSource(artifact.Path, bytecode ? Read(artifact.Path, _limits.MaxFileBytes) : Array.Empty<byte>()));
             }
+            var references = new List<BuildSource>();
+            AddModuleReferences(module, references);
             var sources = new List<BuildSource>(items.Length);
             foreach (var item in items) sources.Add(new BuildSource(item.Path, Read(item.Path, _limits.MaxFileBytes), BuildCompilation.Resolve(item.Path, item.Compiler)));
             var os = ParseEnum<OperatingSystemKind>(GetProperty("TargetOS"), "TargetOS");
             var features = ParseEnum<TargetArchitectureFeatures>(GetProperty("TargetFeatures"), "TargetFeatures");
             var config = GetProperty("Configuration");
             var request = new BuildCompileRequest(module, first.Kind, arch, os, features,
-                config, sources, nativeLibraries, _properties,
+                config, sources, nativeLibraries, references, _properties,
                 path => Read(path, _limits.MaxFileBytes), _options.CancellationToken);
             var output = BuildCompilation.Compile(language, request);
             if (output.Diagnostics.Count > _limits.MaxTasks) throw new BuildException("Compiler diagnostic count budget exceeded.");
@@ -520,6 +525,25 @@ internal sealed class BuildEngine
             _compiledModules.Add(module);
         }
         finally { _activeModules.Remove(module); }
+    }
+
+    private static string[] GetDependencies(List<(string Dependency, string For)> references, string module)
+        => references.Where(x => x.For.Equals(module, StringComparison.OrdinalIgnoreCase)).Select(static x => x.Dependency).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    ///<summary>Adds the modules that a module refers to directly or through others, each one after the modules whose types it names</summary>
+    private void AddModuleReferences(string module, List<BuildSource> references)
+    {
+        foreach (string dependency in GetDependencies(_moduleReferences, module))
+        {
+            BuildArtifact artifact = _artifacts.Single(a => a.Module.Equals(dependency, StringComparison.OrdinalIgnoreCase));
+            if (artifact.Kind != BuildOutputKind.Library)
+                throw new BuildException($"ModuleReference '{dependency}' must point to a managed library.");
+            if (references.Exists(r => r.Path == artifact.Path))
+                continue;
+
+            AddModuleReferences(dependency, references);
+            references.Add(new BuildSource(artifact.Path, Read(artifact.Path, _limits.MaxFileBytes)));
+        }
     }
 
     private static string Extension(BuildOutputKind kind, TargetArchitectureKind architecture, OperatingSystemKind os)
@@ -657,7 +681,7 @@ internal sealed class BuildEngine
         return value is null ? null : Expand(value);
     }
 
-    private string Required(XmlReader reader, string name) => Get(reader, name) is { Length: > 0 } value ? value :
+    private string Required(XmlReader reader, string name) => Get(reader, name) is string value && value.Length > 0 ? value :
         throw new BuildException($"Missing '{name}' on '{reader.LocalName}'.");
 
     private static void CheckNamespace(XmlReader reader)

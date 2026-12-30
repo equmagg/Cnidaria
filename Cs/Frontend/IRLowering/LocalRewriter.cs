@@ -437,6 +437,22 @@ namespace Cnidaria.Cs
 
             return node;
         }
+        // The pattern assigns a plain local, and a match copies it into the storage that replaces the declared one
+        protected static BoundExpression MatchInto(
+            BoundIsPatternExpression node, BoundExpression operand, BoundExpression target, Symbol containing, ImmutableArray<BoundStatement> sideEffects)
+        {
+            SyntaxNode syntax = node.Syntax;
+            var matched = new LocalSymbol("<>matched", containing, target.Type, ImmutableArray<Location>.Empty);
+            var test = new BoundIsPatternExpression(
+                syntax, operand, node.Type, node.PatternKind, node.PatternTypeOpt, node.ConstantOpt, node.ComparisonTypeOpt, matched, node.IsDiscard, node.IsNegated);
+            var store = new BoundExpressionStatement(syntax, new BoundAssignmentExpression(syntax, target, new BoundLocalExpression(syntax, matched)));
+            var stored = new BoundSequenceExpression(
+                syntax, ImmutableArray<LocalSymbol>.Empty, ImmutableArray.Create<BoundStatement>(store), new BoundLiteralExpression(syntax, node.Type, !node.IsNegated));
+            var result = new BoundBinaryExpression(
+                syntax, node.IsNegated ? BoundBinaryOperatorKind.LogicalOr : BoundBinaryOperatorKind.LogicalAnd, node.Type, test, stored, Optional<object>.None);
+            return new BoundSequenceExpression(syntax, ImmutableArray.Create(matched), sideEffects, result);
+        }
+
         protected virtual BoundExpression RewriteIsPatternExpression(BoundIsPatternExpression node)
         {
             var operand = RewriteExpression(node.Operand);
@@ -614,7 +630,7 @@ namespace Cnidaria.Cs
                 !ReferenceEquals(body, node.Body))
             {
                 return new BoundForEachStatement(
-                    (ForEachStatementSyntax)node.Syntax,
+                    (StatementSyntax)node.Syntax,
                     node.EnumeratorKind,
                     node.IterationVariable,
                     collection,
@@ -650,7 +666,7 @@ namespace Cnidaria.Cs
         {
             var elements = RewriteExpressions(node.Elements, out var changed);
             if (changed)
-                return new BoundTupleExpression((TupleExpressionSyntax)node.Syntax, (TupleTypeSymbol)node.Type, elements, node.ElementNames, node.HasErrors);
+                return new BoundTupleExpression((ExpressionSyntax)node.Syntax, (TupleTypeSymbol)node.Type, elements, node.ElementNames, node.HasErrors);
 
             return node;
         }
@@ -767,7 +783,7 @@ namespace Cnidaria.Cs
         {
             var operand = RewriteExpression(node.Operand);
             if (!ReferenceEquals(operand, node.Operand))
-                return new BoundRefExpression(node.Syntax, node.Type, operand);
+                return new BoundRefExpression(node.Syntax, node.Type, operand) { DeclaresOperand = node.DeclaresOperand };
 
             return node;
         }
@@ -857,7 +873,7 @@ namespace Cnidaria.Cs
         {
             var initial = RewriteExpression(node.InitialValue);
             if (!ReferenceEquals(initial, node.InitialValue))
-                return new BoundClosureCellCreationExpression(node.Syntax, node.Type, node.ValueType, initial);
+                return new BoundClosureCellCreationExpression(node.Syntax, node.Type, initial);
 
             return node;
         }

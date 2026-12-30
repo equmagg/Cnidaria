@@ -275,7 +275,7 @@ public static class ArmElfWriter
         {
             foreach (var operand in new[] { instruction.Operand0, instruction.Operand1, instruction.Operand2 })
             {
-                if (operand.Symbol is { Length: > 0 } symbol)
+                if (operand.Symbol is string symbol && symbol.Length > 0)
                     yield return symbol;
             }
         }

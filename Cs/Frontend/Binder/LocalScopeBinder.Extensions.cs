@@ -15,7 +15,7 @@ namespace Cnidaria.Cs
             {
                 foreach (var member in container.GetMembers())
                 {
-                    if (member is MethodSymbol { ExtensionMember: { } info } method &&
+                    if (member is MethodSymbol method && method.ExtensionMember is ExtensionMemberInfo info &&
                         info.Kind == kind && info.IsStatic == isStatic && info.Name == name)
                     {
                         yield return method;

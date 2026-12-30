@@ -128,6 +128,7 @@ struct shared_object
     u32 segment_count;
     u32 needed_count;
     u32 loaded;
+    u32 initialized;
 };
 
 // What dl_iterate_phdr of libc gives out
@@ -559,6 +560,30 @@ static void publish_modules(u64 phdr, u64 phnum)
     set_modules(modules, (usize)object_count);
 }
 
+// A library may use its dependencies while it initializes, so they come first.
+static void initialize_object(struct shared_object* object, int argc, char** argv, char** envp)
+{
+    u32 needed;
+    u32 index;
+    if (object->initialized != 0u)
+        return;
+    object->initialized = 1u;
+    for (needed = 0u; needed < object->needed_count; needed = needed + 1u)
+    {
+        const char* name = (const char*)(object->strings + object->needed[needed]);
+        for (index = 1u; index < object_count; index = index + 1u)
+        {
+            if (string_equal(objects[index].name, name))
+                initialize_object(&objects[index], argc, argv, envp);
+        }
+    }
+    if (object != &objects[0] && object->init != 0ul)
+    {
+        init_function initialize = (init_function)object->init;
+        initialize(argc, argv, envp);
+    }
+}
+
 static void enter_program(u64 entry, u64 stack)
 {
     __asm__ volatile(
@@ -642,17 +667,7 @@ int main(int argc, char** argv, char** envp)
 
     publish_modules(phdr, phnum);
 
-    index = object_count;
-    while (index > 1u)
-    {
-        struct shared_object* object = &objects[index - 1u];
-        index = index - 1u;
-        if (object->init != 0ul)
-        {
-            init_function initialize = (init_function)object->init;
-            initialize(argc, argv, envp);
-        }
-    }
+    initialize_object(program, argc, argv, envp);
 
     enter_program(entry, (u64)argv - 8ul);
     return 0;

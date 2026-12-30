@@ -15,6 +15,34 @@ internal sealed partial class Binder
         Trivial,
     }
 
+    /// <summary>Declares a vector type or intrinsic of RISC-V once a name refers to it, as there are thousands of them</summary>
+    private Symbol? DeclareVectorName(string name)
+    {
+        if (C.RVVectorType.TryParseBuiltinName(name, out C.RVVectorType type))
+        {
+            var alias = new TypeAliasSymbol(name, new QualifiedType(new VectorTypeSymbol(type)));
+            _global.Scope.Declare(alias);
+            return alias;
+        }
+
+        if (!_model.SyntaxTree.DeclaresRiscVVectorIntrinsics || !name.StartsWith("__riscv_", StringComparison.Ordinal)
+            || !C.RiscVVectorIntrinsics.TryGetDeclaration(name, out string text))
+        {
+            return null;
+        }
+
+        // An intrinsic is instructions rather than a call that could throw
+        State state = SaveState();
+        RestoreState(new State(_global.Scope, null, null, LanguageLinkage.C, null, null, false, new SemanticData(), false, false, null, null));
+        foreach (DeclarationSyntax declaration in Parser.Parse(text.Replace(";", " noexcept;", StringComparison.Ordinal)).Root.Members)
+            BindNamespaceMember(declaration);
+        RestoreState(state);
+        var intrinsic = _global.Scope.LookupLocal(name).FirstOrDefault() as FunctionSymbol;
+        if (intrinsic is not null)
+            intrinsic.IsVectorIntrinsic = true;
+        return intrinsic;
+    }
+
     /// <summary>Binds a call of something the compiler provides, or gives null when it does not know the name</summary>
     private BoundExpression? BindBuiltinCall(CallExpressionSyntax syntax, string name)
     {
@@ -150,7 +178,7 @@ internal sealed partial class Binder
             case "__is_class": return plainClass is not null && !plainClass.IsUnion;
             case "__is_union": return plainClass is not null && plainClass.IsUnion;
             case "__is_object": return !type.Type.IsVoid && !type.Type.IsReference && !type.Type.IsFunction;
-            case "__is_scalar": return type.Type.IsScalar;
+            case "__is_scalar": return type.Type.IsScalar && type.Type is not VectorTypeSymbol;
             case "__is_member_pointer": return type.Type is MemberPointerTypeSymbol;
             case "__is_member_object_pointer": return type.Type is MemberPointerTypeSymbol data && !data.IsFunctionPointer;
             case "__is_member_function_pointer": return type.Type is MemberPointerTypeSymbol method && method.IsFunctionPointer;

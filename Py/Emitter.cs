@@ -799,7 +799,7 @@ namespace Cnidaria.Python
                     LocalKind.Local | LocalKind.KeywordArgument);
             }
 
-            if (signature.VarArgs is { } varArgs)
+            if (signature.VarArgs is FunctionParameter varArgs)
             {
                 AddOrMergeLocal(MangleName(varArgs.Name),
                     LocalKind.Local |
@@ -807,7 +807,7 @@ namespace Cnidaria.Python
                     LocalKind.PositionalArgument);
             }
 
-            if (signature.VarKeywords is { } varKeywords)
+            if (signature.VarKeywords is FunctionParameter varKeywords)
             {
                 AddOrMergeLocal(MangleName(varKeywords.Name),
                     LocalKind.Local |
@@ -2922,7 +2922,7 @@ namespace Cnidaria.Python
             List<(SyntaxNode Node, bool Raw)> interpolations)
         {
             if (expression.Green.SlotCount == 1 &&
-                SyntaxAccess.GetNode(expression, 0) is { } concatenated)
+                SyntaxAccess.GetNode(expression, 0) is SyntaxNode concatenated)
             {
                 foreach (var item in concatenated.ChildNodes())
                 {
@@ -3040,9 +3040,9 @@ namespace Cnidaria.Python
 
         private static int GetInterpolationSuffixStart(SyntaxNode interpolation)
         {
-            if (SyntaxAccess.GetNode(interpolation, 3) is { } conversion)
+            if (SyntaxAccess.GetNode(interpolation, 3) is SyntaxNode conversion)
                 return conversion.Span.Start;
-            if (SyntaxAccess.GetNode(interpolation, 4) is { } formatSpec)
+            if (SyntaxAccess.GetNode(interpolation, 4) is SyntaxNode formatSpec)
                 return formatSpec.Span.Start;
 
             var rightBrace = SyntaxAccess.GetToken(interpolation, 5);
@@ -4693,7 +4693,7 @@ namespace Cnidaria.Python
             var position = node.Position;
             for (var i = 0; i < slot; i++)
             {
-                if (node.Green.GetSlot(i) is { } child)
+                if (node.Green.GetSlot(i) is GreenNode child)
                     position = checked(position + child.FullWidth);
             }
             return position;

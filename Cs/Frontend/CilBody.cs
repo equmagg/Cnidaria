@@ -107,8 +107,8 @@ namespace Cnidaria.Cs
 
         public (short[] Pops, short[] Pushes) GetStackEffects(EcmaMetadata md, bool returnsValue)
         {
-            if (_stackEffects is { } cached)
-                return cached;
+            if (_stackEffects is not null)
+                return _stackEffects.Value;
             var pops = new short[Instructions.Length];
             var pushes = new short[Instructions.Length];
             for (int i = 0; i < Instructions.Length; i++)

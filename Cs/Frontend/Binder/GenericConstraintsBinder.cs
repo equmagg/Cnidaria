@@ -85,7 +85,7 @@ namespace Cnidaria.Cs
         }
         private static bool ConvertsByReferenceOrBoxing(TypeSymbol source, TypeSymbol target, int varianceDepth)
         {
-            if (target is NamedTypeSymbol { TypeKind: TypeKind.Interface })
+            if (target is NamedTypeSymbol named && named.TypeKind == TypeKind.Interface)
             {
                 return ImplementsInterface(source, target, new HashSet<TypeSymbol>(ReferenceEqualityComparer<TypeSymbol>.Instance), varianceDepth) ||
                     LocalScopeBinder.IsArrayListInterfaceConversion(source, target, varianceDepth);
@@ -131,12 +131,12 @@ namespace Cnidaria.Cs
             }
             if (type.IsValueType)
                 return true;
-            if (type is not NamedTypeSymbol { TypeKind: TypeKind.Class } named || named.OriginalDefinition.IsAbstract)
+            if (type is not NamedTypeSymbol named || named.TypeKind != TypeKind.Class || named.OriginalDefinition.IsAbstract)
                 return false;
 
             foreach (var member in named.GetMembers())
             {
-                if (member is MethodSymbol { IsConstructor: true, IsStatic: false } constructor && constructor.Parameters.Length == 0)
+                if (member is MethodSymbol constructor && constructor.IsConstructor && !constructor.IsStatic && constructor.Parameters.Length == 0)
                     return constructor.DeclaredAccessibility == Accessibility.Public;
             }
             return false;
@@ -157,13 +157,6 @@ namespace Cnidaria.Cs
                 return false;
             if (t is ArrayTypeSymbol)
                 return false;
-            if (t is TupleTypeSymbol tuple)
-            {
-                for (int i = 0; i < tuple.ElementTypes.Length; i++)
-                    if (!IsUnmanagedTypeCore(tuple.ElementTypes[i], visiting))
-                        return false;
-                return true;
-            }
             if (t is NamedTypeSymbol nt)
             {
                 if (nt.IsReferenceType)
@@ -383,10 +376,6 @@ namespace Cnidaria.Cs
                 case ArrayTypeSymbol array:
                     CheckTypeVariance(array.ElementType, output, input, member, type, diagnostics);
                     break;
-                case TupleTypeSymbol tuple:
-                    foreach (TypeSymbol element in tuple.ElementTypes)
-                        CheckTypeVariance(element, output: true, input: true, member, type, diagnostics);
-                    break;
                 case NamedTypeSymbol named:
                     if (named.ContainingSymbol is NamedTypeSymbol containing)
                         CheckTypeVariance(containing, output, input, member, type, diagnostics);
@@ -432,10 +421,6 @@ namespace Cnidaria.Cs
                     break;
                 case ByRefTypeSymbol byRef:
                     CheckTypeDeep(byRef.ElementType, location, types, diagnostics);
-                    break;
-                case TupleTypeSymbol tuple:
-                    foreach (var element in tuple.ElementTypes)
-                        CheckTypeDeep(element, location, types, diagnostics);
                     break;
                 case FunctionPointerTypeSymbol functionPointer:
                     CheckTypeDeep(functionPointer.ReturnType, location, types, diagnostics);
@@ -596,11 +581,6 @@ namespace Cnidaria.Cs
                     return false;
                 case ArrayTypeSymbol arr:
                     return ContainsRefLike(arr.ElementType);
-                case TupleTypeSymbol tuple:
-                    for (int i = 0; i < tuple.ElementTypes.Length; i++)
-                        if (ContainsRefLike(tuple.ElementTypes[i]))
-                            return true;
-                    return false;
                 case NamedTypeSymbol nt:
                     if (nt.IsRefLikeType)
                         return true;
@@ -670,16 +650,16 @@ namespace Cnidaria.Cs
             var seen = new HashSet<SourceMethodSymbol>(ReferenceEqualityComparer<SourceMethodSymbol>.Instance);
             foreach (var symbol in declMap.Values)
             {
-                if (symbol is SourceMethodSymbol { ExtensionMember: not null } method)
+                if (symbol is SourceMethodSymbol method && method.ExtensionMember is not null)
                 {
                     if (seen.Add(method))
                         yield return method;
                 }
                 else if (symbol is SourcePropertySymbol property)
                 {
-                    if (property.GetMethod is SourceMethodSymbol { ExtensionMember: not null } getter && seen.Add(getter))
+                    if (property.GetMethod is SourceMethodSymbol getter && getter.ExtensionMember is not null && seen.Add(getter))
                         yield return getter;
-                    if (property.SetMethod is SourceMethodSymbol { ExtensionMember: not null } setter && seen.Add(setter))
+                    if (property.SetMethod is SourceMethodSymbol setter && setter.ExtensionMember is not null && seen.Add(setter))
                         yield return setter;
                 }
             }

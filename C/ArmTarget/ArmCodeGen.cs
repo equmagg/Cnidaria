@@ -395,7 +395,7 @@ public sealed class ArmCodeGenerator
                 var size = GetGlobalStorageSize(definition.Type);
                 var alignment = Math.Max(_target.AlignOf(definition.Type), (definition.Symbol as VariableSymbol)?.Alignment ?? 1);
                 var binding = internalLinkage ? ArmObjectSymbolBinding.Local : ArmObjectSymbolBinding.Global;
-                if (strongDefinition is null)
+                if (strongDefinition is null || strongDefinition.Initializer!.IsZero && !IsReadOnlyGlobal(definition))
                 {
                     var offset = _bss.Allocate(size, alignment);
                     _bss.DefineSymbol(
@@ -404,7 +404,7 @@ public sealed class ArmCodeGenerator
                         size,
                         binding,
                         _symbols,
-                        isTentative: !internalLinkage);
+                        isTentative: strongDefinition is null && !internalLinkage);
                     continue;
                 }
 
@@ -420,7 +420,7 @@ public sealed class ArmCodeGenerator
     }
 
     private int GetGlobalStorageSize(QualifiedType type)
-        => type.Type is ArrayType { Length: null } incompleteArray
+        => type.Type is ArrayType incompleteArray && incompleteArray.Length is null
             ? Math.Max(1, _target.SizeOf(incompleteArray.ElementType))
             : Math.Max(1, _target.SizeOf(type));
 
@@ -1006,7 +1006,7 @@ public sealed class ArmCodeGenerator
         => (type.Type.Kind is TypeKind.Builtin or TypeKind.Enum) && !IsFloatType(type) && !IsVoid(type);
 
     private static bool IsVoid(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
     private static bool IsPointerLike(QualifiedType type)
         => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;
@@ -1019,7 +1019,7 @@ public sealed class ArmCodeGenerator
         => IsFloat32(type) || IsFloat64(type);
 
     private static bool IsFloat32(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Float;
 
     private static bool IsFloat64(QualifiedType type)
         => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;
@@ -2345,7 +2345,7 @@ public sealed class ArmCodeGenerator
             var destination = GetWritableRegister(
                 instruction.Result,
                 PreferredScratch(instruction.Result.Type, Scratch0, FpScratch0));
-            if (instruction.Result.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+            if (instruction.Result.Type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
             {
                 if (IsFloatType(instruction.Operands[0].Type))
                 {
@@ -4485,7 +4485,7 @@ public sealed class ArmCodeGenerator
 
         private int VirtualRegisterHomeOffset(LirVirtualRegister register)
         {
-            if (register.HomeSlot is { } home)
+            if (register.HomeSlot is LirStackSlot home)
                 return _allocation.Frame.StackSlotOffsets[home];
 
             var allocation = _allocation[register];
@@ -5339,7 +5339,7 @@ public sealed class ArmCodeGenerator
 
         private void RequireScalar(QualifiedType type, LirInstruction? instruction)
         {
-            if (type.Type is VectorType { FixedSize: 16 } && _owner._machineTarget.Is64Bit)
+            if (type.Type is VectorType vector && vector.FixedSize == 16 && _owner._machineTarget.Is64Bit)
                 return;
             var supportedFloat = IsSupportedFloatingScalar(type);
             if ((UsesFloatingRegisters(type) && !supportedFloat) || IsAggregateType(type) || SizeOf(type) > _owner._target.RegisterSize)
@@ -5522,7 +5522,7 @@ public sealed class ArmCodeGenerator
                 return;
             }
 
-            if (result.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+            if (result.Type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
             {
                 EmitWideAlu(ArmInstrKind.Orr, Scratch0, Scratch0, Scratch1);
                 EmitBooleanFromRegister(Scratch0, Scratch0, 4);

@@ -266,7 +266,7 @@ internal static partial class SsaOptimizer
                     foreach (var definition in instruction.Definitions)
                         instructionByDefinition[definition.Name] = instruction;
 
-                    if (instruction.Statement is GimpleDeclarationStatement { Symbol: not null } declaration)
+                    if (instruction.Statement is GimpleDeclarationStatement declaration && declaration.Symbol is not null)
                     {
                         if (!declarationsBySymbol.TryGetValue(declaration.Symbol, out var declarations))
                         {
@@ -447,7 +447,7 @@ internal static partial class SsaOptimizer
             return statement switch
             {
                 GimpleGotoStatement => ImmutableArray<GimpleOperandInfo>.Empty,
-                GimpleReturnStatement { Expression: null } => ImmutableArray<GimpleOperandInfo>.Empty,
+                GimpleReturnStatement gimpleReturn when gimpleReturn.Expression is null => ImmutableArray<GimpleOperandInfo>.Empty,
                 _ => expressions,
             };
         }
@@ -1046,7 +1046,7 @@ internal static partial class SsaOptimizer
             if (definition is null)
                 return;
 
-            if (instruction.Statement is GimpleAssignStatement { IsConstructor: true } && IsScalarZeroFoldable(definition.Name.Type))
+            if (instruction.Statement is GimpleAssignStatement assign && assign.IsConstructor && IsScalarZeroFoldable(definition.Name.Type))
             {
                 AddConstant(definition.Name, CreateZeroConstant(definition.Name.Type, instruction.Statement.Syntax));
                 return;
@@ -1062,7 +1062,7 @@ internal static partial class SsaOptimizer
             if ((instruction.Flags & (GimpleStatementFlags.WritesMemory | GimpleStatementFlags.ContainsCall)) != 0)
                 return;
 
-            if (instruction.Statement is not GimpleAssignStatement { RhsClass: GimpleRhsClass.Single })
+            if (instruction.Statement is not GimpleAssignStatement gimpleAssign || gimpleAssign.RhsClass != GimpleRhsClass.Single)
             {
                 if (_options.EnableCopyPropagation)
                     TryAddValueNumberCopy(definition.Name, instruction.Block);
@@ -1261,7 +1261,7 @@ internal static partial class SsaOptimizer
         }
 
         private static bool HasExplicitRegister(GimpleName name)
-            => name.Variable.Symbol is VariableSymbol { ExplicitRegisterName: not null };
+            => name.Variable.Symbol is VariableSymbol variable && variable.ExplicitRegisterName is not null;
 
         private static bool CanReplaceNameWithConstant(GimpleName name)
             => !IsVolatileOrAtomic(name.Type) && !HasExplicitRegister(name);
@@ -1990,7 +1990,7 @@ internal static partial class SsaOptimizer
             rotateOperands = default;
             if (assign.Subcode is not (GimpleTreeCode.BitIorExpr or GimpleTreeCode.BitXorExpr or GimpleTreeCode.PlusExpr) || operands.Length != 2 ||
                 !TryGetIntegerInfo(assign.Lhs.Type, out var info) || info.IsSigned || !TargetRegisterInfo.HasRotate(_target, info.Bits) ||
-                operands[0].Name is not { } first || operands[1].Name is not { } second ||
+                operands[0].Name is not GimpleName first || operands[1].Name is not GimpleName second ||
                 !TryGetDefiningAssign(first, out var firstShift) || !TryGetDefiningAssign(second, out var secondShift))
                 return false;
 
@@ -2089,7 +2089,7 @@ internal static partial class SsaOptimizer
         {
             assign = null!;
             if (value is not GimpleName name || !_function.TryGetDefinition(name, out var definition) ||
-                definition is not { Kind: GimpleDefinitionKind.Statement, Statement: GimpleAssignStatement statement })
+                definition?.Kind != GimpleDefinitionKind.Statement || definition.Statement is not GimpleAssignStatement statement)
                 return false;
 
             assign = statement;
@@ -2450,7 +2450,7 @@ internal static partial class SsaOptimizer
                 boxed = info.Bits <= 32 ? unchecked((uint)value) : value;
             }
 
-            if (type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+            if (type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
                 boxed = value == 0 ? 0 : 1;
 
             return new GimpleConstantValue(boxed, type, syntax);

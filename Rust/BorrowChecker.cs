@@ -261,7 +261,7 @@ internal sealed class BorrowChecker
     }
     private static IEnumerable<LifetimeSymbol> Lifetimes(TypeSymbol type) => type.Resolve() switch
     {
-        IndirectTypeSymbol { Kind: TypeKind.Reference, Lifetime: LifetimeSymbol lifetime } reference => Lifetimes(reference.ElementType).Prepend(lifetime),
+        IndirectTypeSymbol reference when reference.Kind == TypeKind.Reference && reference.Lifetime is LifetimeSymbol lifetime => Lifetimes(reference.ElementType).Prepend(lifetime),
         IndirectTypeSymbol pointer => Lifetimes(pointer.ElementType),
         TupleTypeSymbol tuple => tuple.Elements.SelectMany(Lifetimes),
         SequenceTypeSymbol sequence => Lifetimes(sequence.ElementType),
@@ -294,7 +294,7 @@ internal sealed class BorrowChecker
     {
         switch (type.Resolve())
         {
-            case IndirectTypeSymbol { Kind: TypeKind.Reference } reference:
+            case IndirectTypeSymbol reference when reference.Kind == TypeKind.Reference:
                 int outer = UniversalOf(reference.Lifetime);
                 if (outer >= 0)
                     foreach (LifetimeSymbol inner in Lifetimes(reference.ElementType))
@@ -471,7 +471,7 @@ internal sealed class BorrowChecker
     {
         void Equate(LifetimeSymbol? lifetime, int region)
         {
-            if (lifetime is null or { IsElided: true } || UniversalOf(lifetime) is not (int universal and >= 0)) return;
+            if (lifetime is null || lifetime.IsElided || UniversalOf(lifetime) is not (int universal and >= 0)) return;
             Outlives(universal, region, syntax, false); Outlives(region, universal, syntax, false);
         }
         switch (type.Resolve())
@@ -544,12 +544,12 @@ internal sealed class BorrowChecker
             case RvalueKind.Iterate:
             {
                 RegionType iterator = TypeOf(value.Place);
-                if (iterator.Type is IndirectTypeSymbol { Kind: TypeKind.Reference } reference)
+                if (iterator.Type is IndirectTypeSymbol reference && reference.Kind == TypeKind.Reference)
                 {
                     Outlives(iterator.Region, target.Region, syntax, intoReturn);
                     Relate(iterator.Element().Element(), target.Element(), reference.IsMutable ? Variance.Invariant : Variance.Covariant, syntax, intoReturn);
                 }
-                else if (iterator.Type is SequenceTypeSymbol { Kind: TypeKind.Array }) Relate(iterator.Element(), target, Variance.Covariant, syntax, intoReturn);
+                else if (iterator.Type is SequenceTypeSymbol sequence && sequence.Kind == TypeKind.Array) Relate(iterator.Element(), target, Variance.Covariant, syntax, intoReturn);
                 break;
             }
         }
@@ -560,7 +560,7 @@ internal sealed class BorrowChecker
         {
             if (place.Projections[i].Kind != ProjectionKind.Deref) continue;
             RegionType referent = TypeOf(place, i);
-            if (referent.Type is not IndirectTypeSymbol { Kind: TypeKind.Reference } reference) break;
+            if (referent.Type is not IndirectTypeSymbol reference || reference.Kind != TypeKind.Reference) break;
             Outlives(referent.Region, region, syntax, false);
             if (!reference.IsMutable) break;
         }
@@ -569,7 +569,7 @@ internal sealed class BorrowChecker
     {
         if (_graph.Locals[place.Local].Kind == LocalKind.Static) return true;
         for (int i = 0; i < place.Projections.Length; i++)
-            if (place.Projections[i].Kind == ProjectionKind.Deref && TypeOf(place, i).Type is IndirectTypeSymbol { IsMutable: false } or IndirectTypeSymbol { Kind: TypeKind.Pointer }) return true;
+            if (place.Projections[i].Kind == ProjectionKind.Deref && TypeOf(place, i).Type is IndirectTypeSymbol indirect && (!indirect.IsMutable || indirect.Kind == TypeKind.Pointer)) return true;
         return false;
     }
     private void Call(FlowRvalue call, RegionType target, SyntaxNode syntax, bool intoReturn)
@@ -598,7 +598,7 @@ internal sealed class BorrowChecker
         {
             parameters = signature.ParameterTypes.Select(t => Build(t, Instance)).ToImmutableArray();
             int[] inputs = parameters.SelectMany(p => p.Regions()).Distinct().ToArray();
-            result = Build(signature.ReturnType, l => l is { IsElided: true } && inputs.Length == 1 ? inputs[0] : Instance(l));
+            result = Build(signature.ReturnType, l => l?.IsElided == true && inputs.Length == 1 ? inputs[0] : Instance(l));
         }
         else return;
         for (int i = 0; i + 1 < call.Operands.Length && i < parameters.Length; i++)
@@ -790,7 +790,7 @@ internal sealed class BorrowChecker
             }
     }
     private string LifetimeName(int universal)
-        => universal == 0 ? "'static" : _universalNames[universal] is { IsElided: false } named ? named.Name : "'" + universal;
+        => universal == 0 ? "'static" : _universalNames[universal] is LifetimeSymbol named && !named.IsElided ? named.Name : "'" + universal;
     private SyntaxNode Blame(int from, int to)
     {
         var outgoing = _constraints.ToLookup(c => c.Longer);
@@ -1149,7 +1149,7 @@ internal sealed class BorrowChecker
             TypeSymbol container = TypeOf(place, i).Type;
             if (kind == ProjectionKind.Deref && !_binder.IsBox(container))
             {
-                string behind = container is IndirectTypeSymbol { Kind: TypeKind.Pointer } ? "a raw pointer" : ((IndirectTypeSymbol)container).IsMutable ? "a mutable reference" : "a shared reference";
+                string behind = container is IndirectTypeSymbol indirect && indirect.Kind == TypeKind.Pointer ? "a raw pointer" : ((IndirectTypeSymbol)container).IsMutable ? "a mutable reference" : "a shared reference";
                 Report(syntax, "RBCK0507", $"Cannot move out of '{Describe(place)}', which is behind {behind}.");
                 return;
             }

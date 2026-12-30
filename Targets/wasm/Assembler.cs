@@ -467,7 +467,7 @@ internal static class WasmAssemblyWriter
         text.Append("(type ").Append(TypeReference(context, typeIndex)).Append(')');
         if (context.Module is not null && context.Module.TryGetFunctionType(typeIndex, out var signature))
         {
-            var names = function != uint.MaxValue && context.Names is { } moduleNames
+            var names = function != uint.MaxValue && context.Names is WasmNames moduleNames
                 ? Enumerable.Range(0, signature.Parameters.Length).Select(i => moduleNames.LocalName(function, (uint)i)).ToList()
                 : null;
             AppendSignature(text, signature, context, names);
@@ -545,11 +545,11 @@ internal static class WasmAssemblyWriter
         };
 
     private static string TypeReference(FormatContext? context, uint index)
-        => context?.Names is { } names && names.Types.TryGetValue(index, out var name) ? Id(name) : index.ToString(CultureInfo.InvariantCulture);
+        => context?.Names is WasmNames names && names.Types.TryGetValue(index, out var name) ? Id(name) : index.ToString(CultureInfo.InvariantCulture);
 
     private static string Reference(FormatContext? context, WasmExternalKind kind, uint index)
     {
-        if (context?.Names is { } names)
+        if (context?.Names is WasmNames names)
         {
             var map = kind switch
             {
@@ -679,7 +679,7 @@ internal static class WasmAssemblyWriter
             case WasmInstructionFormat.Local:
             {
                 string? localName = null;
-                if (context?.LocalNames is { } localNames && instruction.Index < localNames.Count)
+                if (context?.LocalNames is IReadOnlyList<string?> localNames && instruction.Index < localNames.Count)
                     localName = localNames[(int)instruction.Index];
                 else if (context is not null && context.Function != uint.MaxValue)
                     localName = names?.LocalName(context.Function, instruction.Index);
@@ -799,7 +799,7 @@ internal static class WasmAssemblyWriter
             if (!blockType.NeedsTypeIndex)
             {
                 text.Append(" (type ").Append(TypeReference(context, blockType.TypeIndex)).Append(')');
-                if (context?.Module is { } module && module.TryGetFunctionType(blockType.TypeIndex, out var type))
+                if (context?.Module is WasmModule module && module.TryGetFunctionType(blockType.TypeIndex, out var type))
                     signature = type;
             }
             if (signature is not null)
@@ -876,7 +876,7 @@ internal sealed class WasmAssemblyParser
         public List<Node>? Children { get; }
         public bool IsList => Children is not null;
         public bool IsAtom => Children is null && Token.Kind == TokenKind.Atom;
-        public string Head => Children is { Count: > 0 } && Children[0].Token.Kind == TokenKind.Atom && Children[0].Children is null ? Children[0].Token.Text : string.Empty;
+        public string Head => Children?.Count > 0 && Children[0].Token.Kind == TokenKind.Atom && Children[0].Children is null ? Children[0].Token.Text : string.Empty;
 
         public Node(Token token, List<Node>? children)
         {

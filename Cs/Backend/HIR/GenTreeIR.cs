@@ -1205,7 +1205,7 @@ namespace Cnidaria.Cs
 
         /// <summary>Reports whether array covariance can still invalidate the access, which only a store or an element address on a reference element type can</summary>
         public static bool RequiresArrayElementTypeCheck(GenTreeKind kind, RuntimeType? elementType)
-            => elementType is { IsReferenceType: true } &&
+            => elementType?.IsReferenceType == true &&
                kind is GenTreeKind.ArrayElementAddr or GenTreeKind.StoreArrayElement;
 
         internal void SetBoundsCheckIndexOverride(int index)

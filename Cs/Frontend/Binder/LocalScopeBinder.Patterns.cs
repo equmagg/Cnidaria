@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Linq;
 
 namespace Cnidaria.Cs
 {
@@ -115,7 +117,7 @@ namespace Cnidaria.Cs
         {
             BoundExpression result;
 
-            if (exprSyntax is PrefixUnaryExpressionSyntax { OperatorToken.Kind: SyntaxKind.AmpersandToken } addr)
+            if (exprSyntax is PrefixUnaryExpressionSyntax addr && addr.OperatorToken.Kind == SyntaxKind.AmpersandToken)
             {
                 result = BindFixedAddressOfInitializer(addr, declaredPointerType, context, diagnostics);
                 context.Recorder.RecordBound(exprSyntax, result);
@@ -423,39 +425,47 @@ namespace Cnidaria.Cs
                     diagnostics);
             }    
 
-            if (PatternInputMayBeTestedMoreThanOnce(node.Pattern) &&
-                operand.Type is not NullTypeSymbol &&
-                operand.Type is not DefaultLiteralTypeSymbol)
+            if (node.Pattern is DiscardPatternSyntax)
             {
-                return BindIsPatternExpressionWithInputTemp(node, operand, context, diagnostics);
+                diagnostics.Add(new Diagnostic(
+                    "CN_PAT_IS003",
+                    DiagnosticSeverity.Error,
+                    "Discard-only patterns in 'is' expressions are not supported.",
+                    new Location(context.SemanticModel.SyntaxTree, node.Pattern.Span)));
+                return new BoundBadExpression(node);
             }
 
-            return BindIsPatternCore(node, operand, node.Pattern, context, diagnostics);
+            return BindPatternOnInput(node, operand, node.Expression, node.Pattern, context, diagnostics);
         }
         // Complex patterns evaluate their input once into a temporary
-        private BoundExpression BindIsPatternExpressionWithInputTemp(
-            IsPatternExpressionSyntax node,
+        private BoundExpression BindPatternOnInput(
+            SyntaxNode wholeSyntax,
             BoundExpression operand,
+            ExpressionSyntax inputSyntax,
+            PatternSyntax pattern,
             BindingContext context,
             DiagnosticBag diagnostics)
         {
+            if (!PatternInputMayBeTestedMoreThanOnce(pattern) || !HasNaturalType(operand))
+                return BindIsPatternCore(wholeSyntax, operand, pattern, context, diagnostics);
+
             var temp = NewTemp("$patternInput", operand.Type);
 
             var tempStore = new BoundExpressionStatement(
-                node.Expression,
+                inputSyntax,
                 new BoundAssignmentExpression(
-                    node.Expression,
-                    new BoundLocalExpression(node.Expression, temp),
+                    inputSyntax,
+                    new BoundLocalExpression(inputSyntax, temp),
                     operand));
 
-            var tempRead = new BoundLocalExpression(node.Expression, temp);
-            var value = BindIsPatternCore(node, tempRead, node.Pattern, context, diagnostics);
+            var tempRead = new BoundLocalExpression(inputSyntax, temp);
+            var value = BindIsPatternCore(wholeSyntax, tempRead, pattern, context, diagnostics);
 
             if (value.HasErrors)
                 return value;
 
             return new BoundSequenceExpression(
-                node,
+                wholeSyntax,
                 locals: ImmutableArray.Create(temp),
                 sideEffects: ImmutableArray.Create<BoundStatement>(tempStore),
                 value: value);
@@ -567,9 +577,19 @@ namespace Cnidaria.Cs
                             ? CreateFlowScopeBinderForTrue(left)
                             : CreateFlowScopeBinderForFalse(left);
 
+                        BoundExpression rightOperand = operand;
+                        if (binaryPattern.Kind == SyntaxKind.AndPattern &&
+                            GetNarrowedType(binaryPattern.Left, context) is TypeSymbol narrowed && !AreSameType(narrowed, operand.Type))
+                        {
+                            rightOperand = ApplyConversion(
+                                SyntheticExpression(operand.Syntax), operand, narrowed, binaryPattern, context, new DiagnosticBag(), requireImplicit: false);
+                            if (rightOperand.HasErrors)
+                                rightOperand = operand;
+                        }
+
                         var right = rightBinder.BindIsPatternCore(
                             wholeSyntax,
-                            operand,
+                            rightOperand,
                             binaryPattern.Right,
                             context,
                             diagnostics);
@@ -611,15 +631,8 @@ namespace Cnidaria.Cs
 
                 case VarPatternSyntax varPattern:
                     {
-                        if (varPattern.Designation is ParenthesizedVariableDesignationSyntax)
-                        {
-                            diagnostics.Add(new Diagnostic(
-                                "CN_PAT_IS002",
-                                DiagnosticSeverity.Error,
-                                "Deconstructing 'var' patterns are not supported.",
-                                new Location(context.SemanticModel.SyntaxTree, pattern.Span)));
-                            return new BoundBadExpression(wholeSyntax);
-                        }
+                        if (varPattern.Designation is ParenthesizedVariableDesignationSyntax designation)
+                            return BindRecursivePattern(wholeSyntax, operand, MakePositionalPattern(varPattern.VarKeyword, designation), context, diagnostics);
 
                         if (!TryBindPatternDesignation(varPattern.Designation, operand.Type, context, diagnostics, out var local, out var isDiscard))
                             return new BoundBadExpression(wholeSyntax);
@@ -634,12 +647,7 @@ namespace Cnidaria.Cs
                     }
 
                 case DiscardPatternSyntax:
-                    diagnostics.Add(new Diagnostic(
-                    "CN_PAT_IS003",
-                    DiagnosticSeverity.Error,
-                    "Discard-only patterns in 'is' expressions are not supported.",
-                    new Location(context.SemanticModel.SyntaxTree, pattern.Span)));
-                    return new BoundBadExpression(wholeSyntax);
+                    return MakeBoolLiteral(wholeSyntax, context, value: true);
 
                 default:
                     diagnostics.Add(new Diagnostic(
@@ -650,8 +658,52 @@ namespace Cnidaria.Cs
                     return new BoundBadExpression(wholeSyntax);
             }
         }
-        // `T { M: p, ... } d`: a type test (or a non-null test without T) that captures the value, then each
-        // subpattern against a member of it, all joined with &&.
+        // The type a value is known to have once it matches the pattern
+        private TypeSymbol? GetNarrowedType(PatternSyntax pattern, BindingContext context)
+        {
+            switch (pattern)
+            {
+                case ParenthesizedPatternSyntax parenthesized:
+                    return GetNarrowedType(parenthesized.Pattern, context);
+                case BinaryPatternSyntax binary when binary.Kind == SyntaxKind.AndPattern:
+                    return GetNarrowedType(binary.Right, context) ?? GetNarrowedType(binary.Left, context);
+                case TypePatternSyntax type when !TryConvertTypePatternToConstant(type, context, out _):
+                    return Bind(type.Type);
+                case DeclarationPatternSyntax declaration:
+                    return Bind(declaration.Type);
+                case RecursivePatternSyntax recursive when recursive.Type is not null:
+                    return Bind(recursive.Type);
+                default:
+                    return null;
+            }
+
+            TypeSymbol? Bind(TypeSyntax syntax)
+            {
+                TypeSymbol type = BindType(syntax, WithRecorder(context, NullBindingRecorder.Instance), new DiagnosticBag());
+                return type is ErrorTypeSymbol ? null : type;
+            }
+        }
+
+        // `var (x, _, (y, z))` tests what `(var x, _, var (y, z))` tests
+        private static RecursivePatternSyntax MakePositionalPattern(SyntaxToken varKeyword, ParenthesizedVariableDesignationSyntax designation)
+        {
+            var subpatterns = new List<SyntaxNodeOrToken>(designation.Variables.Count * 2);
+            foreach (VariableDesignationSyntax variable in designation.Variables)
+            {
+                if (subpatterns.Count != 0)
+                    subpatterns.Add(new SyntaxNodeOrToken(MakeToken(SyntaxKind.CommaToken, variable.Span)));
+                PatternSyntax pattern = variable is DiscardDesignationSyntax discard
+                    ? new DiscardPatternSyntax(discard.UnderscoreToken)
+                    : new VarPatternSyntax(varKeyword, variable);
+                subpatterns.Add(new SyntaxNodeOrToken(new SubpatternSyntax(expressionColon: null, pattern)));
+            }
+            var clause = new PositionalPatternClauseSyntax(
+                designation.OpenParenToken, new SeparatedSyntaxList<SubpatternSyntax>(subpatterns.ToArray()), designation.CloseParenToken);
+            return new RecursivePatternSyntax(type: null, clause, propertyPatternClause: null, designation: null);
+        }
+
+        // `T (p, ...) { M: p, ... } d`: a type test (or a non-null test without T) that captures the value, then each
+        // subpattern against an element or a member of it, all joined with &&.
         private BoundExpression BindRecursivePattern(
             SyntaxNode wholeSyntax,
             BoundExpression operand,
@@ -659,16 +711,6 @@ namespace Cnidaria.Cs
             BindingContext context,
             DiagnosticBag diagnostics)
         {
-            if (pattern.PositionalPatternClause is not null)
-            {
-                diagnostics.Add(new Diagnostic(
-                    "CN_PAT_IS014",
-                    DiagnosticSeverity.Error,
-                    "Positional patterns are not supported.",
-                    new Location(context.SemanticModel.SyntaxTree, pattern.PositionalPatternClause.Span)));
-                return new BoundBadExpression(wholeSyntax);
-            }
-
             TypeSymbol valueType;
             if (pattern.Type is not null)
             {
@@ -681,6 +723,10 @@ namespace Cnidaria.Cs
                 valueType = TryGetSystemNullableInfo(operand.Type, out _, out var underlying) ? underlying : operand.Type;
             }
 
+            NamedTypeSymbol? indexedTuple = GetIndexedTupleType(pattern, valueType, context);
+            if (indexedTuple is not null)
+                valueType = indexedTuple;
+
             LocalSymbol? value = null;
             bool isDiscard = false;
             if (pattern.Designation is not null &&
@@ -690,8 +736,11 @@ namespace Cnidaria.Cs
             }
 
             var subpatterns = pattern.PropertyPatternClause?.Subpatterns;
-            if (value is null && subpatterns is { Count: > 0 })
+            if (value is null && (subpatterns?.Count > 0 || pattern.PositionalPatternClause is not null))
+            {
                 value = NewTemp("$recursivePattern", valueType);
+                isDiscard = false;
+            }
 
             var result = BindIsTypePattern(
                 wholeSyntax,
@@ -704,6 +753,13 @@ namespace Cnidaria.Cs
                 requirePatternCompatibility: pattern.Type is not null,
                 context,
                 diagnostics);
+
+            if (pattern.PositionalPatternClause is not null && !result.HasErrors)
+            {
+                BoundExpression positional = CreateFlowScopeBinderForTrue(result, withinExpression: true).BindPositionalSubpatterns(
+                    wholeSyntax, new BoundLocalExpression(SyntheticExpression(pattern), value!), pattern.PositionalPatternClause, indexedTuple, context, diagnostics);
+                result = MakeLogicalAnd(pattern, result, positional, context, diagnostics);
+            }
 
             if (result.HasErrors || subpatterns is null)
                 return result;
@@ -730,11 +786,130 @@ namespace Cnidaria.Cs
                 if (member.HasErrors)
                     return new BoundBadExpression(wholeSyntax);
 
-                var test = memberBinder.BindIsPatternCore(wholeSyntax, member, subpattern.Pattern, context, diagnostics);
+                var test = memberBinder.BindPatternOnInput(
+                    wholeSyntax, member, subpattern.ExpressionColon.Expression, subpattern.Pattern, context, diagnostics);
                 result = MakeLogicalAnd(subpattern, result, test, context, diagnostics);
             }
 
             return result;
+        }
+
+        // `object` and types that implement ITuple are matched by length and index, unless they have a Deconstruct method
+        private static NamedTypeSymbol? GetIndexedTupleType(RecursivePatternSyntax pattern, TypeSymbol valueType, BindingContext context)
+        {
+            if (pattern.PositionalPatternClause is null || pattern.Type is not null || pattern.PropertyPatternClause is not null ||
+                pattern.Designation is SingleVariableDesignationSyntax || valueType is TupleTypeSymbol)
+            {
+                return null;
+            }
+            foreach (SubpatternSyntax subpattern in pattern.PositionalPatternClause.Subpatterns)
+                if (subpattern.ExpressionColon is not null)
+                    return null;
+
+            NamedTypeSymbol? tuple = GetWellKnownType(context.Compilation, "System", "Runtime", "CompilerServices", "ITuple", 0);
+            if (tuple is null)
+                return null;
+            if (valueType.SpecialType == SpecialType.System_Object || AreSameType(valueType, tuple))
+                return tuple;
+            if (GetImplementedInterfaces(valueType, tuple).Length == 0 || LookupMethods((NamedTypeSymbol)valueType, "Deconstruct").Length != 0)
+                return null;
+            return tuple;
+        }
+
+        private BoundExpression BindPositionalSubpatterns(
+            SyntaxNode wholeSyntax,
+            BoundExpression value,
+            PositionalPatternClauseSyntax clause,
+            NamedTypeSymbol? indexedTuple,
+            BindingContext context,
+            DiagnosticBag diagnostics)
+        {
+            SeparatedSyntaxList<SubpatternSyntax> subpatterns = clause.Subpatterns;
+            var locals = ImmutableArray.CreateBuilder<LocalSymbol>();
+            var sideEffects = ImmutableArray.CreateBuilder<BoundStatement>();
+            ImmutableArray<BoundExpression> elements;
+            MethodSymbol? deconstruct = null;
+            BoundExpression? result = null;
+            if (indexedTuple is not null)
+            {
+                result = BindIndexedTupleElements(clause, value, indexedTuple, subpatterns.Count, context, out elements);
+            }
+            else if (!TryPrepareDeconstructionSource(
+                clause, value, value.Type, subpatterns.Count, context, diagnostics, locals, sideEffects, out elements, out _, out deconstruct))
+            {
+                return new BoundBadExpression(wholeSyntax);
+            }
+
+            if (elements.Length != subpatterns.Count)
+            {
+                diagnostics.Add(new Diagnostic(
+                    "CS8502",
+                    DiagnosticSeverity.Error,
+                    $"Matching the tuple type '{value.Type.Name}' requires '{elements.Length}' subpatterns, but '{subpatterns.Count}' subpatterns are present.",
+                    new Location(context.SemanticModel.SyntaxTree, clause.Span)));
+                return new BoundBadExpression(wholeSyntax);
+            }
+
+            for (int i = 0; i < subpatterns.Count; i++)
+            {
+                SubpatternSyntax subpattern = subpatterns[i];
+                if (!CheckPositionalSubpatternName(subpattern, i, value.Type, deconstruct, context, diagnostics))
+                    return new BoundBadExpression(wholeSyntax);
+                LocalScopeBinder binder = result is null ? this : CreateFlowScopeBinderForTrue(result, withinExpression: true);
+                BoundExpression test = binder.BindPatternOnInput(
+                    wholeSyntax, elements[i], SyntheticExpression(subpattern), subpattern.Pattern, context, diagnostics);
+                result = result is null ? test : MakeLogicalAnd(subpattern, result, test, context, diagnostics);
+            }
+
+            result ??= MakeBoolLiteral(clause, context, value: true);
+            if (result.HasErrors || sideEffects.Count == 0)
+                return result;
+            return new BoundSequenceExpression(clause, locals.ToImmutable(), sideEffects.ToImmutable(), result);
+        }
+
+        private static bool CheckPositionalSubpatternName(
+            SubpatternSyntax subpattern, int index, TypeSymbol valueType, MethodSymbol? deconstruct, BindingContext context, DiagnosticBag diagnostics)
+        {
+            if (subpattern.ExpressionColon is null)
+                return true;
+            string? name = subpattern.NameColon?.Name.Identifier.ValueText;
+            string? parameterName = deconstruct?.Parameters[deconstruct.IsStatic ? index + 1 : index].Name;
+            bool matches = deconstruct is not null
+                ? parameterName == name
+                : name is not null && valueType is TupleTypeSymbol tuple && (tuple.ElementNames[index] == name || TupleTypeSymbol.GetReservedPosition(name) == index + 1);
+            if (!matches)
+            {
+                diagnostics.Add(new Diagnostic(
+                    deconstruct is null ? "CS8516" : "CS8517",
+                    DiagnosticSeverity.Error,
+                    deconstruct is null
+                        ? $"The name '{name}' does not identify tuple element 'Item{index + 1}'."
+                        : $"The name '{name}' does not match the corresponding 'Deconstruct' parameter '{parameterName}'.",
+                    new Location(context.SemanticModel.SyntaxTree, subpattern.ExpressionColon.Span)));
+            }
+            return matches;
+        }
+
+        // Yields `value.Length == count` and the reads `value[0]`, `value[1]`, ...
+        private static BoundExpression BindIndexedTupleElements(
+            SyntaxNode syntax, BoundExpression value, NamedTypeSymbol tuple, int count, BindingContext context, out ImmutableArray<BoundExpression> elements)
+        {
+            var getters = tuple.GetMembers().OfType<PropertySymbol>().Select(p => p.GetMethod!).ToImmutableArray();
+            MethodSymbol getLength = getters.First(g => g.Parameters.Length == 0);
+            MethodSymbol getItem = getters.First(g => g.Parameters.Length == 1);
+            NamedTypeSymbol intType = context.Compilation.GetSpecialType(SpecialType.System_Int32);
+
+            var builder = ImmutableArray.CreateBuilder<BoundExpression>(count);
+            for (int i = 0; i < count; i++)
+                builder.Add(new BoundCallExpression(SyntheticExpression(syntax), value, getItem, ImmutableArray.Create<BoundExpression>(new BoundLiteralExpression(syntax, intType, i))));
+            elements = builder.MoveToImmutable();
+            return new BoundBinaryExpression(
+                syntax,
+                BoundBinaryOperatorKind.Equals,
+                context.Compilation.GetSpecialType(SpecialType.System_Boolean),
+                new BoundCallExpression(syntax, value, getLength, ImmutableArray<BoundExpression>.Empty),
+                new BoundLiteralExpression(syntax, intType, count),
+                Optional<object>.None);
         }
 
         // `M` or, for an extended property pattern, `M.N.O` read from the matched value.
@@ -800,9 +975,30 @@ namespace Cnidaria.Cs
             if (kind == SyntaxKind.None)
                 return new BoundBadExpression(wholeSyntax);
 
+            if (ComparesConstantsByType(operand.Type) && IsBasicConstantPatternType(constant.Type))
+                return BindTypedConstantPattern(wholeSyntax, operand, constant.Type, pattern, context, diagnostics);
+
             var leftSyntax = operand.Syntax as ExpressionSyntax ?? pattern.Expression;
             var binary = new BinaryExpressionSyntax(kind, leftSyntax, pattern.OperatorToken, pattern.Expression);
             return BindRelationalBinary(binary, operand, constant, context, diagnostics);
+        }
+        // A value of such a type matches a constant only when it holds the constant's own type
+        private static bool ComparesConstantsByType(TypeSymbol inputType)
+            => inputType is TypeParameterSymbol ||
+               !inputType.IsValueType && inputType.SpecialType != SpecialType.System_String && inputType is NamedTypeSymbol;
+
+        // `input is T value && value matches pattern`
+        private BoundExpression BindTypedConstantPattern(
+            SyntaxNode wholeSyntax, BoundExpression operand, TypeSymbol constantType, PatternSyntax pattern, BindingContext context, DiagnosticBag diagnostics)
+        {
+            LocalSymbol value = NewTemp("$constantPattern", constantType);
+            BoundExpression test = BindIsTypePattern(
+                wholeSyntax, operand, constantType, value, isDiscard: false, patternTypeSyntax: null, pattern, requirePatternCompatibility: true, context, diagnostics);
+            if (test.HasErrors)
+                return test;
+            BoundExpression comparison = BindIsPatternCore(
+                wholeSyntax, new BoundLocalExpression(SyntheticExpression(operand.Syntax), value), pattern, context, diagnostics);
+            return MakeLogicalAnd(wholeSyntax, test, comparison, context, diagnostics);
         }
         private bool TryConvertTypePatternToConstant(TypePatternSyntax pattern, BindingContext context, out ConstantPatternSyntax constant)
         {
@@ -839,6 +1035,9 @@ namespace Cnidaria.Cs
                     new Location(context.SemanticModel.SyntaxTree, pattern.Span)));
                 return new BoundBadExpression(wholeSyntax);
             }
+
+            if (ComparesConstantsByType(operand.Type) && IsBasicConstantPatternType(constant.Type))
+                return BindTypedConstantPattern(wholeSyntax, operand, constant.Type, pattern, context, diagnostics);
 
             var comparisonType = ChooseBasicConstantPatternComparisonType(operand, constant, context);
             if (comparisonType is null)
@@ -1140,11 +1339,13 @@ namespace Cnidaria.Cs
             }
 
             var boolType = context.Compilation.GetSpecialType(SpecialType.System_Boolean);
+            // A value already of the type needs no test
+            bool alwaysMatches = patternType.IsValueType && patternType is not TypeParameterSymbol && AreSameType(operand.Type, patternType);
             return new BoundIsPatternExpression(
                 syntax: wholeSyntax,
                 operand: operand,
                 boolType: boolType,
-                patternKind: BoundIsPatternKind.Type,
+                patternKind: alwaysMatches ? BoundIsPatternKind.Var : BoundIsPatternKind.Type,
                 patternTypeOpt: patternType,
                 declaredLocalOpt: declaredLocalOpt,
                 isDiscard: isDiscard);
@@ -1170,7 +1371,7 @@ namespace Cnidaria.Cs
 
             if (TryGetSystemNullableInfo(inputType, out _, out var underlyingInput))
             {
-                var underlyingOperand = new BoundTypeOnlyExpression((ExpressionSyntax)operand.Syntax, underlyingInput);
+                var underlyingOperand = new BoundTypeOnlyExpression(SyntheticExpression(operand.Syntax), underlyingInput);
                 return IsPatternCompatibilityConversion(ClassifyConversion(underlyingOperand, patternType).Kind);
             }
 
@@ -1214,14 +1415,6 @@ namespace Cnidaria.Cs
                     for (int i = 0; i < functionPointer.Parameters.Length; i++)
                     {
                         if (ContainsTypeParameter(functionPointer.Parameters[i].Type))
-                            return true;
-                    }
-                    return false;
-
-                case TupleTypeSymbol tuple:
-                    for (int i = 0; i < tuple.ElementTypes.Length; i++)
-                    {
-                        if (ContainsTypeParameter(tuple.ElementTypes[i]))
                             return true;
                     }
                     return false;

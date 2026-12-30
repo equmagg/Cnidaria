@@ -99,7 +99,7 @@ internal static class OffsetofEvaluator
                         error = "Expected a member name in offsetof.";
                         return false;
                     }
-                    if (current.Type is not TagType { Symbol: { TagKind: TagKind.Struct or TagKind.Union, IsComplete: true } tag })
+                    if (current.Type is not TagType tagType || tagType.Symbol is not TagSymbol tag || tag.TagKind is not (TagKind.Struct or TagKind.Union) || !tag.IsComplete)
                     {
                         error = "offsetof requires a complete struct or union type.";
                         return false;
@@ -182,7 +182,7 @@ internal static class OffsetofEvaluator
         }
         foreach (var anonymous in tag.Fields)
         {
-            if (anonymous.Name.Length != 0 || anonymous.Type.Type is not TagType { Symbol: { TagKind: TagKind.Struct or TagKind.Union } inner })
+            if (anonymous.Name.Length != 0 || anonymous.Type.Type is not TagType tagType || tagType.Symbol is not TagSymbol inner || inner.TagKind is not (TagKind.Struct or TagKind.Union))
                 continue;
             var inside = checked(offset + target.GetFieldPlacement(anonymous).ByteOffset);
             if (TryAddMemberOffset(inner, name, target, ref inside, out field))
@@ -752,7 +752,7 @@ internal sealed class DeclarationCollector
 
     internal static QualifiedType CompleteArrayTypeFromInitializer(QualifiedType type, InitializerSyntax? initializer, Scope scope)
     {
-        if (initializer is null || type.Type is not ArrayType { Length: null } array || array is VariableArrayType)
+        if (initializer is null || type.Type is not ArrayType array || array.Length is not null || array is VariableArrayType)
             return type;
         if (!TryGetStringInitializerLength(array.ElementType, initializer, out var length) &&
             !TryGetInitializerListLength(array.ElementType, initializer, scope, out length))
@@ -956,10 +956,7 @@ internal sealed class DeclarationCollector
     }
 
     private static bool IsNarrowCharacterType(QualifiedType type)
-        => type.Type is BuiltinType
-        {
-            BuiltinKind: BuiltinTypeKind.Char or BuiltinTypeKind.SignedChar or BuiltinTypeKind.UnsignedChar
-        };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Char or BuiltinTypeKind.SignedChar or BuiltinTypeKind.UnsignedChar;
 
     private void CollectCompoundStatement(CompoundStatementSyntax statement, Scope scope)
     {
@@ -1100,10 +1097,10 @@ internal sealed class DeclarationCollector
 
     private Symbol? DeclareRiscVVectorIntrinsic(string name)
     {
-        if (_tree is not { ParseResult.DeclaresRiscVVectorIntrinsics: true } tree || _globalScope is null ||
+        if (_tree is not SyntaxTree tree || !tree.ParseResult.DeclaresRiscVVectorIntrinsics || _globalScope is null ||
             !name.StartsWith("__riscv_", StringComparison.Ordinal) ||
             !RiscVVectorIntrinsics.TryGetDeclaration(name, out var text) ||
-            Parser.ParseDeclaration(text, tree.ParseResult.TypeNames) is not { } declaration)
+            Parser.ParseDeclaration(text, tree.ParseResult.TypeNames) is not DeclarationSyntax declaration)
             return null;
 
         CollectDeclaration(declaration, _globalScope);
@@ -2484,7 +2481,7 @@ internal sealed class DeclaratorParser
         var evaluator = new ArrayLengthExpressionEvaluator(tokens, _scope, _context);
         if (!evaluator.TryEvaluate(out var value))
         {
-            if (_scope.Parent is not null && Parser.ParseExpression(tokens) is { } expression)
+            if (_scope.Parent is not null && Parser.ParseExpression(tokens) is ExpressionSyntax expression)
             {
                 variableLength = expression;
                 return null;
@@ -2631,7 +2628,7 @@ internal sealed class DeclaratorParser
                     comma = i;
             }
             if (close < 0 || comma < 0 ||
-                TypeNameParser.Parse(_tokens[(_position + 1)..comma], _scope, TypeCatalog.Instance, _context) is not { IsError: false } type ||
+                TypeNameParser.Parse(_tokens[(_position + 1)..comma], _scope, TypeCatalog.Instance, _context) is not QualifiedType type || type.IsError ||
                 !OffsetofEvaluator.TryEvaluate(type, _tokens[(comma + 1)..close], _scope, _context.Target, _context, out value, out _))
             {
                 return false;
@@ -2660,7 +2657,7 @@ internal sealed class DeclaratorParser
                 type = TryParseOperandType();
             }
 
-            if (type is not { } operand || operand.IsError)
+            if (type is not QualifiedType operand || operand.IsError)
                 return false;
             value = _context.Target.SizeOf(operand);
             return value > 0;
@@ -2671,11 +2668,11 @@ internal sealed class DeclaratorParser
         {
             QualifiedType? type;
             if (Match(SyntaxKind.StarToken))
-                type = TryParseOperandType() is { Type: PointerType pointer } ? pointer.PointeeType : null;
+                type = TryParseOperandType()?.Type is PointerType pointer ? pointer.PointeeType : null;
             else if (Match(SyntaxKind.OpenParenToken))
-                type = TryParseOperandType() is { } inner && Match(SyntaxKind.CloseParenToken) ? inner : null;
+                type = TryParseOperandType() is QualifiedType inner && Match(SyntaxKind.CloseParenToken) ? inner : null;
             else if (_position < _tokens.Length && _tokens[_position].Kind == SyntaxKind.IdentifierToken &&
-                _scope.LookupOrdinary(_tokens[_position].Text) is TypedSymbol { } symbol and not EnumConstantSymbol)
+                _scope.LookupOrdinary(_tokens[_position].Text) is TypedSymbol symbol && symbol is not EnumConstantSymbol)
             {
                 _position++;
                 type = symbol.Type;
@@ -2685,7 +2682,7 @@ internal sealed class DeclaratorParser
                 return null;
             }
 
-            while (type is { } current && _position < _tokens.Length && _tokens[_position].Kind == SyntaxKind.OpenBracketToken)
+            while (type is QualifiedType current && _position < _tokens.Length && _tokens[_position].Kind == SyntaxKind.OpenBracketToken)
             {
                 var close = FindClosing(_position, SyntaxKind.OpenBracketToken, SyntaxKind.CloseBracketToken);
                 if (close < 0)

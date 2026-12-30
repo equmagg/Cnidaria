@@ -253,7 +253,7 @@ internal static class AssertionPropagation
 
                 var current = _replacements.TryGetValue(instruction, out var replaced) ? replaced : instruction;
                 _replacements[instruction] = SsaRewriting.Rewrite(current, node =>
-                    node.Name is { } name && !node.IsAddress && constants.TryGetValue(name, out var constant)
+                    node.Name is GimpleName name && !node.IsAddress && constants.TryGetValue(name, out var constant)
                         ? new GimpleOperandInfo(new GimpleConstantValue(constant.Value, name.Type, constant.Syntax), null,
                             ImmutableArray<GimpleOperandInfo>.Empty, false, false, false)
                         : null, _redefinitions);

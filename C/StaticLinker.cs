@@ -495,7 +495,7 @@ public static class StaticLinker
             || unit.Gimple.Members.Any(static member => member is GimpleFunctionDefinition function && function.Symbol?.Personality is not null);
 
     private static bool DefinesFunction(GimpleTree tree, string name)
-        => tree.Members.Any(member => member is GimpleFunctionDefinition { Symbol: FunctionSymbol symbol } && symbol.Name == name);
+        => tree.Members.Any(member => member is GimpleFunctionDefinition gimpleFunctionDefinition && gimpleFunctionDefinition.Symbol is FunctionSymbol symbol && symbol.Name == name);
 
     /// <summary>Runs the exit handlers where the entry function returns, as only the startup of a C library does it by itself</summary>
     private static void RunExitHandlers(ImmutableArray<PreparedUnit> userUnits, string entry)
@@ -514,7 +514,7 @@ public static class StaticLinker
             unit.Gimple = new GimpleTree(tree.SemanticModel, [.. tree.Members.Select(AddCalls)], tree.Diagnostics, tree.HasInliningApplied);
 
             GimpleNode AddCalls(GimpleNode member)
-                => member is GimpleFunctionDefinition { Symbol: FunctionSymbol defined } function && defined.Name == entry
+                => member is GimpleFunctionDefinition function && function.Symbol is FunctionSymbol defined && defined.Name == entry
                     ? new GimpleFunctionDefinition(function.Syntax, defined, function.Temporaries, [.. function.Blocks.Select(AddCall)], function.EntryLabel, function.HasScalarReplacementApplied)
                     : member;
 
@@ -691,13 +691,13 @@ public static class StaticLinker
             var duplicates = new HashSet<Symbol>();
             foreach (GimpleNode member in unit.Gimple.InputTree.Members)
             {
-                if (member is GimpleFunctionDefinition { Symbol: FunctionSymbol { IsMergeable: true } function } && !merged.Add(function.Name))
+                if (member is GimpleFunctionDefinition gimpleFunctionDefinition && gimpleFunctionDefinition.Symbol is FunctionSymbol function && function.IsMergeable && !merged.Add(function.Name))
                     duplicates.Add(function);
-                else if (member is GimpleGlobalDeclaration { StorageClass: not StorageClass.Extern } global)
+                else if (member is GimpleGlobalDeclaration global && global.StorageClass != StorageClass.Extern)
                 {
                     foreach (GimpleVariableDeclaration declaration in global.Declarators)
                     {
-                        if (declaration.Symbol is VariableSymbol { IsMergeable: true } variable && !merged.Add(variable.Name))
+                        if (declaration.Symbol is VariableSymbol variable && variable.IsMergeable && !merged.Add(variable.Name))
                             duplicates.Add(variable);
                     }
                 }
@@ -749,7 +749,7 @@ public static class StaticLinker
         for (var i = 0; i < units.Length; i++)
         {
             var containsEntry = units[i].Lir.Functions.Any(function =>
-                function.Symbol is { } symbol &&
+                function.Symbol is FunctionSymbol symbol &&
                 !units[i].Linkage.IsInternal(symbol) &&
                 symbol.Name == options.EntryFunctionName);
             if (!containsEntry)
@@ -919,7 +919,7 @@ public static class StaticLinker
         var definitions = ImmutableHashSet.CreateBuilder<string>(StringComparer.Ordinal);
         foreach (var function in unit.Lir.Functions)
         {
-            if (function.Symbol is { } symbol && !unit.Linkage.IsInternal(symbol))
+            if (function.Symbol is FunctionSymbol symbol && !unit.Linkage.IsInternal(symbol))
                 definitions.Add(symbol.Name);
         }
 
@@ -1086,9 +1086,7 @@ public static class StaticLinker
         }
         if (unit.Linkage.IsInternal(symbol))
             return;
-        if (symbol is FunctionSymbol { IntrinsicKind: RuntimeIntrinsicKind.BuiltinVaStart or RuntimeIntrinsicKind.BuiltinVaArg or RuntimeIntrinsicKind.CStringWrite or
-            RuntimeIntrinsicKind.HeapMap or RuntimeIntrinsicKind.UnwindQuery or RuntimeIntrinsicKind.UnwindLand or RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore or
-            >= RuntimeIntrinsicKind.AtomicLoad })
+        if (symbol is FunctionSymbol function && function.IntrinsicKind is RuntimeIntrinsicKind.BuiltinVaStart or RuntimeIntrinsicKind.BuiltinVaArg or RuntimeIntrinsicKind.CStringWrite or RuntimeIntrinsicKind.HeapMap or RuntimeIntrinsicKind.UnwindQuery or RuntimeIntrinsicKind.UnwindLand or RuntimeIntrinsicKind.StackAllocate or RuntimeIntrinsicKind.StackSave or RuntimeIntrinsicKind.StackRestore or >= RuntimeIntrinsicKind.AtomicLoad)
             return;
         references.Add(symbol.Name);
     }
@@ -1284,11 +1282,11 @@ public static class StaticLinker
 
     private static IEnumerable<string> GetX86InstructionReferences(X86Instruction instruction)
     {
-        if (instruction.Operand0.Symbol is { Length: > 0 } operand0)
+        if (instruction.Operand0.Symbol is string operand0 && operand0.Length > 0)
             yield return operand0;
-        if (instruction.Operand1.Symbol is { Length: > 0 } operand1)
+        if (instruction.Operand1.Symbol is string operand1 && operand1.Length > 0)
             yield return operand1;
-        if (instruction.Operand2.Symbol is { Length: > 0 } operand2)
+        if (instruction.Operand2.Symbol is string operand2 && operand2.Length > 0)
             yield return operand2;
     }
 
@@ -1334,13 +1332,13 @@ public static class StaticLinker
 
     private static IEnumerable<string> GetArmInstructionReferences(ArmInstruction instruction)
     {
-        if (instruction.Operand0.Symbol is { Length: > 0 } operand0)
+        if (instruction.Operand0.Symbol is string operand0 && operand0.Length > 0)
             yield return operand0;
-        if (instruction.Operand1.Symbol is { Length: > 0 } operand1)
+        if (instruction.Operand1.Symbol is string operand1 && operand1.Length > 0)
             yield return operand1;
-        if (instruction.Operand2.Symbol is { Length: > 0 } operand2)
+        if (instruction.Operand2.Symbol is string operand2 && operand2.Length > 0)
             yield return operand2;
-        if (instruction.Operand3.Symbol is { Length: > 0 } operand3)
+        if (instruction.Operand3.Symbol is string operand3 && operand3.Length > 0)
             yield return operand3;
     }
 
@@ -1855,7 +1853,7 @@ internal sealed class FileScopeLinkageMap
         var declarations = ImmutableArray.CreateBuilder<FileScopeSymbolDeclaration>();
         foreach (GimpleNode member in tree.Members)
         {
-            if (member is GimpleFunctionDefinition { Symbol: FunctionSymbol function })
+            if (member is GimpleFunctionDefinition gimpleFunctionDefinition && gimpleFunctionDefinition.Symbol is FunctionSymbol function)
                 AddDeclaration(function, function.StorageClass, default, true, states, internalBySymbol, declarations);
             else if (member is GimpleGlobalDeclaration global)
                 foreach (GimpleVariableDeclaration variable in global.Declarators)

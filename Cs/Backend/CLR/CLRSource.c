@@ -154,6 +154,7 @@ void _mm_pause(void);
 #define RH_HANDLE_CHUNK_SLOTS 128ul
 #define RH_EETYPE_KIND_MASK 0x00030000u
 #define RH_EETYPE_HAS_FINALIZER 0x00100000u
+#define RH_EETYPE_FUNCTION_POINTER_KIND 0x00010000u
 #define RH_EETYPE_PARAMETERIZED_KIND 0x00020000u
 #define RH_EETYPE_HAS_POINTERS 0x01000000u
 #define RH_EETYPE_ELEMENT_TYPE_MASK 0x7c000000u
@@ -165,6 +166,7 @@ void _mm_pause(void);
 #define RH_EETYPE_ELEMENT_TYPE_SZARRAY 0x18u
 #define RH_EETYPE_ELEMENT_TYPE_BYREF 0x19u
 #define RH_EETYPE_ELEMENT_TYPE_POINTER 0x1au
+#define RH_EETYPE_ELEMENT_TYPE_FUNCTION_POINTER 0x1bu
 #define RH_EETYPE_HAS_COMPONENT_SIZE 0x80000000u
 #define RH_EETYPE_COMPONENT_SIZE_MASK 0xffffu
 #define RH_TYPE_FIXED 0ul
@@ -1226,8 +1228,8 @@ static usize rh_element_type(const RhMethodTable* type)
 
 static const RhMethodTable** rh_interface_map(const RhMethodTable* type)
 {
-    const void* map = *(const void**)((const u8*)type + 16ul + __SIZEOF_POINTER__);
-    return (const RhMethodTable**)map;
+    return (const RhMethodTable**)((const u8*)type + sizeof(RhMethodTable) +
+        (usize)type->vtable_slot_count * __SIZEOF_POINTER__);
 }
 
 static int rh_is_reference_type(const RhMethodTable* type)
@@ -1265,8 +1267,6 @@ static int rh_is_assignable(const RhMethodTable* source, const RhMethodTable* ta
         {
             const RhMethodTable** interfaces = rh_interface_map(source);
             usize i = 0ul;
-            if (interfaces == (const RhMethodTable**)0)
-                return 0;
             while (i < (usize)source->interface_count)
             {
                 if (interfaces[i] == target)
@@ -1588,11 +1588,15 @@ static int rh_type_info_is_valid(const RhTypeInfo* info)
     {
         usize element_type = rh_element_type(type);
         if (rh_has_component_size(type) ||
-            rh_method_table_kind(type) != RH_EETYPE_PARAMETERIZED_KIND ||
+            rh_method_table_kind(type) != (element_type == RH_EETYPE_ELEMENT_TYPE_FUNCTION_POINTER
+                ? RH_EETYPE_FUNCTION_POINTER_KIND
+                : RH_EETYPE_PARAMETERIZED_KIND) ||
             type->related_type == (const void*)0 ||
             (element_type == RH_EETYPE_ELEMENT_TYPE_POINTER && type->base_size != 0u) ||
             (element_type == RH_EETYPE_ELEMENT_TYPE_BYREF && type->base_size != 1u) ||
-            (element_type != RH_EETYPE_ELEMENT_TYPE_POINTER && element_type != RH_EETYPE_ELEMENT_TYPE_BYREF) ||
+            (element_type != RH_EETYPE_ELEMENT_TYPE_POINTER &&
+                element_type != RH_EETYPE_ELEMENT_TYPE_BYREF &&
+                element_type != RH_EETYPE_ELEMENT_TYPE_FUNCTION_POINTER) ||
             info->gc_field_count != 0ul ||
             info->component_gc_field_count != 0ul)
         {

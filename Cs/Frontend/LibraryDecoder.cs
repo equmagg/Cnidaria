@@ -153,6 +153,7 @@ namespace Cnidaria.Cs
             TypeSymbol type,
             bool isStatic,
             bool isConst,
+            bool isReadOnly,
             Accessibility declaredAccessibility,
             Optional<object> constantValueOpt = default)
         {
@@ -162,6 +163,7 @@ namespace Cnidaria.Cs
                 type: type,
                 isStatic: isStatic,
                 isConst: isConst,
+                isReadOnly: isReadOnly,
                 declaredAccessibility: declaredAccessibility,
                 constantValueOpt: constantValueOpt);
 
@@ -472,7 +474,7 @@ namespace Cnidaria.Cs
                 if ((uint)rid >= (uint)typeByRid.Length || rid <= 0)
                     throw new BadImageFormatException($"Invalid TypeDef rid: {rid}");
 
-                if (typeByRid[rid] is { } existing)
+                if (typeByRid[rid] is NamedTypeSymbol existing)
                     return existing;
 
                 var td = _md.GetTypeDef(rid);
@@ -730,7 +732,7 @@ namespace Cnidaria.Cs
                 foreach (var attribute in implementation.GetAttributes())
                 {
                     if (MethodAttributeFacts.IsAttribute(attribute, "System.Runtime.CompilerServices", "ExtensionMarkerAttribute") &&
-                        attribute.ConstructorArguments is [{ Value: string name }])
+                        attribute.ConstructorArguments is [TypedConstant typedConstant] && typedConstant.Value is string name)
                     {
                         groupingName = name;
                     }
@@ -761,7 +763,7 @@ namespace Cnidaria.Cs
 
                 foreach (var member in grouping.GetMembers())
                 {
-                    if (member is not MethodSymbol { Name: "<Extension>$", Parameters.Length: 1 } marker)
+                    if (member is not MethodSymbol marker || marker.Name != "<Extension>$" || marker.Parameters.Length != 1)
                         continue;
                     var map = ImmutableDictionary.CreateBuilder<TypeParameterSymbol, TypeSymbol>();
                     for (int i = 0; i < grouping.TypeParameters.Length && i < implementation.TypeParameters.Length; i++)
@@ -944,7 +946,7 @@ namespace Cnidaria.Cs
 
                 if (body is null || decl is null)
                     continue;
-                if (decl.ContainingSymbol is NamedTypeSymbol { TypeKind: not TypeKind.Interface })
+                if (decl.ContainingSymbol is NamedTypeSymbol named && named.TypeKind != TypeKind.Interface)
                 {
                     if (body is ExternalMethodSymbol external)
                         external.SetOverriddenMethod(decl);
@@ -1325,7 +1327,7 @@ namespace Cnidaria.Cs
             int ownerRid = MetadataToken.Rid(row.OwnerToken);
             ImmutableArray<TypeParameterSymbol> parameters = MetadataToken.Table(row.OwnerToken) switch
             {
-                MetadataToken.TypeDef when ownerRid < typeByRid.Length && typeByRid[ownerRid] is { } type => GetTypeParametersInMetadataOrder(type),
+                MetadataToken.TypeDef when ownerRid < typeByRid.Length && typeByRid[ownerRid] is NamedTypeSymbol type => GetTypeParametersInMetadataOrder(type),
                 MetadataToken.MethodDef when methodByRid.TryGetValue(ownerRid, out var method) => method.TypeParameters,
                 _ => ImmutableArray<TypeParameterSymbol>.Empty,
             };
@@ -1419,7 +1421,7 @@ namespace Cnidaria.Cs
                 return new TypedConstant(type, name is null ? null : ResolveSerializedTypeName(core, name));
             }
 
-            var valueType = type is NamedTypeSymbol { TypeKind: TypeKind.Enum } enumType
+            var valueType = type is NamedTypeSymbol enumType && enumType.TypeKind == TypeKind.Enum
                 ? enumType.EnumUnderlyingType ?? core.GetSpecialType(SpecialType.System_Int32)
                 : type;
             if (valueType.SpecialType == SpecialType.System_String)
@@ -1477,9 +1479,9 @@ namespace Cnidaria.Cs
             return core.GetSpecialType(special);
         }
         private static bool IsSystemType(TypeSymbol type)
-            => type is NamedTypeSymbol { Name: "Type", Arity: 0 } named &&
-               named.ContainingSymbol is NamespaceSymbol { Name: "System" } ns &&
-               ns.ContainingSymbol is NamespaceSymbol { IsGlobalNamespace: true };
+            => type is NamedTypeSymbol named && named.Name == "Type" && named.Arity == 0 &&
+               named.ContainingSymbol is NamespaceSymbol ns && ns.Name == "System" &&
+               ns.ContainingSymbol is NamespaceSymbol namespaceSymbol && namespaceSymbol.IsGlobalNamespace;
         private TypeSymbol ResolveSerializedTypeName(CoreLibraryBuilder core, string serialized)
         {
             int position = 0;
@@ -1693,15 +1695,10 @@ namespace Cnidaria.Cs
                         }
                     case NamedTypeSymbol named when named.ContainingSymbol is not NamedTypeSymbol && !named.TypeArguments.IsDefaultOrEmpty:
                         {
-                            bool isTuple = MetadataTokenProvider.IsValueTupleType(named) && named.TypeArguments.Length <= 7;
-                            var elementNames = ImmutableArray<string?>.Empty;
-                            if (isTuple)
-                            {
-                                var nb = ImmutableArray.CreateBuilder<string?>(named.TypeArguments.Length);
-                                for (int i = 0; i < named.TypeArguments.Length; i++)
-                                    nb.Add(index < names.Length ? names[index++] : null);
-                                elementNames = nb.MoveToImmutable();
-                            }
+                            var tuple = named as TupleTypeSymbol;
+                            var elementNames = ImmutableArray.CreateBuilder<string?>(tuple?.Cardinality ?? 0);
+                            for (int i = 0; i < elementNames.Capacity; i++)
+                                elementNames.Add(index < names.Length ? names[index++] : null);
                             var args = ImmutableArray.CreateBuilder<TypeSymbol>(named.TypeArguments.Length);
                             bool changed = false;
                             foreach (var argument in named.TypeArguments)
@@ -1710,8 +1707,8 @@ namespace Cnidaria.Cs
                                 changed |= !ReferenceEquals(applied, argument);
                                 args.Add(applied);
                             }
-                            if (isTuple)
-                                return core.GetTupleType(args.MoveToImmutable(), elementNames);
+                            if (tuple is not null)
+                                return core.GetTupleType(TupleTypeSymbol.GetElementTypes(args.MoveToImmutable()), elementNames.MoveToImmutable());
                             return changed ? core.ConstructNamedType(named.OriginalDefinition, args.MoveToImmutable()) : type;
                         }
                     default:
@@ -1880,13 +1877,14 @@ namespace Cnidaria.Cs
                     var ftype = ReadType(core, typeByRid, ref reader, declaringType, ImmutableArray<TypeParameterSymbol>.Empty);
                     if ((frow.Flags & (ushort)System.Reflection.FieldAttributes.RTSpecialName) != 0 && fname == "value__")
                     {
-                        if (declaringType is SourceNamedTypeSymbol { TypeKind: TypeKind.Enum } enumType)
+                        if (declaringType is SourceNamedTypeSymbol enumType && enumType.TypeKind == TypeKind.Enum)
                             enumType.SetEnumUnderlyingType(ftype);
                         continue;
                     }
 
                     bool isStatic = (frow.Flags & 0x0010) != 0; // FieldAttributes.Static
                     bool isConst = (frow.Flags & 0x0040) != 0; // FieldAttributes.Literal
+                    bool isReadOnly = (frow.Flags & (ushort)System.Reflection.FieldAttributes.InitOnly) != 0;
                     Optional<object> cval = default;
                     if (isConst)
                     {
@@ -1901,6 +1899,7 @@ namespace Cnidaria.Cs
                         ftype,
                         isStatic,
                         isConst,
+                        isReadOnly,
                         declaredAccessibility: DecodeFieldAccessibility(frow.Flags),
                         cval);
 
@@ -2429,7 +2428,7 @@ namespace Cnidaria.Cs
         {
             int tag = (int)(encoded & 0x3u);
             int rid = checked((int)(encoded >> 2));
-            if (tag == 0 && (uint)rid < (uint)typeByRid.Length && typeByRid[rid] is { } type)
+            if (tag == 0 && (uint)rid < (uint)typeByRid.Length && typeByRid[rid] is NamedTypeSymbol type)
                 return (GetNamespaceName(type.ContainingSymbol), type.Name);
 
             if (tag == 1 && rid > 0 && rid <= _md.GetRowCount(MetadataTableKind.TypeRef))
@@ -2571,7 +2570,7 @@ namespace Cnidaria.Cs
             // TypeDef
             if (tag == 0)
             {
-                if ((uint)rid < (uint)typeByRid.Length && typeByRid[rid] is { } td)
+                if ((uint)rid < (uint)typeByRid.Length && typeByRid[rid] is NamedTypeSymbol td)
                     return td;
 
                 return new ErrorTypeSymbol($"typedef:{rid}", containing: null, locations: ImmutableArray<Location>.Empty);

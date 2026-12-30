@@ -129,6 +129,8 @@ namespace Cnidaria.Cs
         private readonly List<SyntaxDiagnostic> _diagnostics = new();
         private readonly ParseContextStack _ctx = new();
         private int _fieldExpressionCount;
+        // Holds an object twice when speculation parsed it before
+        private readonly List<AnonymousObjectCreationExpressionSyntax> _anonymousObjects = new();
         public IReadOnlyList<SyntaxDiagnostic> Diagnostics => _diagnostics;
         public IReadOnlyList<SyntaxDiagnostic> LexerDiagnostics => _tokens.LexerDiagnostics;
 
@@ -253,6 +255,11 @@ namespace Cnidaria.Cs
             _diagnostics.Add(new SyntaxDiagnostic(t.Span.Start, message));
             _tokens.EatToken();
         }
+        private void ReportTrailingComma(SyntaxKind closeKind, string expected)
+        {
+            if (_tokens.CurrentKind == closeKind)
+                _diagnostics.Add(new SyntaxDiagnostic(_tokens.Current.Span.Start, $"Expected {expected} after ','."));
+        }
         private bool TryEatToken(SyntaxKind kind, out SyntaxToken token)
         {
             if (_tokens.Current.Kind == kind)
@@ -266,8 +273,7 @@ namespace Cnidaria.Cs
         }
         private SyntaxToken EatOptionalToken(SyntaxKind kind)
             => TryEatToken(kind, out var t) ? t : default;
-        private SyntaxToken EatOptionalContextualKeyword(SyntaxKind contextualKind)
-            => TryEatContextualKeyword(contextualKind, out var t) ? t : default;
+
         private bool TryEatContextualKeyword(SyntaxKind contextualKind, out SyntaxToken token)
         {
             if (IsCurrentContextual(contextualKind))
@@ -415,6 +421,7 @@ namespace Cnidaria.Cs
                 eof)
             {
                 PragmaWarnings = _tokens.PragmaWarnings.ToImmutableArray(),
+                AnonymousObjects = _anonymousObjects.ToImmutableArray(),
             };
         }
         private MemberDeclarationSyntax ParseCompilationUnitMember(
@@ -665,8 +672,7 @@ namespace Cnidaria.Cs
                 if (_tokens.CurrentKind == SyntaxKind.CommaToken)
                 {
                     list.Add(new SyntaxNodeOrToken(_tokens.EatToken()));
-                    if (_tokens.CurrentKind == closeKind)
-                        break;
+                    ReportTrailingComma(closeKind, "argument");
                     continue;
                 }
 
@@ -2123,6 +2129,7 @@ namespace Cnidaria.Cs
                 if (_tokens.CurrentKind == SyntaxKind.CommaToken)
                 {
                     list.Add(new SyntaxNodeOrToken(_tokens.EatToken()));
+                    ReportTrailingComma(closeKind, "parameter");
                     continue;
                 }
 
@@ -2405,6 +2412,7 @@ namespace Cnidaria.Cs
                 if (_tokens.CurrentKind == SyntaxKind.CommaToken)
                 {
                     list.Add(new SyntaxNodeOrToken(_tokens.EatToken()));
+                    ReportTrailingComma(closeKind, "parameter");
                     continue;
                 }
 
@@ -2878,6 +2886,7 @@ namespace Cnidaria.Cs
                 if (_tokens.CurrentKind == SyntaxKind.CommaToken)
                 {
                     list.Add(new SyntaxNodeOrToken(_tokens.EatToken()));
+                    ReportTrailingComma(closeKind, "expression");
                     continue;
                 }
 
@@ -3609,6 +3618,13 @@ namespace Cnidaria.Cs
                 if (_tokens.CurrentKind == SyntaxKind.CommaToken)
                 {
                     list.Add(new SyntaxNodeOrToken(_tokens.EatToken()));
+                    if (_tokens.CurrentKind is SyntaxKind.GreaterThanToken or
+                        SyntaxKind.GreaterThanGreaterThanToken or
+                        SyntaxKind.GreaterThanGreaterThanGreaterThanToken)
+                    {
+                        ReportTrailingComma(_tokens.CurrentKind, "type");
+                    }
+
                     continue;
                 }
 
@@ -3678,6 +3694,7 @@ namespace Cnidaria.Cs
                 if (_tokens.CurrentKind == SyntaxKind.CommaToken)
                 {
                     list.Add(new SyntaxNodeOrToken(_tokens.EatToken()));
+                    ReportTrailingComma(SyntaxKind.CloseBracketToken, "calling convention");
                     continue;
                 }
 
@@ -4973,7 +4990,10 @@ namespace Cnidaria.Cs
 
                 default:
                     if (IsExpressionTerminator(t.Kind) || t.Kind == SyntaxKind.EndOfFileToken)
+                    {
+                        _diagnostics.Add(new SyntaxDiagnostic(t.Span.Start, $"Expected an expression, found '{t.Kind}'."));
                         return CreateMissingIdentifierName(t.Span.Start);
+                    }
 
                     EatAsSkippedToken($"Unexpected token in expression: '{t.Kind}'.");
                     return CreateMissingIdentifierName(t.Span.Start);
@@ -5108,7 +5128,7 @@ namespace Cnidaria.Cs
                 return ParseImplicitArrayCreationExpression(newKeyword);
 
             // Target-typed object creation
-            if (_tokens.CurrentKind == SyntaxKind.OpenParenToken)
+            if (_tokens.CurrentKind == SyntaxKind.OpenParenToken && !Probe(ScanNewTupleType, ParseContext.Type))
                 return ParseImplicitObjectCreationExpression(newKeyword);
 
             // Anonymous object creation
@@ -5123,6 +5143,9 @@ namespace Cnidaria.Cs
 
             return ParseObjectCreationExpressionAfterNew(newKeyword, type);
         }
+        // `new (a, b)[` starts an array of tuples even where (a, b) could be arguments
+        private bool ScanNewTupleType()
+            => ScanTupleTypeCore() && _tokens.CurrentKind is SyntaxKind.OpenBracketToken or SyntaxKind.QuestionToken or SyntaxKind.OpenParenToken;
         private AnonymousObjectCreationExpressionSyntax ParseAnonymousObjectCreationExpression(SyntaxToken newKeyword)
         {
             var openBraceToken = MatchToken(SyntaxKind.OpenBraceToken);
@@ -5142,11 +5165,13 @@ namespace Cnidaria.Cs
             }
 
             var closeBraceToken = MatchToken(SyntaxKind.CloseBraceToken);
-            return new AnonymousObjectCreationExpressionSyntax(
+            var creation = new AnonymousObjectCreationExpressionSyntax(
                 newKeyword,
                 openBraceToken,
                 new SeparatedSyntaxList<AnonymousObjectMemberDeclaratorSyntax>(initializers.ToArray()),
                 closeBraceToken);
+            _anonymousObjects.Add(creation);
+            return creation;
         }
 
         private AnonymousObjectMemberDeclaratorSyntax ParseAnonymousObjectMemberDeclarator()
@@ -5666,6 +5691,7 @@ namespace Cnidaria.Cs
                 if (_tokens.CurrentKind == SyntaxKind.CommaToken)
                 {
                     list.Add(new SyntaxNodeOrToken(_tokens.EatToken()));
+                    ReportTrailingComma(closeKind, "argument");
                     continue;
                 }
                 if (_tokens.CurrentKind != closeKind &&
@@ -5707,7 +5733,7 @@ namespace Cnidaria.Cs
 
             ExpressionSyntax expr;
 
-            if (refKindKeyword is { Kind: SyntaxKind.OutKeyword } && IsOutDeclarationExpressionStart())
+            if (refKindKeyword?.Kind == SyntaxKind.OutKeyword && IsOutDeclarationExpressionStart())
             {
                 expr = ParseDeclarationExpression();
             }

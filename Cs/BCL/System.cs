@@ -2535,6 +2535,7 @@ namespace System
         TrimEntries = 2
     }
     public sealed class String
+        : IComparable, IComparable<string?>, IEquatable<string?>
     {
         private readonly int _stringLength;  // do not rename
         private char _firstChar;  // do not rename
@@ -2913,6 +2914,91 @@ namespace System
                 ref strB.GetRawStringDataAsUInt8(),
                 ((uint)strA.Length) * sizeof(char));
         }
+
+        // Compares this String to another String (cast as object), returning an integer that
+        // indicates the relationship. This method returns a value less than 0 if this is less than value, 0
+        // if this is equal to value, or a value greater than 0 if this is greater than value.
+        //
+        public int CompareTo(object? value)
+        {
+            if (value is null)
+            {
+                return 1;
+            }
+            if (value is not string other)
+            {
+                throw new ArgumentException(SR.Arg_MustBeString);
+            }
+            return CompareTo(other);
+        }
+        // Determines the sorting relation of StrB to the current instance.
+        //
+        public int CompareTo(string? strB)
+        {
+            return Compare(this, strB, StringComparison.CurrentCulture);
+        }
+        // Provides a culture-correct string comparison. StrA is compared to StrB
+        // to determine whether it is lexicographically less, equal, or greater, and then returns
+        // either a negative integer, 0, or a positive integer; respectively.
+        //
+        public static int Compare(string? strA, string? strB)
+        {
+            return Compare(strA, strB, StringComparison.CurrentCulture);
+        }
+
+        // Provides a culture-correct string comparison. strA is compared to strB
+        // to determine whether it is lexicographically less, equal, or greater, and then a
+        // negative integer, 0, or a positive integer is returned; respectively.
+        // The case-sensitive option is set by ignoreCase
+        //
+        public static int Compare(string? strA, string? strB, bool ignoreCase)
+        {
+            StringComparison comparisonType = ignoreCase ? StringComparison.CurrentCultureIgnoreCase : StringComparison.CurrentCulture;
+            return Compare(strA, strB, comparisonType);
+        }
+
+        // Provides a more flexible function for string comparison. See StringComparison
+        // for meaning of different comparisonType.
+        public static int Compare(string? strA, string? strB, StringComparison comparisonType)
+        {
+            if (ReferenceEquals(strA, strB))
+            {
+                CheckStringComparison(comparisonType);
+                return 0;
+            }
+
+            // They can't both be null at this point.
+            if (strA == null)
+            {
+                CheckStringComparison(comparisonType);
+                return -1;
+            }
+            if (strB == null)
+            {
+                CheckStringComparison(comparisonType);
+                return 1;
+            }
+
+            switch (comparisonType)
+            {
+                case StringComparison.CurrentCulture:
+                case StringComparison.CurrentCultureIgnoreCase:
+                    return CultureInfo.CurrentCulture.CompareInfo.Compare(strA, strB, GetCaseCompareOfComparisonCulture(comparisonType));
+
+                case StringComparison.InvariantCulture:
+                case StringComparison.InvariantCultureIgnoreCase:
+                    return CompareInfo.Invariant.Compare(strA, strB, GetCaseCompareOfComparisonCulture(comparisonType));
+
+                case StringComparison.Ordinal:
+                    return CompareOrdinalHelper(strA, strB);
+
+                case StringComparison.OrdinalIgnoreCase:
+                    return Ordinal.CompareStringIgnoreCase(ref strA.GetRawStringData(), strA.Length, ref strB.GetRawStringData(), strB.Length);
+
+                default:
+                    throw new ArgumentException(SR.NotSupported_StringComparison, nameof(comparisonType));
+            }
+        }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int CompareOrdinalHelper(string strA, int indexA, int countA, string strB, int indexB, int countB)
         {
@@ -2920,12 +3006,53 @@ namespace System
                 ref Unsafe.Add(ref strA.GetRawStringData(), (nint)(uint)indexA /* force zero-extension */), countA,
                 ref Unsafe.Add(ref strB.GetRawStringData(), (nint)(uint)indexB /* force zero-extension */), countB);
         }
+        private static int CompareOrdinalHelper(string strA, string strB)
+        {
+            if (strA._firstChar != strB._firstChar) goto DiffOffset0;
+
+            // The reason we check if the second char is different is because
+            // if the first two chars the same we can increment by 4 bytes,
+            // leaving us word-aligned on both 32-bit (12 bytes into the string)
+            // and 64-bit (16 bytes) platforms.
+
+            // For empty strings, the second char will be null due to padding.
+            // The start of the string is the type pointer + string length, which
+            // takes up 8 bytes on 32-bit, 12 on x64. For empty strings the null
+            // terminator immediately follows, leaving us with an object
+            // 10/14 bytes in size. Since everything needs to be a multiple
+            // of 4/8, this will get padded and zeroed out.
+
+            // For one-char strings the second char will be the null terminator.
+            if (Unsafe.Add(ref strA._firstChar, 1) != Unsafe.Add(ref strB._firstChar, 1)) goto DiffOffset1;
+
+            if (Math.Min(strA.Length, strB.Length) <= 2) goto NotLongerThan2;
+
+            // Since we know that the first two chars are the same,
+            // we can increment by 2 here and skip 4 bytes.
+            // This leaves us 8-byte aligned, which results
+            // on better perf for 64-bit platforms and SIMD.
+
+            return SpanHelpers.SequenceCompareTo(
+                ref Unsafe.Add(ref strA._firstChar, 2), strA.Length - 2,
+                ref Unsafe.Add(ref strB._firstChar, 2), strB.Length - 2);
+
+        NotLongerThan2:
+            // The first two chars are the same, and the shorter string is not longer
+            // than two chars, then the two strings can only differ by length.
+            return strA.Length - strB.Length;
+
+        DiffOffset0:
+            return strA._firstChar - strB._firstChar;
+
+        DiffOffset1:
+            return Unsafe.Add(ref strA._firstChar, 1) - Unsafe.Add(ref strB._firstChar, 1);
+        }
         internal static void CheckStringComparison(StringComparison comparisonType)
         {
             // Single comparison to check if comparisonType is within [CurrentCulture .. OrdinalIgnoreCase]
             if ((uint)comparisonType > (uint)StringComparison.OrdinalIgnoreCase)
             {
-                throw new ArgumentException();
+                ThrowHelper.ThrowArgumentException(ExceptionResource.NotSupported_StringComparison, ExceptionArgument.comparisonType);
             }
         }
         internal static System.Globalization.CompareOptions GetCaseCompareOfComparisonCulture(StringComparison comparisonType)
@@ -4271,90 +4398,6 @@ namespace System
             return System.Globalization.TextInfo.Invariant.ToUpper(this);
         }
 
-
-
-        private static unsafe int CompareOrdinalHelper(string strA, string strB)
-        {
-            int length = Math.Min(strA.Length, strB.Length);
-
-            fixed (char* ap = &strA._firstChar) fixed (char* bp = &strB._firstChar)
-            {
-                char* a = ap;
-                char* b = bp;
-
-                if (*(a + 1) != *(b + 1)) goto DiffOffset1;
-
-                length -= 2; a += 2; b += 2;
-
-                // unroll the loop
-#if TARGET_64BIT
-                while (length >= 12)
-                {
-                    if (*(long*)a != *(long*)b) goto DiffOffset0;
-                    if (*(long*)(a + 4) != *(long*)(b + 4)) goto DiffOffset4;
-                    if (*(long*)(a + 8) != *(long*)(b + 8)) goto DiffOffset8;
-                    length -= 12; a += 12; b += 12;
-                }
-#else // TARGET_64BIT
-                while (length >= 10)
-                {
-                    if (*(int*)a != *(int*)b) goto DiffOffset0;
-                    if (*(int*)(a + 2) != *(int*)(b + 2)) goto DiffOffset2;
-                    if (*(int*)(a + 4) != *(int*)(b + 4)) goto DiffOffset4;
-                    if (*(int*)(a + 6) != *(int*)(b + 6)) goto DiffOffset6;
-                    if (*(int*)(a + 8) != *(int*)(b + 8)) goto DiffOffset8;
-                    length -= 10; a += 10; b += 10;
-                }
-#endif // TARGET_64BIT
-
-                // Fallback loop:
-                // go back to slower code path and do comparison on 4 bytes at a time.
-                // This depends on the fact that the String objects are
-                // always zero terminated and that the terminating zero is not included
-                // in the length. For odd string sizes, the last compare will include
-                // the zero terminator.
-                while (length > 0)
-                {
-                    if (*(int*)a != *(int*)b) goto DiffNextInt;
-                    length -= 2;
-                    a += 2;
-                    b += 2;
-                }
-
-                // At this point, we have compared all the characters in at least one string.
-                // The longer string will be larger.
-                return strA.Length - strB.Length;
-
-#if TARGET_64BIT
-            DiffOffset8: a += 4; b += 4;
-            DiffOffset4: a += 4; b += 4;
-#else // TARGET_64BIT
-                // Use jumps instead of falling through, since
-                // otherwise going to DiffOffset8 will involve
-                // 8 add instructions before getting to DiffNextInt
-            DiffOffset8: a += 8; b += 8; goto DiffOffset0;
-            DiffOffset6: a += 6; b += 6; goto DiffOffset0;
-            DiffOffset4: a += 2; b += 2;
-            DiffOffset2: a += 2; b += 2;
-#endif // TARGET_64BIT
-
-            DiffOffset0:
-                // If we reached here, we already see a difference in the unrolled loop above
-#if TARGET_64BIT
-                if (*(int*)a == *(int*)b)
-                {
-                    a += 2; b += 2;
-                }
-#endif // TARGET_64BIT
-
-            DiffNextInt:
-                if (*a != *b) return *a - *b;
-
-            DiffOffset1:
-                return *(a + 1) - *(b + 1);
-            }
-        }
-
         public static int CompareOrdinal(string? strA, string? strB)
         {
             if (object.ReferenceEquals(strA, strB))
@@ -4424,17 +4467,95 @@ namespace System
         }
     }
 
-    public struct Boolean
+    /// <summary>
+    /// Represents a boolean (<see langword="true"/> or <see langword="false"/>) value.
+    /// </summary>
+    public readonly struct Boolean
+        : IComparable, 
+          IComparable<bool>, 
+          IEquatable<bool>
     {
         private readonly bool m_value;
         internal const int True = 1;
         internal const int False = 0;
         internal const string TrueLiteral = "True";
         internal const string FalseLiteral = "False";
+        // Converts the boolean value of this instance to a String.
         public override string ToString()
         {
-            return m_value ? TrueLiteral : FalseLiteral;
+            if (!m_value)
+            {
+                return FalseLiteral;
+            }
+            return TrueLiteral;
         }
+        public string ToString(IFormatProvider? provider)
+        {
+            return ToString();
+        }
+        // Provides a hash code for this instance.
+        public override int GetHashCode()
+        {
+            return (m_value) ? True : False;
+        }
+        // Determines whether two Boolean objects are equal.
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            // If it's not a boolean, we're definitely not equal
+            if (!(obj is bool))
+            {
+                return false;
+            }
+
+            return m_value == ((bool)obj).m_value;
+        }
+        public bool Equals(bool obj)
+        {
+            return m_value == obj;
+        }
+
+        // Compares this object to another object, returning an integer that
+        // indicates the relationship. For booleans, false sorts before true.
+        // null is considered to be less than any instance.
+        // If object is not of type boolean, this method throws an ArgumentException.
+        //
+        // Returns a value less than zero if this  object
+        //
+        public int CompareTo(object? obj)
+        {
+            if (obj == null)
+            {
+                return 1;
+            }
+            if (!(obj is bool))
+            {
+                throw new ArgumentException(SR.Arg_MustBeBoolean);
+            }
+
+            if (m_value == ((bool)obj).m_value)
+            {
+                return 0;
+            }
+            else if (!m_value)
+            {
+                return -1;
+            }
+            return 1;
+        }
+
+        public int CompareTo(bool value)
+        {
+            if (m_value == value)
+            {
+                return 0;
+            }
+            else if (!m_value)
+            {
+                return -1;
+            }
+            return 1;
+        }
+
     }
     /// <summary>
     /// Used instead of bool? for thread-safe state because <see cref="Nullable{Boolean}"/> is not guaranteed to be read or written atomically.
@@ -11160,7 +11281,8 @@ namespace System
         }
     }
 
-    public struct ValueTuple : ITuple
+    public struct ValueTuple
+        : IEquatable<ValueTuple>, IValueTupleInternal, ITuple
     {
         public override bool Equals([NotNullWhen(true)] object? obj)
         {
@@ -11178,14 +11300,41 @@ namespace System
         {
             return 0;
         }
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return 0;
+        }
         public override string ToString()
         {
             return "()";
         }
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return ")";
+        }
         int ITuple.Length => 0;
         object? ITuple.this[int index] => throw new IndexOutOfRangeException();
+        public static ValueTuple Create() =>
+            default;
+        public static ValueTuple<T1> Create<T1>(T1 item1) =>
+            new ValueTuple<T1>(item1);
+        public static ValueTuple<T1, T2> Create<T1, T2>(T1 item1, T2 item2) =>
+            new ValueTuple<T1, T2>(item1, item2);
+        public static ValueTuple<T1, T2, T3> Create<T1, T2, T3>(T1 item1, T2 item2, T3 item3) =>
+            new ValueTuple<T1, T2, T3>(item1, item2, item3);
+        public static ValueTuple<T1, T2, T3, T4> Create<T1, T2, T3, T4>(T1 item1, T2 item2, T3 item3, T4 item4) =>
+            new ValueTuple<T1, T2, T3, T4>(item1, item2, item3, item4);
+        public static ValueTuple<T1, T2, T3, T4, T5> Create<T1, T2, T3, T4, T5>(T1 item1, T2 item2, T3 item3, T4 item4, T5 item5) =>
+            new ValueTuple<T1, T2, T3, T4, T5>(item1, item2, item3, item4, item5);
+        public static ValueTuple<T1, T2, T3, T4, T5, T6> Create<T1, T2, T3, T4, T5, T6>(T1 item1, T2 item2, T3 item3, T4 item4, T5 item5, T6 item6) =>
+            new ValueTuple<T1, T2, T3, T4, T5, T6>(item1, item2, item3, item4, item5, item6);
+        public static ValueTuple<T1, T2, T3, T4, T5, T6, T7> Create<T1, T2, T3, T4, T5, T6, T7>(T1 item1, T2 item2, T3 item3, T4 item4, T5 item5, T6 item6, T7 item7) =>
+            new ValueTuple<T1, T2, T3, T4, T5, T6, T7>(item1, item2, item3, item4, item5, item6, item7);
+        public static ValueTuple<T1, T2, T3, T4, T5, T6, T7, ValueTuple<T8>> Create<T1, T2, T3, T4, T5, T6, T7, T8>(T1 item1, T2 item2, T3 item3, T4 item4, T5 item5, T6 item6, T7 item7, T8 item8) =>
+            new ValueTuple<T1, T2, T3, T4, T5, T6, T7, ValueTuple<T8>>(item1, item2, item3, item4, item5, item6, item7, Create(item8));
     }
-    public struct ValueTuple<T1> : ITuple
+    public struct ValueTuple<T1> :
+        IEquatable<ValueTuple<T1>>, IValueTupleInternal, ITuple
     {
         public T1 Item1;
 
@@ -11206,16 +11355,58 @@ namespace System
             }
         }
 
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            return obj is ValueTuple<T1> tuple && Equals(tuple);
+        }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1}"/>
+        /// instance is equal to a specified <see cref="ValueTuple{T1}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its field
+        /// is equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1);
+        }
+
         public override int GetHashCode()
         {
             return Item1?.GetHashCode() ?? 0;
+        }
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return comparer.GetHashCode(Item1!);
         }
         public override string ToString()
         {
             return "(" + Item1?.ToString() + ")";
         }
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return Item1?.ToString() + ")";
+        }
     }
-    public struct ValueTuple<T1, T2> : ITuple
+    public struct ValueTuple<T1, T2> 
+        : IEquatable<ValueTuple<T1, T2>>, IValueTupleInternal, ITuple
     {
         public T1 Item1;
         public T2 Item2;
@@ -11234,17 +11425,67 @@ namespace System
                 _ => throw new IndexOutOfRangeException(),
             };
 
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        ///
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1, T2}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            return obj is ValueTuple<T1, T2> tuple && Equals(tuple);
+        }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2}"/> instance is equal to a specified <see cref="ValueTuple{T1, T2}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its fields
+        /// are equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1, T2> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1)
+                && EqualityComparer<T2>.Default.Equals(Item2, other.Item2);
+        }
+
         public override int GetHashCode()
         {
             return HashCode.Combine(Item1?.GetHashCode() ?? 0,
                                     Item2?.GetHashCode() ?? 0);
         }
+        private int GetHashCodeCore(IEqualityComparer comparer)
+        {
+            return HashCode.Combine(comparer.GetHashCode(Item1!),
+                                    comparer.GetHashCode(Item2!));
+        }
+
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return GetHashCodeCore(comparer);
+        }
+
         public override string ToString()
         {
             return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ")";
         }
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return Item1?.ToString() + ", " + Item2?.ToString() + ")";
+        }
     }
-    public struct ValueTuple<T1, T2, T3> : ITuple
+    public struct ValueTuple<T1, T2, T3> 
+        : IEquatable<ValueTuple<T1, T2, T3>>, IValueTupleInternal, ITuple
     {
         public T1 Item1;
         public T2 Item2;
@@ -11266,18 +11507,71 @@ namespace System
                 _ => throw new IndexOutOfRangeException(),
             };
 
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1, T2, T3}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            return obj is ValueTuple<T1, T2, T3> tuple && Equals(tuple);
+        }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3}"/>
+        /// instance is equal to a specified <see cref="ValueTuple{T1, T2, T3}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its fields
+        /// are equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1, T2, T3> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1)
+                && EqualityComparer<T2>.Default.Equals(Item2, other.Item2)
+                && EqualityComparer<T3>.Default.Equals(Item3, other.Item3);
+        }
+
         public override int GetHashCode()
         {
             return HashCode.Combine(Item1?.GetHashCode() ?? 0,
                                     Item2?.GetHashCode() ?? 0,
                                     Item3?.GetHashCode() ?? 0);
         }
+        private int GetHashCodeCore(IEqualityComparer comparer)
+        {
+            return HashCode.Combine(comparer.GetHashCode(Item1!),
+                                    comparer.GetHashCode(Item2!),
+                                    comparer.GetHashCode(Item3!));
+        }
+
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return GetHashCodeCore(comparer);
+        }
+
         public override string ToString()
         {
             return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ")";
         }
+
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ")";
+        }
     }
-    public struct ValueTuple<T1, T2, T3, T4> : ITuple
+    public struct ValueTuple<T1, T2, T3, T4>
+        : IEquatable<ValueTuple<T1, T2, T3, T4>>, IValueTupleInternal, ITuple
     {
         public T1 Item1;
         public T2 Item2;
@@ -11302,6 +11596,43 @@ namespace System
                 _ => throw new IndexOutOfRangeException(),
             };
 
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1, T2, T3, T4}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            return obj is ValueTuple<T1, T2, T3, T4> tuple && Equals(tuple);
+        }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4}"/>
+        /// instance is equal to a specified <see cref="ValueTuple{T1, T2, T3, T4}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its fields
+        /// are equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1, T2, T3, T4> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1)
+                && EqualityComparer<T2>.Default.Equals(Item2, other.Item2)
+                && EqualityComparer<T3>.Default.Equals(Item3, other.Item3)
+                && EqualityComparer<T4>.Default.Equals(Item4, other.Item4);
+        }
+
         public override int GetHashCode()
         {
             return HashCode.Combine(Item1?.GetHashCode() ?? 0,
@@ -11309,12 +11640,40 @@ namespace System
                                     Item3?.GetHashCode() ?? 0,
                                     Item4?.GetHashCode() ?? 0);
         }
+
+        private int GetHashCodeCore(IEqualityComparer comparer)
+        {
+            return HashCode.Combine(comparer.GetHashCode(Item1!),
+                                    comparer.GetHashCode(Item2!),
+                                    comparer.GetHashCode(Item3!),
+                                    comparer.GetHashCode(Item4!));
+        }
+
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return GetHashCodeCore(comparer);
+        }
+
+        /// <summary>
+        /// Returns a string that represents the value of this <see cref="ValueTuple{T1, T2, T3, T4}"/> instance.
+        /// </summary>
+        /// <returns>The string representation of this <see cref="ValueTuple{T1, T2, T3, T4}"/> instance.</returns>
+        /// <remarks>
+        /// The string returned by this method takes the form <c>(Item1, Item2, Item3, Item4)</c>.
+        /// If any field value is <see langword="null"/>, it is represented as <see cref="string.Empty"/>.
+        /// </remarks>
         public override string ToString()
         {
             return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + ")";
         }
+
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + ")";
+        }
     }
-    public struct ValueTuple<T1, T2, T3, T4, T5> : ITuple
+    public struct ValueTuple<T1, T2, T3, T4, T5>
+        : IEquatable<ValueTuple<T1, T2, T3, T4, T5>>, IValueTupleInternal, ITuple
     {
         public T1 Item1;
         public T2 Item2;
@@ -11342,21 +11701,77 @@ namespace System
                 _ => throw new IndexOutOfRangeException(),
             };
 
-        public override int GetHashCode()
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1, T2, T3, T4, T5}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
         {
-            return HashCode.Combine(Item1?.GetHashCode() ?? 0,
-                                    Item2?.GetHashCode() ?? 0,
-                                    Item3?.GetHashCode() ?? 0,
-                                    Item4?.GetHashCode() ?? 0,
-                                    Item5?.GetHashCode() ?? 0);
+            return obj is ValueTuple<T1, T2, T3, T4, T5> tuple && Equals(tuple);
         }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5}"/>
+        /// instance is equal to a specified <see cref="ValueTuple{T1, T2, T3, T4, T5}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its fields
+        /// are equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1, T2, T3, T4, T5> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1)
+                && EqualityComparer<T2>.Default.Equals(Item2, other.Item2)
+                && EqualityComparer<T3>.Default.Equals(Item3, other.Item3)
+                && EqualityComparer<T4>.Default.Equals(Item4, other.Item4)
+                && EqualityComparer<T5>.Default.Equals(Item5, other.Item5);
+        }
+
+        private int GetHashCodeCore(IEqualityComparer comparer)
+        {
+            return HashCode.Combine(comparer.GetHashCode(Item1!),
+                                    comparer.GetHashCode(Item2!),
+                                    comparer.GetHashCode(Item3!),
+                                    comparer.GetHashCode(Item4!),
+                                    comparer.GetHashCode(Item5!));
+        }
+
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return GetHashCodeCore(comparer);
+        }
+
+        /// <summary>
+        /// Returns a string that represents the value of this <see cref="ValueTuple{T1, T2, T3, T4, T5}"/> instance.
+        /// </summary>
+        /// <returns>The string representation of this <see cref="ValueTuple{T1, T2, T3, T4, T5}"/> instance.</returns>
+        /// <remarks>
+        /// The string returned by this method takes the form <c>(Item1, Item2, Item3, Item4, Item5)</c>.
+        /// If any field value is <see langword="null"/>, it is represented as <see cref="string.Empty"/>.
+        /// </remarks>
         public override string ToString()
         {
-            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() +
-                ", " + Item4?.ToString() + ", " + Item5?.ToString() + ")";
+            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + ", " + Item5?.ToString() + ")";
+        }
+
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + ", " + Item5?.ToString() + ")";
         }
     }
-    public struct ValueTuple<T1, T2, T3, T4, T5, T6> : ITuple
+    public struct ValueTuple<T1, T2, T3, T4, T5, T6>
+        : IEquatable<ValueTuple<T1, T2, T3, T4, T5, T6>>, IValueTupleInternal, ITuple
     {
         public T1 Item1;
         public T2 Item2;
@@ -11387,6 +11802,44 @@ namespace System
                 _ => throw new IndexOutOfRangeException(),
             };
 
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5, T6}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1, T2, T3, T4, T5, T6}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            return obj is ValueTuple<T1, T2, T3, T4, T5, T6> tuple && Equals(tuple);
+        }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5, T6}"/>
+        /// instance is equal to a specified <see cref="ValueTuple{T1, T2, T3, T4, T5, T6}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its fields
+        /// are equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1, T2, T3, T4, T5, T6> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1)
+                && EqualityComparer<T2>.Default.Equals(Item2, other.Item2)
+                && EqualityComparer<T3>.Default.Equals(Item3, other.Item3)
+                && EqualityComparer<T4>.Default.Equals(Item4, other.Item4)
+                && EqualityComparer<T5>.Default.Equals(Item5, other.Item5)
+                && EqualityComparer<T6>.Default.Equals(Item6, other.Item6);
+        }
+
         public override int GetHashCode()
         {
             return HashCode.Combine(Item1?.GetHashCode() ?? 0,
@@ -11396,13 +11849,44 @@ namespace System
                                     Item5?.GetHashCode() ?? 0,
                                     Item6?.GetHashCode() ?? 0);
         }
+
+        private int GetHashCodeCore(IEqualityComparer comparer)
+        {
+            return HashCode.Combine(comparer.GetHashCode(Item1!),
+                                    comparer.GetHashCode(Item2!),
+                                    comparer.GetHashCode(Item3!),
+                                    comparer.GetHashCode(Item4!),
+                                    comparer.GetHashCode(Item5!),
+                                    comparer.GetHashCode(Item6!));
+        }
+
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return GetHashCodeCore(comparer);
+        }
+
+        /// <summary>
+        /// Returns a string that represents the value of this <see cref="ValueTuple{T1, T2, T3, T4, T5, T6}"/> instance.
+        /// </summary>
+        /// <returns>The string representation of this <see cref="ValueTuple{T1, T2, T3, T4, T5, T6}"/> instance.</returns>
+        /// <remarks>
+        /// The string returned by this method takes the form <c>(Item1, Item2, Item3, Item4, Item5, Item6)</c>.
+        /// If any field value is <see langword="null"/>, it is represented as <see cref="string.Empty"/>.
+        /// </remarks>
         public override string ToString()
         {
-            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() +
-                ", " + Item4?.ToString() + ", " + Item5?.ToString() + ", " + Item6?.ToString() + ")";
+            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + 
+                ", " + Item5?.ToString() + ", " + Item6?.ToString() + ")";
+        }
+
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + ", " + 
+                Item5?.ToString() + ", " + Item6?.ToString() + ")";
         }
     }
-    public struct ValueTuple<T1, T2, T3, T4, T5, T6, T7> : ITuple
+    public struct ValueTuple<T1, T2, T3, T4, T5, T6, T7>
+        : IEquatable<ValueTuple<T1, T2, T3, T4, T5, T6, T7>>, IValueTupleInternal, ITuple
     {
         public T1 Item1;
         public T2 Item2;
@@ -11436,6 +11920,45 @@ namespace System
                 _ => throw new IndexOutOfRangeException(),
             };
 
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            return obj is ValueTuple<T1, T2, T3, T4, T5, T6, T7> tuple && Equals(tuple);
+        }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7}"/>
+        /// instance is equal to a specified <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its fields
+        /// are equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1, T2, T3, T4, T5, T6, T7> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1)
+                && EqualityComparer<T2>.Default.Equals(Item2, other.Item2)
+                && EqualityComparer<T3>.Default.Equals(Item3, other.Item3)
+                && EqualityComparer<T4>.Default.Equals(Item4, other.Item4)
+                && EqualityComparer<T5>.Default.Equals(Item5, other.Item5)
+                && EqualityComparer<T6>.Default.Equals(Item6, other.Item6)
+                && EqualityComparer<T7>.Default.Equals(Item7, other.Item7);
+        }
+
         public override int GetHashCode()
         {
             return HashCode.Combine(Item1?.GetHashCode() ?? 0,
@@ -11446,13 +11969,45 @@ namespace System
                                     Item6?.GetHashCode() ?? 0,
                                     Item7?.GetHashCode() ?? 0);
         }
+
+        private int GetHashCodeCore(IEqualityComparer comparer)
+        {
+            return HashCode.Combine(comparer.GetHashCode(Item1!),
+                                    comparer.GetHashCode(Item2!),
+                                    comparer.GetHashCode(Item3!),
+                                    comparer.GetHashCode(Item4!),
+                                    comparer.GetHashCode(Item5!),
+                                    comparer.GetHashCode(Item6!),
+                                    comparer.GetHashCode(Item7!));
+        }
+
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return GetHashCodeCore(comparer);
+        }
+
+        /// <summary>
+        /// Returns a string that represents the value of this <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7}"/> instance.
+        /// </summary>
+        /// <returns>The string representation of this <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7}"/> instance.</returns>
+        /// <remarks>
+        /// The string returned by this method takes the form <c>(Item1, Item2, Item3, Item4, Item5, Item6, Item7)</c>.
+        /// If any field value is <see langword="null"/>, it is represented as <see cref="string.Empty"/>.
+        /// </remarks>
         public override string ToString()
         {
-            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() +
-                ", " + Item4?.ToString() + ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ")";
+            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + 
+                ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ")";
+        }
+
+        string IValueTupleInternal.ToStringEnd()
+        {
+            return Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + 
+                ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ")";
         }
     }
-    public struct ValueTuple<T1, T2, T3, T4, T5, T6, T7, TRest> : ITuple
+    public struct ValueTuple<T1, T2, T3, T4, T5, T6, T7, TRest>
+        : IEquatable<ValueTuple<T1, T2, T3, T4, T5, T6, T7, TRest>>, IValueTupleInternal, ITuple
         where TRest : struct
     {
         public T1 Item1;
@@ -11466,6 +12021,11 @@ namespace System
 
         public ValueTuple(T1 item1, T2 item2, T3 item3, T4 item4, T5 item5, T6 item6, T7 item7, TRest rest)
         {
+            if (!(rest is IValueTupleInternal))
+            {
+                throw new ArgumentException(SR.ArgumentException_ValueTupleLastArgumentNotAValueTuple);
+            }
+
             Item1 = item1;
             Item2 = item2;
             Item3 = item3;
@@ -11475,36 +12035,264 @@ namespace System
             Item7 = item7;
             Rest = rest;
         }
-        int ITuple.Length => 8;
-        object? ITuple.this[int index] =>
-            index switch
-            {
-                0 => Item1,
-                1 => Item2,
-                2 => Item3,
-                3 => Item4,
-                4 => Item5,
-                5 => Item6,
-                6 => Item7,
-                7 => Rest,
-                _ => throw new IndexOutOfRangeException(),
-            };
-
-        public override int GetHashCode()
+        int ITuple.Length => Rest is IValueTupleInternal rest ? 7 + rest.Length : 8;
+        object? ITuple.this[int index]
         {
-            return HashCode.Combine(Item1?.GetHashCode() ?? 0,
-                                    Item2?.GetHashCode() ?? 0,
-                                    Item3?.GetHashCode() ?? 0,
-                                    Item4?.GetHashCode() ?? 0,
-                                    Item5?.GetHashCode() ?? 0,
-                                    Item6?.GetHashCode() ?? 0,
-                                    Item7?.GetHashCode() ?? 0);
+            get
+            {
+                switch (index)
+                {
+                    case 0:
+                        return Item1;
+                    case 1:
+                        return Item2;
+                    case 2:
+                        return Item3;
+                    case 3:
+                        return Item4;
+                    case 4:
+                        return Item5;
+                    case 5:
+                        return Item6;
+                    case 6:
+                        return Item7;
+                }
+
+                if (Rest is IValueTupleInternal rest)
+                {
+                    return rest[index - 7];
+                }
+
+                if (index == 7)
+                {
+                    return Rest;
+                }
+
+                throw new IndexOutOfRangeException();
+            }
         }
 
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7, TRest}"/> instance is equal to a specified object.
+        /// </summary>
+        /// <param name="obj">The object to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified object; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="obj"/> parameter is considered to be equal to the current instance under the following conditions:
+        /// <list type="bullet">
+        ///     <item><description>It is a <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7, TRest}"/> value type.</description></item>
+        ///     <item><description>Its components are of the same types as those of the current instance.</description></item>
+        ///     <item><description>Its components are equal to those of the current instance. Equality is determined by the default object equality comparer for each component.</description></item>
+        /// </list>
+        /// </remarks>
+        public override bool Equals([NotNullWhen(true)] object? obj)
+        {
+            return obj is ValueTuple<T1, T2, T3, T4, T5, T6, T7, TRest> tuple && Equals(tuple);
+        }
+
+        /// <summary>
+        /// Returns a value that indicates whether the current <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7, TRest}"/>
+        /// instance is equal to a specified <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7, TRest}"/>.
+        /// </summary>
+        /// <param name="other">The tuple to compare with this instance.</param>
+        /// <returns><see langword="true"/> if the current instance is equal to the specified tuple; otherwise, <see langword="false"/>.</returns>
+        /// <remarks>
+        /// The <paramref name="other"/> parameter is considered to be equal to the current instance if each of its fields
+        /// are equal to that of the current instance, using the default comparer for that field's type.
+        /// </remarks>
+        public bool Equals(ValueTuple<T1, T2, T3, T4, T5, T6, T7, TRest> other)
+        {
+            return EqualityComparer<T1>.Default.Equals(Item1, other.Item1)
+                && EqualityComparer<T2>.Default.Equals(Item2, other.Item2)
+                && EqualityComparer<T3>.Default.Equals(Item3, other.Item3)
+                && EqualityComparer<T4>.Default.Equals(Item4, other.Item4)
+                && EqualityComparer<T5>.Default.Equals(Item5, other.Item5)
+                && EqualityComparer<T6>.Default.Equals(Item6, other.Item6)
+                && EqualityComparer<T7>.Default.Equals(Item7, other.Item7)
+                && EqualityComparer<TRest>.Default.Equals(Rest, other.Rest);
+        }
+
+        /// <summary>
+        /// Returns the hash code for the current <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7, TRest}"/> instance.
+        /// </summary>
+        /// <returns>A 32-bit signed integer hash code.</returns>
+        public override int GetHashCode()
+        {
+            // We want to have a limited hash in this case. We'll use the first 7 elements of the tuple
+            if (Rest is not IValueTupleInternal rest)
+            {
+                return HashCode.Combine(Item1?.GetHashCode() ?? 0,
+                                        Item2?.GetHashCode() ?? 0,
+                                        Item3?.GetHashCode() ?? 0,
+                                        Item4?.GetHashCode() ?? 0,
+                                        Item5?.GetHashCode() ?? 0,
+                                        Item6?.GetHashCode() ?? 0,
+                                        Item7?.GetHashCode() ?? 0);
+            }
+
+            int size = rest.Length;
+            int restHashCode = Rest.GetHashCode();
+            if (size >= 8)
+            {
+                return restHashCode;
+            }
+
+            // In this case, the rest member has less than 8 elements so we need to combine some of our elements with the elements in rest
+            int k = 8 - size;
+            switch (k)
+            {
+                case 1:
+                    return HashCode.Combine(Item7?.GetHashCode() ?? 0,
+                                            restHashCode);
+                case 2:
+                    return HashCode.Combine(Item6?.GetHashCode() ?? 0,
+                                            Item7?.GetHashCode() ?? 0,
+                                            restHashCode);
+                case 3:
+                    return HashCode.Combine(Item5?.GetHashCode() ?? 0,
+                                            Item6?.GetHashCode() ?? 0,
+                                            Item7?.GetHashCode() ?? 0,
+                                            restHashCode);
+                case 4:
+                    return HashCode.Combine(Item4?.GetHashCode() ?? 0,
+                                            Item5?.GetHashCode() ?? 0,
+                                            Item6?.GetHashCode() ?? 0,
+                                            Item7?.GetHashCode() ?? 0,
+                                            restHashCode);
+                case 5:
+                    return HashCode.Combine(Item3?.GetHashCode() ?? 0,
+                                            Item4?.GetHashCode() ?? 0,
+                                            Item5?.GetHashCode() ?? 0,
+                                            Item6?.GetHashCode() ?? 0,
+                                            Item7?.GetHashCode() ?? 0,
+                                            restHashCode);
+                case 6:
+                    return HashCode.Combine(Item2?.GetHashCode() ?? 0,
+                                            Item3?.GetHashCode() ?? 0,
+                                            Item4?.GetHashCode() ?? 0,
+                                            Item5?.GetHashCode() ?? 0,
+                                            Item6?.GetHashCode() ?? 0,
+                                            Item7?.GetHashCode() ?? 0,
+                                            restHashCode);
+                case 7:
+                case 8:
+                    return HashCode.Combine(Item1?.GetHashCode() ?? 0,
+                                            Item2?.GetHashCode() ?? 0,
+                                            Item3?.GetHashCode() ?? 0,
+                                            Item4?.GetHashCode() ?? 0,
+                                            Item5?.GetHashCode() ?? 0,
+                                            Item6?.GetHashCode() ?? 0,
+                                            Item7?.GetHashCode() ?? 0,
+                                            restHashCode);
+            }
+
+            return -1;
+        }
+
+        private int GetHashCodeCore(IEqualityComparer comparer)
+        {
+            // We want to have a limited hash in this case. We'll use the first 7 elements of the tuple
+            if (Rest is not IValueTupleInternal rest)
+            {
+                return HashCode.Combine(comparer.GetHashCode(Item1!), comparer.GetHashCode(Item2!), comparer.GetHashCode(Item3!),
+                                        comparer.GetHashCode(Item4!), comparer.GetHashCode(Item5!), comparer.GetHashCode(Item6!),
+                                        comparer.GetHashCode(Item7!));
+            }
+
+            int size = rest.Length;
+            int restHashCode = rest.GetHashCode(comparer);
+            if (size >= 8)
+            {
+                return restHashCode;
+            }
+
+            // In this case, the rest member has less than 8 elements so we need to combine some our elements with the elements in rest
+            int k = 8 - size;
+            switch (k)
+            {
+                case 1:
+                    return HashCode.Combine(comparer.GetHashCode(Item7!),
+                                            restHashCode);
+                case 2:
+                    return HashCode.Combine(comparer.GetHashCode(Item6!),
+                                            comparer.GetHashCode(Item7!),
+                                            restHashCode);
+                case 3:
+                    return HashCode.Combine(comparer.GetHashCode(Item5!),
+                                            comparer.GetHashCode(Item6!),
+                                            comparer.GetHashCode(Item7!),
+                                            restHashCode);
+                case 4:
+                    return HashCode.Combine(comparer.GetHashCode(Item4!),
+                                            comparer.GetHashCode(Item5!),
+                                            comparer.GetHashCode(Item6!),
+                                            comparer.GetHashCode(Item7!),
+                                            restHashCode);
+                case 5:
+                    return HashCode.Combine(comparer.GetHashCode(Item3!),
+                                            comparer.GetHashCode(Item4!),
+                                            comparer.GetHashCode(Item5!),
+                                            comparer.GetHashCode(Item6!),
+                                            comparer.GetHashCode(Item7!),
+                                            restHashCode);
+                case 6:
+                    return HashCode.Combine(comparer.GetHashCode(Item2!),
+                                            comparer.GetHashCode(Item3!),
+                                            comparer.GetHashCode(Item4!),
+                                            comparer.GetHashCode(Item5!),
+                                            comparer.GetHashCode(Item6!),
+                                            comparer.GetHashCode(Item7!),
+                                            restHashCode);
+                case 7:
+                case 8:
+                    return HashCode.Combine(comparer.GetHashCode(Item1!),
+                                            comparer.GetHashCode(Item2!),
+                                            comparer.GetHashCode(Item3!),
+                                            comparer.GetHashCode(Item4!),
+                                            comparer.GetHashCode(Item5!),
+                                            comparer.GetHashCode(Item6!),
+                                            comparer.GetHashCode(Item7!),
+                                            restHashCode);
+            }
+
+            return -1;
+        }
+
+        int IValueTupleInternal.GetHashCode(IEqualityComparer comparer)
+        {
+            return GetHashCodeCore(comparer);
+        }
+
+        /// <summary>
+        /// Returns a string that represents the value of this <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7, TRest}"/> instance.
+        /// </summary>
+        /// <returns>The string representation of this <see cref="ValueTuple{T1, T2, T3, T4, T5, T6, T7, TRest}"/> instance.</returns>
+        /// <remarks>
+        /// The string returned by this method takes the form <c>(Item1, Item2, Item3, Item4, Item5, Item6, Item7, Rest)</c>.
+        /// If any field value is <see langword="null"/>, it is represented as <see cref="string.Empty"/>.
+        /// </remarks>
         public override string ToString()
         {
-            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() +
-                ", " + Item4?.ToString() + ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ", " + Rest.ToString() + ")";
+            if (Rest is IValueTupleInternal rest)
+            {
+                return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + 
+                    ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ", " + rest.ToStringEnd();
+            }
+
+            return "(" + Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + 
+                ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ", " + Rest.ToString() + ")";
+        }
+
+        string IValueTupleInternal.ToStringEnd()
+        {
+            if (Rest is IValueTupleInternal rest)
+            {
+                return Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + 
+                    ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ", " + rest.ToStringEnd();
+            }
+
+            return Item1?.ToString() + ", " + Item2?.ToString() + ", " + Item3?.ToString() + ", " + Item4?.ToString() + 
+                ", " + Item5?.ToString() + ", " + Item6?.ToString() + ", " + Item7?.ToString() + ", " + Rest.ToString() + ")";
         }
     }
 
@@ -20844,11 +21632,13 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
         /// <summary>Casts a value of this type to an UInt32.</summary>
         public static abstract uint CastToUInt32(TSelf value);
     }
-    public interface ITuple
+    /// <summary>
+    /// Helper so we can call some tuple methods recursively without knowing the underlying types.
+    /// </summary>
+    internal interface IValueTupleInternal : ITuple
     {
-        int Length { get; }
-
-        object this[int index] { get; }
+        int GetHashCode(IEqualityComparer comparer);
+        string ToStringEnd();
     }
     public interface IDisposable
     {
@@ -22565,125 +23355,72 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
             return CopySign((a + temp) - temp, a);
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static unsafe (double Sin, double Cos) SinCos(double x)
+        // Ported from musl libm, which takes these from FreeBSD msun under this notice:
+        // Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business.
+        // Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
+        private const double PiOver2Hi = 1.57079632679489655800e+00;
+        private const double PiOver2Lo = 6.12323399573676603587e-17;
+        private const double Ln2Hi = 6.93147180369123816490e-01;
+        private const double Ln2Lo = 1.90821492927058770002e-10;
+        private const double Lg1 = 6.666666666666735130e-01;
+        private const double Lg2 = 3.999999999940941908e-01;
+        private const double Lg3 = 2.857142874366239149e-01;
+        private const double Lg4 = 2.222219843214978396e-01;
+        private const double Lg5 = 1.818357216161805012e-01;
+        private const double Lg6 = 1.531383769920937332e-01;
+        private const double Lg7 = 1.479819860511658591e-01;
+
+        private static uint HighWord(double x) => (uint)(BitConverter.DoubleToUInt64Bits(x) >> 32);
+
+        private static double ClearLowWord(double x) => BitConverter.UInt64BitsToDouble(BitConverter.DoubleToUInt64Bits(x) & 0xFFFF_FFFF_0000_0000UL);
+
+        private static double WithHighWord(double x, uint high)
+            => BitConverter.UInt64BitsToDouble((ulong)high << 32 | (uint)BitConverter.DoubleToUInt64Bits(x));
+
+        public static double Sin(double x)
         {
-            double sin, cos;
-            SinCos(x, &sin, &cos);
-            return (sin, cos);
+            uint ix = HighWord(x) & 0x7fffffff;
+            if (ix <= 0x3fe921fb)
+                return ix < 0x3e500000 ? x : SinKernel(x, 0.0);
+            if (ix >= 0x7ff00000)
+                return double.NaN;
+
+            int quadrant = ReducePiOver2(x, out double hi, out double lo);
+            double result = (quadrant & 1) == 0 ? SinKernel(hi, lo) : CosKernel(hi, lo);
+            return (quadrant & 2) == 0 ? result : -result;
         }
-        public static unsafe double Sin(double x)
+
+        public static double Cos(double x)
         {
-            double sin, cos;
-            SinCos(x, &sin, &cos);
-            return sin;
+            uint ix = HighWord(x) & 0x7fffffff;
+            if (ix <= 0x3fe921fb)
+                return ix < 0x3e46a09e ? 1.0 : CosKernel(x, 0.0);
+            if (ix >= 0x7ff00000)
+                return double.NaN;
+
+            int quadrant = ReducePiOver2(x, out double hi, out double lo);
+            double result = (quadrant & 1) == 0 ? CosKernel(hi, lo) : SinKernel(hi, lo);
+            return ((quadrant + 1) & 2) == 0 ? result : -result;
         }
 
-        public static unsafe double Cos(double x)
+        public static (double Sin, double Cos) SinCos(double x)
         {
-            double sin, cos;
-            SinCos(x, &sin, &cos);
-            return cos;
-        }
+            uint ix = HighWord(x) & 0x7fffffff;
+            if (ix <= 0x3fe921fb)
+                return ix < 0x3e46a09e ? (x, 1.0) : (SinKernel(x, 0.0), CosKernel(x, 0.0));
+            if (ix >= 0x7ff00000)
+                return (double.NaN, double.NaN);
 
-        private static unsafe void SinCos(double x, double* sin, double* cos)
-        {
-            const ulong ExponentMask = 0x7FF0_0000_0000_0000UL;
-            const ulong AbsMask = 0x7FFF_FFFF_FFFF_FFFFUL;
-
-            ulong ux = BitConverter.DoubleToUInt64Bits(x);
-            // NaN and infinities
-            if ((ux & ExponentMask) == ExponentMask)
+            int quadrant = ReducePiOver2(x, out double hi, out double lo);
+            double sin = SinKernel(hi, lo);
+            double cos = CosKernel(hi, lo);
+            return (quadrant & 3) switch
             {
-                *sin = double.NaN;
-                *cos = double.NaN;
-                return;
-            }
-            // zero
-            if ((ux & AbsMask) == 0)
-            {
-                *sin = x;
-                *cos = 1.0;
-                return;
-            }
-
-            const double PiOver2 = 1.57079632679489661923132169163975144;
-            const double TwoPi = 6.28318530717958647692528676655900576;
-            const double TwoOverPi = 0.636619772367581343075535053490057448;
-
-            double y = x % TwoPi;
-            int q = (int)(y * TwoOverPi + (y >= 0.0 ? 0.5 : -0.5));
-            double r = y - (double)q * PiOver2;
-            double z = r * r;
-
-            double sr = r + r * z *
-            (
-                -1.66666666666666666666e-1 + z *
-                (
-                    8.33333333333333333322e-3 + z *
-                    (
-                        -1.98412698412698412550e-4 + z *
-                        (
-                            2.75573192239858906526e-6 + z *
-                            (
-                                -2.50521083854417187750e-8 + z *
-                                (
-                                    1.60590438368216145994e-10 + z *
-                                    (
-                                        -7.64716373181981647590e-13 + z * 2.81145725434552076320e-15
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            );
-
-            double cr = 1.0 + z *
-            (
-                -5.00000000000000000000e-1 + z *
-                (
-                    4.16666666666666666667e-2 + z *
-                    (
-                        -1.38888888888888888889e-3 + z *
-                        (
-                            2.48015873015873015873e-5 + z *
-                            (
-                                -2.75573192239858906526e-7 + z *
-                                (
-                                    2.08767569878680989792e-9 + z *
-                                    (
-                                        -1.14707455977297247139e-11 + z * 4.77947733238738525335e-14
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            );
-
-            switch (q & 3)
-            {
-                case 0:
-                    *sin = sr;
-                    *cos = cr;
-                    break;
-
-                case 1:
-                    *sin = cr;
-                    *cos = -sr;
-                    break;
-
-                case 2:
-                    *sin = -sr;
-                    *cos = -cr;
-                    break;
-
-                default:
-                    *sin = -cr;
-                    *cos = sr;
-                    break;
-            }
+                0 => (sin, cos),
+                1 => (cos, -sin),
+                2 => (-sin, -cos),
+                _ => (-cos, sin),
+            };
         }
 
         public static double Sqrt(double d)
@@ -22850,184 +23587,142 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
             return BitConverter.UInt64BitsToDouble(((ulong)hx << 32) | lx);
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static double Pow(double x, double y)
         {
-            if (y == 0.0)
+            const double Bp1 = 1.5;
+            const double DpHi = 5.84962487220764160156e-01;
+            const double DpLo = 1.35003920212974897128e-08;
+            const double L1 = 5.99999999999994648725e-01;
+            const double L2 = 4.28571428578550184252e-01;
+            const double L3 = 3.33333329818377432918e-01;
+            const double L4 = 2.72728123808534006489e-01;
+            const double L5 = 2.30660745775561754067e-01;
+            const double L6 = 2.06975017800338417784e-01;
+            const double Lg2Hi = 6.93147182464599609375e-01;
+            const double Lg2Lo = -1.90465429995776804525e-09;
+            const double OverflowTail = 8.0085662595372944372e-17;
+            const double Cp = 9.61796693925975554329e-01;
+            const double CpHi = 9.61796700954437255859e-01;
+            const double CpLo = -7.02846165095275826516e-09;
+            const double InvLn2 = 1.44269504088896338700e+00;
+            const double InvLn2Hi = 1.44269502162933349609e+00;
+            const double InvLn2Lo = 1.92596299112661746887e-08;
+            if (y == 0.0 || x == 1.0)
                 return 1.0;
-            if (x == 1.0)
-                return 1.0;
-            if (Double.IsNaN(x) || Double.IsNaN(y))
-                return Double.NaN;
-            if (Double.IsInfinity(y))
-            {
-                double ax = Abs(x);
+            if (double.IsNaN(x) || double.IsNaN(y))
+                return x + y;
 
+            uint ix = HighWord(x) & 0x7fffffff;
+            uint iy = HighWord(y) & 0x7fffffff;
+            double ax = Abs(x);
+            if (iy == 0x7ff00000)
+            {
                 if (ax == 1.0)
                     return 1.0;
-
-                if (y > 0.0)
-                    return (ax > 1.0) ? Double.PositiveInfinity : 0.0;
-                else
-                    return (ax > 1.0) ? 0.0 : Double.PositiveInfinity;
+                return ax > 1.0 == y > 0.0 ? double.PositiveInfinity : 0.0;
             }
-            if (x == 0.0)
-            {
-                bool xNeg = Double.IsNegative(x);
-                bool odd = Double.IsOddInteger(y);
+            if (y == 1.0)
+                return x;
+            if (y == -1.0)
+                return 1.0 / x;
+            if (y == 2.0)
+                return x * x;
+            if (y == 0.5 && x >= 0.0)
+                return Sqrt(x) + 0.0;
 
-                if (y > 0.0)
-                {
-                    return (odd && xNeg) ? -0.0 : 0.0;
-                }
-                else
-                {
-                    if (odd)
-                        return xNeg ? Double.NegativeInfinity : Double.PositiveInfinity;
-                    return Double.PositiveInfinity;
-                }
+            double sign = 1.0;
+            if (double.IsNegative(x))
+            {
+                if (double.IsOddInteger(y))
+                    sign = -1.0;
+                else if (x != 0.0 && ix != 0x7ff00000 && !double.IsInteger(y))
+                    return double.NaN;
             }
+            if (ax == 0.0 || ix == 0x7ff00000 || ax == 1.0)
+                return sign * (y < 0.0 ? 1.0 / ax : ax);
 
-            if (Double.IsInfinity(x))
+            // log2(ax) = t1 + t2
+            double t1, t2;
+            if (iy > 0x41e00000)
             {
-                if (!Double.IsInteger(y))
-                {
-                    return (x > 0.0)
-                        ? ((y > 0.0) ? Double.PositiveInfinity : 0.0)
-                        : Double.NaN;
-                }
+                if (iy > 0x43f00000 ? ix < 0x3ff00000 : ix < 0x3fefffff)
+                    return sign * (y < 0.0 ? double.PositiveInfinity : 0.0);
+                if (iy > 0x43f00000 ? ix >= 0x3ff00000 : ix > 0x3ff00000)
+                    return sign * (y > 0.0 ? double.PositiveInfinity : 0.0);
 
-                if (TryGetInt64FromIntegralDouble(y, out long yn))
-                    return PowInteger(x, yn);
-
-                return (y > 0.0) ? Double.PositiveInfinity : 0.0;
-            }
-
-            if (TryGetInt64FromIntegralDouble(y, out long n))
-            {
-                return PowInteger(x, n);
-            }
-            else if (Double.IsInteger(y))
-            {
-                double ax = (x < 0.0) ? -x : x;
-                return Exp(y * Log(ax));
-            }
-
-            if (x < 0.0)
-                return Double.NaN;
-
-            // General case
-            return Exp(y * Log(x));
-        }
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static double PowInteger(double x, long n)
-        {
-            if (n == 0)
-                return 1.0;
-
-            bool negExp = n < 0;
-
-            ulong e = negExp ? (ulong)(-(n + 1)) + 1UL : (ulong)n;
-
-            double result = 1.0;
-            double baseVal = x;
-
-            while (e != 0)
-            {
-                if ((e & 1UL) != 0)
-                    result *= baseVal;
-
-                baseVal *= baseVal;
-                e >>= 1;
-            }
-
-            return negExp ? (1.0 / result) : result;
-        }
-
-        private static bool TryGetInt64FromIntegralDouble(double value, out long result)
-        {
-            result = 0;
-
-            if (!Double.IsFinite(value))
-                return false;
-
-            if (value == 0.0)
-                return true;
-
-            ulong bits = BitConverter.DoubleToUInt64Bits(value);
-
-            bool neg = (bits & 0x8000_0000_0000_0000UL) != 0;
-            ulong absBits = bits & 0x7FFF_FFFF_FFFF_FFFFUL;
-
-            int bexp = (int)((absBits >> 52) & 0x7FF);
-            if (bexp == 0)
-                return false;
-
-            int exp = bexp - 1023;
-            if (exp < 0)
-                return false;
-
-            // Check fractional part
-            ulong mantOnly = absBits & 0x000F_FFFF_FFFF_FFFFUL;
-            if (exp < 52)
-            {
-                ulong fracMask = (1UL << (52 - exp)) - 1UL;
-                if ((mantOnly & fracMask) != 0)
-                    return false;
-            }
-
-            if (exp > 63)
-                return false;
-
-            ulong mant = mantOnly | (1UL << 52); // implicit leading 1
-
-            ulong intVal;
-            if (exp >= 52)
-                intVal = mant << (exp - 52);
-            else
-                intVal = mant >> (52 - exp);
-
-            if (!neg)
-            {
-                if (intVal > 0x7FFF_FFFF_FFFF_FFFFUL)
-                    return false;
-                result = (long)intVal;
-                return true;
+                double f = ax - 1.0;
+                double w = f * f * (0.5 - f * (0.3333333333333333333333 - f * 0.25));
+                double u = InvLn2Hi * f;
+                double v = f * InvLn2Lo - w * InvLn2;
+                t1 = ClearLowWord(u + v);
+                t2 = v - (t1 - u);
             }
             else
             {
-                // allow exactly 2^63 => long.MinValue
-                if (intVal == 0x8000_0000_0000_0000UL)
+                int n = 0;
+                if (ix < 0x00100000)
                 {
-                    result = unchecked((long)0x8000_0000_0000_0000UL);
-                    return true;
+                    ax *= 9007199254740992.0;
+                    n = -53;
+                    ix = HighWord(ax);
                 }
-                if (intVal > 0x7FFF_FFFF_FFFF_FFFFUL)
-                    return false;
+                n += (int)(ix >> 20) - 0x3ff;
+                uint j = ix & 0x000fffff;
+                ix = j | 0x3ff00000;
+                bool nearBp1 = j > 0x3988E && j < 0xBB67A;
+                if (j >= 0xBB67A)
+                {
+                    n++;
+                    ix -= 0x00100000;
+                }
+                ax = WithHighWord(ax, ix);
+                double bp = nearBp1 ? Bp1 : 1.0;
+                double dpHi = nearBp1 ? DpHi : 0.0;
+                double dpLo = nearBp1 ? DpLo : 0.0;
 
-                result = -(long)intVal;
-                return true;
+                double u = ax - bp;
+                double v = 1.0 / (ax + bp);
+                double s = u * v;
+                double sHi = ClearLowWord(s);
+                double tHi = WithHighWord(0.0, ((ix >> 1) | 0x20000000) + 0x00080000 + (nearBp1 ? 0x00040000u : 0u));
+                double tLo = ax - (tHi - bp);
+                double sLo = v * ((u - sHi * tHi) - sHi * tLo);
+                double s2 = s * s;
+                double r = s2 * s2 * (L1 + s2 * (L2 + s2 * (L3 + s2 * (L4 + s2 * (L5 + s2 * L6)))));
+                r += sLo * (sHi + s);
+                s2 = sHi * sHi;
+                tHi = ClearLowWord(3.0 + s2 + r);
+                tLo = r - ((tHi - 3.0) - s2);
+                u = sHi * tHi;
+                v = sLo * tHi + tLo * s;
+                double pHi = ClearLowWord(u + v);
+                double pLo = v - (pHi - u);
+                double zHi = CpHi * pHi;
+                double zLo = CpLo * pHi + pLo * Cp + dpLo;
+                double t = n;
+                t1 = ClearLowWord(((zHi + zLo) + dpHi) + t);
+                t2 = zLo - (((t1 - t) - dpHi) - zHi);
             }
+
+            double yHi = ClearLowWord(y);
+            double productLo = (y - yHi) * t1 + y * t2;
+            double productHi = yHi * t1;
+            double product = productLo + productHi;
+            if (product > 1024.0 || product == 1024.0 && productLo + OverflowTail > product - productHi)
+                return sign * double.PositiveInfinity;
+            if (product < -1075.0 || product == -1075.0 && productLo <= product - productHi)
+                return sign * 0.0;
+
+            double integral = Abs(product) > 0.5 ? Round(product) : 0.0;
+            productHi -= integral;
+            double p = ClearLowWord(productLo + productHi);
+            double hi = p * Lg2Hi;
+            double lo = (productLo - (p - productHi)) * Ln2 + p * Lg2Lo;
+            double z = hi + lo;
+            double tail = lo - (z - hi);
+            double c = z - ExpPolynomial(z * z);
+            return sign * ScaleB(1.0 - ((z * c / (c - 2.0) - (tail + z * tail)) - z), (int)integral);
         }
-
-        // Ported from musl libm, which takes these from FreeBSD msun under this notice:
-        // Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business.
-        // Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
-        private const double PiOver2Hi = 1.57079632679489655800e+00;
-        private const double PiOver2Lo = 6.12323399573676603587e-17;
-        private const double Ln2Hi = 6.93147180369123816490e-01;
-        private const double Ln2Lo = 1.90821492927058770002e-10;
-        private const double Lg1 = 6.666666666666735130e-01;
-        private const double Lg2 = 3.999999999940941908e-01;
-        private const double Lg3 = 2.857142874366239149e-01;
-        private const double Lg4 = 2.222219843214978396e-01;
-        private const double Lg5 = 1.818357216161805012e-01;
-        private const double Lg6 = 1.531383769920937332e-01;
-        private const double Lg7 = 1.479819860511658591e-01;
-
-        private static uint HighWord(double x) => (uint)(BitConverter.DoubleToUInt64Bits(x) >> 32);
-
-        private static double ClearLowWord(double x) => BitConverter.UInt64BitsToDouble(BitConverter.DoubleToUInt64Bits(x) & 0xFFFF_FFFF_0000_0000UL);
 
         public static double Atan(double x)
         {
@@ -23201,10 +23896,189 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
             return 2 * (df + (AsinRatio(z) * s + c));
         }
 
+        private static double SinKernel(double x, double y)
+        {
+            const double S1 = -1.66666666666666324348e-01;
+            const double S2 = 8.33333333332248946124e-03;
+            const double S3 = -1.98412698298579493134e-04;
+            const double S4 = 2.75573137070700676789e-06;
+            const double S5 = -2.50507602534068634195e-08;
+            const double S6 = 1.58969099521155010221e-10;
+            double z = x * x;
+            double w = z * z;
+            double r = S2 + z * (S3 + z * S4) + z * w * (S5 + z * S6);
+            double v = z * x;
+            return x - ((z * (0.5 * y - v * r) - y) - v * S1);
+        }
+
+        private static double CosKernel(double x, double y)
+        {
+            const double C1 = 4.16666666666666019037e-02;
+            const double C2 = -1.38888888888741095749e-03;
+            const double C3 = 2.48015872894767294178e-05;
+            const double C4 = -2.75573143513906633035e-07;
+            const double C5 = 2.08757232129817482790e-09;
+            const double C6 = -1.13596475577881948265e-11;
+            double z = x * x;
+            double w = z * z;
+            double r = z * (C1 + z * (C2 + z * C3)) + w * w * (C4 + z * (C5 + z * C6));
+            double hz = 0.5 * z;
+            w = 1.0 - hz;
+            return w + (((1.0 - w) - hz) + (z * r - x * y));
+        }
+
+        private static double TanKernel(double x, double y, bool odd)
+        {
+            const double PiOver4Hi = 7.85398163397448278999e-01;
+            const double PiOver4Lo = 3.06161699786838301793e-17;
+            uint hx = HighWord(x);
+            bool big = (hx & 0x7fffffff) >= 0x3fe59428;
+            bool negative = (hx >> 31) != 0;
+            if (big)
+            {
+                if (negative)
+                {
+                    x = -x;
+                    y = -y;
+                }
+                x = (PiOver4Hi - x) + (PiOver4Lo - y);
+                y = 0.0;
+            }
+
+            double z = x * x;
+            double w = z * z;
+            double r = 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 +
+                w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))));
+            double v = z * (5.39682539762260521377e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 +
+                w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.590730518636337e-05)))));
+            double s = z * x;
+            r = y + z * (s * (r + v) + y) + s * 3.33333333333334091986e-01;
+            w = x + r;
+            if (big)
+            {
+                double sign = odd ? -1.0 : 1.0;
+                v = sign - 2.0 * (x + (r - w * w / (w + sign)));
+                return negative ? -v : v;
+            }
+            if (!odd)
+                return w;
+
+            // -1 / (x + r) without losing the low half of the divisor
+            double w0 = ClearLowWord(w);
+            v = r - (w0 - x);
+            double a = -1.0 / w;
+            double a0 = ClearLowWord(a);
+            return a0 + a * (1.0 + a0 * w0 + a0 * v);
+        }
+
+        // Returns the quadrant of a finite x beyond pi/4 and the remainder as an unevaluated sum
+        private static int ReducePiOver2(double x, out double hi, out double lo)
+        {
+            const double TwoOverPi = 6.36619772367581382433e-01;
+            const double Part1 = 1.57079632673412561417e+00;
+            const double Part1Tail = 6.07710050650619224932e-11;
+            const double Part2 = 6.07710050630396597660e-11;
+            const double Part2Tail = 2.02226624879595063154e-21;
+            const double Part3 = 2.02226624871116645580e-21;
+            const double Part3Tail = 8.47842766036889956997e-32;
+            uint ix = HighWord(x) & 0x7fffffff;
+            if (ix >= 0x413921fb)
+                return ReduceLargePiOver2(x, out hi, out lo);
+
+            double n = Round(x * TwoOverPi);
+            double r = x - n * Part1;
+            double w = n * Part1Tail;
+            hi = r - w;
+            int exponent = (int)(ix >> 20);
+            if (exponent - (int)((HighWord(hi) >> 20) & 0x7ff) > 16)
+            {
+                double t = r;
+                w = n * Part2;
+                r = t - w;
+                w = n * Part2Tail - ((t - r) - w);
+                hi = r - w;
+                if (exponent - (int)((HighWord(hi) >> 20) & 0x7ff) > 49)
+                {
+                    t = r;
+                    w = n * Part3;
+                    r = t - w;
+                    w = n * Part3Tail - ((t - r) - w);
+                    hi = r - w;
+                }
+            }
+            lo = (r - hi) - w;
+            return (int)n;
+        }
+
+        private static ReadOnlySpan<ulong> TwoOverPiBits =>
+        [
+            0x0000000000000000UL, 0xA2F9836E4E441529UL, 0xFC2757D1F534DDC0UL, 0xDB6295993C439041UL, 0xFE5163ABDEBBC561UL,
+            0xB7246E3A424DD2E0UL, 0x06492EEA09D1921CUL, 0xFE1DEB1CB129A73EUL, 0xE88235F52EBB4484UL, 0xE99C7026B45F7E41UL,
+            0x3991D639835339F4UL, 0x9C845F8BBDF9283BUL, 0x1FF897FFDE05980FUL, 0xEF2F118B5A0A6D1FUL, 0x6D367ECF27CB09B7UL,
+            0x4F463F669E5FEA2DUL, 0x7527BAC7EBE5F17BUL, 0x3D0739F78A5292EAUL, 0x6BFB5FB11F8D5D08UL, 0x56033046FC7B6BABUL,
+        ];
+
+        // Multiplies the significand by the 192 bits of 2/pi that matter, higher bits only contribute multiples of 4
+        private static int ReduceLargePiOver2(double x, out double hi, out double lo)
+        {
+            ulong bits = BitConverter.DoubleToUInt64Bits(x);
+            ulong significand = (bits & 0x000F_FFFF_FFFF_FFFFUL) | 0x0010_0000_0000_0000UL;
+            int start = (int)((bits >> 52) & 0x7ff) - 1075 + 62;
+            int word = start >> 6;
+            int shift = start & 63;
+            ReadOnlySpan<ulong> source = TwoOverPiBits;
+            ulong p0 = source[word], p1 = source[word + 1], p2 = source[word + 2];
+            if (shift != 0)
+            {
+                p0 = p0 << shift | p1 >> (64 - shift);
+                p1 = p1 << shift | p2 >> (64 - shift);
+                p2 = p2 << shift | source[word + 3] >> (64 - shift);
+            }
+
+            // The product has two integer bits on top, a fraction from one half up is rounded to the next quadrant
+            ulong carry = BigMul(significand, p2, out _);
+            ulong middleHigh = BigMul(significand, p1, out ulong low);
+            low += carry;
+            if (low < carry)
+                middleHigh++;
+            ulong high = significand * p0 + middleHigh;
+            int quadrant = (int)(high >> 62);
+            high = high << 2 | low >> 62;
+            low <<= 2;
+            bool negative = (high >> 63) != 0;
+            if (negative)
+            {
+                quadrant++;
+                low = 0 - low;
+                high = ~high + (low == 0 ? 1UL : 0UL);
+            }
+
+            const double TwoPowMinus64 = 5.42101086242752217004e-20;
+            double upper = (high >> 11) * (TwoPowMinus64 * 2048);
+            double lower = (high << 53 | low >> 11) * (TwoPowMinus64 * TwoPowMinus64 * 2048);
+            double fraction = upper + lower;
+            lower -= fraction - upper;
+
+            hi = fraction * PiOver2Hi;
+            lo = FusedMultiplyAdd(fraction, PiOver2Hi, -hi) + (fraction * PiOver2Lo + lower * PiOver2Hi);
+            if (negative != (bits >> 63 != 0))
+            {
+                hi = -hi;
+                lo = -lo;
+            }
+            return bits >> 63 != 0 ? -quadrant : quadrant;
+        }
+
         public static double Tan(double x)
         {
-            (double sin, double cos) = SinCos(x);
-            return sin / cos;
+            uint ix = HighWord(x) & 0x7fffffff;
+            if (ix <= 0x3fe921fb)
+                return ix < 0x3e400000 ? x : TanKernel(x, 0.0, false);
+            if (ix >= 0x7ff00000)
+                return double.NaN;
+
+            int quadrant = ReducePiOver2(x, out double hi, out double lo);
+            return TanKernel(hi, lo, (quadrant & 1) != 0);
         }
 
         // exp(x)/2 for x >= log(double.MaxValue), without overflowing on the way
@@ -23769,137 +24643,58 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
             return sx ? -x : x;
         }
 
-        private const double ExpOverflowThreshold = 709.782712893384;   // ~ln(Double.MaxValue)
-        private const double ExpUnderflowThreshold = -745.133219101941; // ~ln(Double.MinSubnormal)
+        // z * (P1 + z * (P2 + ...)), shared by the kernels of Exp and Pow
+        private static double ExpPolynomial(double z)
+            => z * (1.66666666666666019037e-01 + z * (-2.77777777770155933842e-03 + z * (6.61375632143793436117e-05 +
+                z * (-1.65339022054652515390e-06 + z * 4.13813679705723846039e-08))));
 
         public static double Exp(double x)
         {
-            if (Double.IsNaN(x))
-                return Double.NaN;
-
-            if (x == Double.PositiveInfinity)
-                return Double.PositiveInfinity;
-            if (x == Double.NegativeInfinity)
-                return 0.0;
-
-            if (x >= ExpOverflowThreshold)
-                return Double.PositiveInfinity;
-            if (x <= ExpUnderflowThreshold)
-                return 0.0;
-
-            // x = k*ln2 + r, r in ~[-ln2/2, ln2/2]
-            double kReal = x / Ln2;
-
-            int k = (int)kReal;
-            double frac = kReal - (double)k;
-            if (kReal >= 0.0)
+            const double InvLn2 = 1.44269504088896338700e+00;
+            uint hx = HighWord(x) & 0x7fffffff;
+            if (hx >= 0x4086232b)
             {
-                if (frac > 0.5) k++;
-            }
-            else
-            {
-                if (-frac > 0.5) k--;
+                if (double.IsNaN(x))
+                    return x;
+                if (x > 7.09782712893383973096e+02)
+                    return double.PositiveInfinity;
+                if (x < -7.45133219101941108420e+02)
+                    return 0.0;
             }
 
-            double r = x - (double)k * Ln2;
-
-            double r2 = r * r;
-
-            // 1 + r + r^2/2 + r^3/6 + ... + r^10/10!
-            double p =
-                1.0 +
-                r * (1.0 +
-                r * (0.5 +
-                r * (0.16666666666666666 +
-                r * (0.041666666666666664 +
-                r * (0.008333333333333333 +
-                r * (0.001388888888888889 +
-                r * (0.0001984126984126984 +
-                r * (0.0000248015873015873 +
-                r * (0.0000027557319223985893 +
-                r * (0.0000002755731922398589))))))))));
-
-            return Pow2(k) * p;
-        }
-
-        private static double Pow2(int k)
-        {
-            if (k > 1023)
-                return Double.PositiveInfinity;
-            if (k < -1074)
-                return 0.0;
-
-            if (k >= -1022)
+            int k = 0;
+            double hi = x;
+            double lo = 0.0;
+            if (hx > 0x3fd62e42)
             {
-                ulong bits = (ulong)(k + 1023) << 52;
-                return BitConverter.UInt64BitsToDouble(bits);
+                if (hx < 0x3ff0a2b2)
+                    k = x < 0.0 ? -1 : 1;
+                else
+                    k = (int)(InvLn2 * x + (x < 0.0 ? -0.5 : 0.5));
+                hi = x - k * Ln2Hi;
+                lo = k * Ln2Lo;
+                x = hi - lo;
             }
-            else
+            else if (hx <= 0x3e300000)
             {
-                // subnormal
-                int shift = k + 1074; // 0..51
-                ulong mant = 1UL << shift;
-                return BitConverter.UInt64BitsToDouble(mant);
+                return 1.0 + x;
             }
+
+            double c = x - ExpPolynomial(x * x);
+            double y = 1.0 + (x * c / (2.0 - c) - lo + hi);
+            return k == 0 ? y : ScaleB(y, k);
         }
 
         public static double Log(double x)
         {
-            if (Double.IsNaN(x))
-                return Double.NaN;
+            if (!TrySplitLog(x, out int k, out double hi, out double lo, out double special))
+                return special;
 
-            if (x == 0.0)
-                return Double.NegativeInfinity;
-
-            if (x < 0.0)
-                return Double.NaN;
-
-            if (x == Double.PositiveInfinity)
-                return Double.PositiveInfinity;
-
-            // Decompose x = m * 2^e with m in [1,2)
-            ulong bits = BitConverter.DoubleToUInt64Bits(x);
-            int bexp = (int)((bits >> 52) & 0x7FF);
-            ulong mant = bits & 0x000F_FFFF_FFFF_FFFFUL;
-
-            int e;
-            if (bexp == 0)
-            {
-                const double TwoPow52 = 4503599627370496.0; // 2^52
-                x *= TwoPow52;
-
-                bits = BitConverter.DoubleToUInt64Bits(x);
-                bexp = (int)((bits >> 52) & 0x7FF);
-                mant = bits & 0x000F_FFFF_FFFF_FFFFUL;
-
-                e = (bexp - 1023) - 52;
-            }
-            else
-            {
-                e = bexp - 1023;
-            }
-
-            // normalize mantissa to [1,2)
-            double m = BitConverter.UInt64BitsToDouble(mant | 0x3FF0_0000_0000_0000UL);
-
-            // ln(m) = 2 * (t + t^3/3 + t^5/5 + ...), t = (m-1)/(m+1)
-            double t = (m - 1.0) / (m + 1.0);
-            double t2 = t * t;
-
-            double s = t;
-
-            double term = t;
-            term *= t2; s += term / 3.0;
-            term *= t2; s += term / 5.0;
-            term *= t2; s += term / 7.0;
-            term *= t2; s += term / 9.0;
-            term *= t2; s += term / 11.0;
-
-            double ln_m = 2.0 * s;
-
-            return (double)e * Ln2 + ln_m;
+            double y = k * Ln2Hi;
+            double w = y + hi;
+            lo += k * Ln2Lo + ((y - w) + hi);
+            return lo + w;
         }
-    
 
         public static double Floor(double d)
         {
@@ -29393,6 +30188,8 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
     {
         internal const string Arg_DirectoryNotFoundException = "Unable to find the specified directory.";
         internal const string Arg_DuplicateWaitObjectException = "Duplicate objects in argument.";
+        internal const string Arg_SwitchExpressionException = "Non-exhaustive switch expression failed to match its input.";
+        internal const string SwitchExpressionException_UnmatchedValue = "Unmatched value was {0}.";
         internal const string Arg_SynchronizationLockException = "Object synchronization method was called from an unsynchronized block of code.";
         internal const string Arg_ThreadStartException = "Thread failed to start.";
         internal const string Arg_ThreadStateException = "Thread was in an invalid state for the operation being executed.";
@@ -29434,6 +30231,8 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
         internal const string Arg_ArgumentOutOfRangeException = "Specified argument was out of the range of valid values.";
         internal const string Arg_InvalidHexBinaryStyle = "With the AllowHexSpecifier or AllowBinarySpecifier bit set in the enum bit field, " +
                                                           "the only other valid bits that can be combined into the enum value must be AllowLeadingWhite and AllowTrailingWhite.";
+        internal const string Arg_MustBeString = "Object must be of type String.";
+        internal const string Arg_MustBeBoolean = "Object must be of type Boolean.";
         internal const string Arg_MustBeByte = "Object must be of type Byte.";
         internal const string Arg_MustBeChar = "Object must be of type Char.";
         internal const string Arg_MustBeDouble = "Object must be of type Double.";
@@ -29478,6 +30277,7 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
         internal const string ArgumentOutOfRange_RoundingDigits_MathF = "Rounding digits must be between 0 and 6, inclusive.";
         internal const string ArgumentOutOfRange_SmallCapacity = "Capacity was less than the current size.";
         internal const string ArgumentOutOfRange_Enum = "Enum value was out of legal range.";
+        internal const string ArgumentException_ValueTupleLastArgumentNotAValueTuple = "The last element of an eight element ValueTuple must be a ValueTuple.";
         internal const string Argument_InvalidFlag = "Value of flags is invalid.";
         internal const string Argument_MustBeFalse = "Argument must be initialized to false";
         internal const string Argument_UnexpectedStateForKnownCallback = "An unexpected state object was encountered. " +
@@ -29592,6 +30392,7 @@ get => unchecked((nint)(unchecked((long)0x8000000000000000L)));
         internal const string InvalidOperation_InvalidHandle = "The handle is invalid.";
         internal const string IO_InvalidReadLength = "The read operation returned an invalid length.";
         internal const string NotSupported_Type = "Type is not supported.";
+        internal const string NotSupported_StringComparison = "The string comparison type passed in is currently not supported.";
         internal const string NotSupported_IntegerEnumOrPrimitiveTypeRequired = "Integer, enum, or primitive type required.";
         internal const string MoreThanOneElement = "Sequence contains more than one element.";
         internal const string MoreThanOneMatch = "Sequence contains more than one matching element.";

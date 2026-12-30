@@ -220,7 +220,7 @@ namespace Cnidaria.Cs
 
             var refElementType = operand.Type is ByRefTypeSymbol br ? br.ElementType : operand.Type;
             var byRefType = context.Compilation.CreateByRefType(refElementType);
-            return new BoundRefExpression(argSyntax, byRefType, operand);
+            return new BoundRefExpression(argSyntax, byRefType, operand) { DeclaresOperand = argSyntax.Expression is DeclarationExpressionSyntax };
         }
 
         // An 'in' argument refers to a variable without writing it, so readonly fields qualify.
@@ -229,10 +229,10 @@ namespace Cnidaria.Cs
             var operand = BindExpression(node, context, diagnostics);
             if (operand.HasErrors ||
                 operand.IsLValue ||
-                operand is BoundMemberAccessExpression { Member: FieldSymbol } or BoundThisExpression ||
-                operand is BoundCallExpression { Method.ReturnType: ByRefTypeSymbol } ||
-                operand is BoundConditionalExpression { Type: ByRefTypeSymbol } ||
-                operand is BoundIndexerAccessExpression { Indexer.GetMethod.ReturnType: ByRefTypeSymbol })
+                operand is BoundMemberAccessExpression memberAccess && memberAccess.Member is FieldSymbol || operand is BoundThisExpression ||
+                operand is BoundCallExpression call && call.Method.ReturnType is ByRefTypeSymbol ||
+                operand is BoundConditionalExpression conditional && conditional.Type is ByRefTypeSymbol ||
+                operand is BoundIndexerAccessExpression indexerAccess && indexerAccess.Indexer.GetMethod?.ReturnType is ByRefTypeSymbol)
             {
                 return operand;
             }
@@ -328,7 +328,7 @@ namespace Cnidaria.Cs
         // A params parameter collects its expanded arguments into a single-dimensional array or a span.
         private static bool TryGetParamsElementType(TypeSymbol parameterType, out TypeSymbol elementType)
         {
-            if (parameterType is ArrayTypeSymbol { Rank: 1, IsSZArray: true } array)
+            if (parameterType is ArrayTypeSymbol array && array.Rank == 1 && array.IsSZArray)
             {
                 elementType = array.ElementType;
                 return true;
@@ -1084,7 +1084,7 @@ namespace Cnidaria.Cs
                     return new BoundBadExpression(inv);
                 }
 
-                if (staticContext && chosen is { IsStatic: false })
+                if (staticContext && chosen?.IsStatic == false)
                 {
                     diagnostics.Add(new Diagnostic("CN_CALL013", DiagnosticSeverity.Error,
                         "An object reference is required for the non-static method.",
@@ -1274,7 +1274,7 @@ namespace Cnidaria.Cs
                 {
                     // A ref or in 'this' parameter takes the receiver by reference (C# 7.2); an rvalue goes through a copy for 'in'.
                     bool receiverIsVariable = receiverValue.IsLValue ||
-                        receiverValue is BoundMemberAccessExpression { Member: FieldSymbol } or BoundThisExpression;
+                        receiverValue is BoundMemberAccessExpression memberAccess && memberAccess.Member is FieldSymbol || receiverValue is BoundThisExpression;
                     var byValue = extensionCandidates.Where(m => m.Parameters[0].Type is not ByRefTypeSymbol).ToImmutableArray();
                     var byRef = extensionCandidates
                         .Where(m => m.Parameters[0].Type is ByRefTypeSymbol && (receiverIsVariable || m.Parameters[0].IsReadOnlyRef))
@@ -1526,7 +1526,7 @@ namespace Cnidaria.Cs
                 return new BoundBadExpression(inv);
             }
 
-            if (staticContext && chosen is { IsStatic: false })
+            if (staticContext && chosen?.IsStatic == false)
             {
                 diagnostics.Add(new Diagnostic("CN_CALLG005", DiagnosticSeverity.Error,
                     "An object reference is required for the non-static method.",
@@ -1621,7 +1621,7 @@ namespace Cnidaria.Cs
                 }
                 return false;
             }
-            if (receiverSyntax is GenericNameSyntax)
+            if (receiverSyntax is GenericNameSyntax or AliasQualifiedNameSyntax)
                 return false;
             if (receiverSyntax is MemberAccessExpressionSyntax)
             {
@@ -2028,11 +2028,11 @@ namespace Cnidaria.Cs
                         return nestedConstraint;
                     continue;
                 }
-                if (constraints[i] is not NamedTypeSymbol { TypeKind: TypeKind.Interface } constraint)
+                if (constraints[i] is not NamedTypeSymbol constraint || constraint.TypeKind != TypeKind.Interface)
                     continue;
                 foreach (var member in LookupMembers(constraint, name))
                 {
-                    if (member is MethodSymbol { IsStatic: true } or PropertySymbol { IsStatic: true } || (member is EventSymbol declaredEvent && declaredEvent.IsStatic))
+                    if (member is MethodSymbol methodSymbol && methodSymbol.IsStatic || member is PropertySymbol propertySymbol && propertySymbol.IsStatic || (member is EventSymbol declaredEvent && declaredEvent.IsStatic))
                         return constraint;
                 }
             }
@@ -2245,9 +2245,9 @@ namespace Cnidaria.Cs
                         if (m.Name != name)
                             continue;
 
-                        if (m is MethodSymbol { IsExplicitInterfaceImplementation: true })
+                        if (m is MethodSymbol methodSymbol && methodSymbol.IsExplicitInterfaceImplementation)
                             continue;
-                        if (m is PropertySymbol { IsExplicitInterfaceImplementation: true })
+                        if (m is PropertySymbol propertySymbol && propertySymbol.IsExplicitInterfaceImplementation)
                             continue;
                         if (IsHiddenEventMember(m))
                             continue;
@@ -2268,9 +2268,9 @@ namespace Cnidaria.Cs
                     if (m.Name != name)
                         continue;
 
-                    if (m is MethodSymbol { IsExplicitInterfaceImplementation: true })
+                    if (m is MethodSymbol methodSymbol && methodSymbol.IsExplicitInterfaceImplementation)
                         continue;
-                    if (m is PropertySymbol { IsExplicitInterfaceImplementation: true })
+                    if (m is PropertySymbol propertySymbol && propertySymbol.IsExplicitInterfaceImplementation)
                         continue;
                     if (IsHiddenEventMember(m))
                         continue;
@@ -2482,13 +2482,62 @@ namespace Cnidaria.Cs
 
             return b.ToImmutable();
         }
+        // C# 12.8.10.2: an applicable method excludes the methods that base types of its type declare
+        private static bool IsLessDerived(MethodSymbol method, MethodSymbol other)
+        {
+            if (ReferenceEquals(method.ContainingSymbol, other.ContainingSymbol) && !method.IsOverride)
+                return false;
+            if (GetOriginalDeclaringType(method) is not NamedTypeSymbol type || GetOriginalDeclaringType(other) is not NamedTypeSymbol otherType ||
+                AreSameType(type, otherType))
+            {
+                return false;
+            }
+            if (type.SpecialType == SpecialType.System_Object)
+                return true;
+            if (type.TypeKind == TypeKind.Interface)
+            {
+                return otherType.TypeKind == TypeKind.Interface
+                    ? EnumerateInterfaceClosure(otherType).Any(inherited => AreSameType(inherited, type))
+                    : otherType.SpecialType != SpecialType.System_Object;
+            }
+
+            for (TypeSymbol? t = otherType.BaseType; t is not null; t = t.BaseType)
+            {
+                if (AreSameType(t, type))
+                    return true;
+            }
+            return false;
+        }
+        private static NamedTypeSymbol? GetOriginalDeclaringType(MethodSymbol method)
+        {
+            var declaring = method.ContainingSymbol as NamedTypeSymbol;
+            if (!method.IsOverride)
+                return declaring;
+
+            int arity = method.OriginalDefinition.TypeParameters.Length;
+            for (var t = declaring?.BaseType as NamedTypeSymbol; t is not null; t = t.BaseType as NamedTypeSymbol)
+            {
+                foreach (Symbol member in t.GetMembers())
+                {
+                    if (member is MethodSymbol inherited && inherited.Name == method.Name && !inherited.IsStatic && !inherited.IsOverride &&
+                        (arity == 0
+                            ? SameSignature(inherited, method)
+                            : inherited.TypeParameters.Length == arity && inherited.Parameters.Length == method.Parameters.Length))
+                    {
+                        return t;
+                    }
+                }
+            }
+            return declaring;
+        }
         private static bool SameSignature(MethodSymbol a, MethodSymbol b)
         {
             if (a.IsStatic != b.IsStatic) return false;
             if (a.TypeParameters.Length != b.TypeParameters.Length) return false;
-
-            var ap = a.Parameters;
-            var bp = b.Parameters;
+            return SameParameters(a.Parameters, b.Parameters);
+        }
+        private static bool SameParameters(ImmutableArray<ParameterSymbol> ap, ImmutableArray<ParameterSymbol> bp)
+        {
             if (ap.Length != bp.Length) return false;
 
             for (int i = 0; i < ap.Length; i++)
@@ -2502,6 +2551,22 @@ namespace Cnidaria.Cs
         private static ImmutableArray<PropertySymbol> LookupIndexers(NamedTypeSymbol type)
         {
             var builder = ImmutableArray.CreateBuilder<PropertySymbol>();
+
+            if (type.TypeKind == TypeKind.Interface)
+            {
+                foreach (NamedTypeSymbol declaring in EnumerateInterfaceClosure(type))
+                {
+                    foreach (Symbol member in declaring.GetMembers())
+                    {
+                        if (member is PropertySymbol indexer &&
+                            !indexer.IsExplicitInterfaceImplementation &&
+                            indexer.Parameters.Length != 0 &&
+                            !builder.Any(derived => SameParameters(derived.Parameters, indexer.Parameters)))
+                            builder.Add(indexer);
+                    }
+                }
+                return builder.ToImmutable();
+            }
 
             for (NamedTypeSymbol? t = type; t is not null; t = t.BaseType as NamedTypeSymbol)
             {
@@ -2528,7 +2593,7 @@ namespace Cnidaria.Cs
             {
                 foreach (var member in constraint.GetMembers())
                 {
-                    if (member is PropertySymbol { Parameters.Length: > 0, ExplicitInterfaceImplementation: null } indexer)
+                    if (member is PropertySymbol indexer && indexer.Parameters.Length > 0 && indexer.ExplicitInterfaceImplementation is null)
                         builder.Add(indexer);
                 }
             }
@@ -2735,7 +2800,7 @@ namespace Cnidaria.Cs
             DiagnosticBag diagnostics)
         {
             string? error = null;
-            if (node.ArgumentList is { Arguments.Count: > 0 })
+            if (node.ArgumentList?.Arguments.Count > 0)
                 error = $"Cannot provide arguments when creating an instance of the variable type '{typeParameter.Name}'.";
             else if ((typeParameter.GenericConstraint & (GenericConstraintsFlags.ConstructorConstraint | GenericConstraintsFlags.StructConstraint)) == 0)
                 error = $"Cannot create an instance of the variable type '{typeParameter.Name}' because it does not have the new() constraint.";
@@ -2746,7 +2811,7 @@ namespace Cnidaria.Cs
                 var activator = GetWellKnownType(context.Compilation, new[] { "System" }, "Activator", 0);
                 foreach (var member in activator?.GetMembers() ?? ImmutableArray<Symbol>.Empty)
                 {
-                    if (member is MethodSymbol { Name: "CreateInstance", IsStatic: true } method &&
+                    if (member is MethodSymbol method && method.Name == "CreateInstance" && method.IsStatic &&
                         method.TypeParameters.Length == 1 && method.Parameters.Length == 0)
                     {
                         createInstance = method;
@@ -3588,13 +3653,6 @@ namespace Cnidaria.Cs
                     return MentionsTypeParameter(pointer.PointedAtType, typeParameters);
                 case ByRefTypeSymbol byRef:
                     return MentionsTypeParameter(byRef.ElementType, typeParameters);
-                case TupleTypeSymbol tuple:
-                    foreach (var element in tuple.ElementTypes)
-                    {
-                        if (MentionsTypeParameter(element, typeParameters))
-                            return true;
-                    }
-                    return false;
                 case NamedTypeSymbol named:
                     foreach (var argument in named.TypeArguments)
                     {
@@ -3925,7 +3983,7 @@ namespace Cnidaria.Cs
             return constructed.ToImmutable();
         }
         private static bool HasImplicitTypeConversion(ExpressionSyntax syntax, TypeSymbol source, TypeSymbol target)
-            => ClassifyConversion(new BoundTypeOnlyExpression(syntax, source), target) is { Exists: true, IsImplicit: true };
+            => ClassifyConversion(new BoundTypeOnlyExpression(syntax, source), target) is Conversion conversion && conversion.Exists && conversion.IsImplicit;
 
         private static bool ContainsAnyMethodTypeParameter(
             TypeSymbol type,
@@ -3951,14 +4009,6 @@ namespace Cnidaria.Cs
                     for (int i = 0; i < functionPointer.Parameters.Length; i++)
                         if (ContainsAnyMethodTypeParameter(functionPointer.Parameters[i].Type, typeParameters))
                             return true;
-                    return false;
-
-                case TupleTypeSymbol tt:
-                    for (int i = 0; i < tt.ElementTypes.Length; i++)
-                    {
-                        if (ContainsAnyMethodTypeParameter(tt.ElementTypes[i], typeParameters))
-                            return true;
-                    }
                     return false;
 
                 case NamedTypeSymbol nt:
@@ -4136,6 +4186,7 @@ namespace Cnidaria.Cs
                 }
             }
 
+            var applicable = new List<(MethodSymbol Method, bool UsesParamsExpansion, int Score, int[] ArgToParamMap, int[]? ParamsElementArgIndices)>();
             for (int i = 0; i < candidates.Length; i++)
             {
                 var m = candidates[i];
@@ -4145,7 +4196,7 @@ namespace Cnidaria.Cs
                 if (args.Length <= ps.Length)
                 {
                     if (TryScoreRegular(m, args, getArgExprSyntax, getArgRefKindKeyword, getArgName, context, out var scoredMethod, out int score, out var map))
-                        ConsiderCandidate(scoredMethod, usesParamsExpansion: false, score, map, paramsElementArgIndices: null);
+                        applicable.Add((scoredMethod, false, score, map, null));
                 }
 
                 // Expanded params form
@@ -4158,9 +4209,15 @@ namespace Cnidaria.Cs
                     {
                         // Penalize params expansion so non-expanded matches win ties; a params span beats a params array.
                         score += ps[^1].Type is ArrayTypeSymbol ? 5 : 4;
-                        ConsiderCandidate(scoredMethod, usesParamsExpansion: true, score, map, paramsElementArgIndices);
+                        applicable.Add((scoredMethod, true, score, map, paramsElementArgIndices));
                     }
                 }
+            }
+
+            foreach (var candidate in applicable)
+            {
+                if (applicable.Count == 1 || !applicable.Exists(other => IsLessDerived(candidate.Method, other.Method)))
+                    ConsiderCandidate(candidate.Method, candidate.UsesParamsExpansion, candidate.Score, candidate.ArgToParamMap, candidate.ParamsElementArgIndices);
             }
 
             if (best is null)
@@ -5113,7 +5170,7 @@ namespace Cnidaria.Cs
                 foreach (var attribute in p.GetAttributes())
                 {
                     if (!IsAttributeByMetadataName(attribute, "System.Runtime.CompilerServices", "CallerArgumentExpressionAttribute") ||
-                        attribute.ConstructorArguments is not [{ Value: string parameterName }])
+                        attribute.ConstructorArguments is not [TypedConstant typedConstant] || typedConstant.Value is not string parameterName)
                     {
                         continue;
                     }
@@ -5582,7 +5639,7 @@ namespace Cnidaria.Cs
         // An operator found through a type parameter's constraints is a static abstract or virtual member called through that parameter.
         internal static TypeSymbol? FindOperatorConstraintOwner(MethodSymbol method, TypeSymbol? first, TypeSymbol? second = null)
         {
-            if (!method.IsStatic || method.ContainingSymbol is not NamedTypeSymbol { TypeKind: TypeKind.Interface } declaringInterface)
+            if (!method.IsStatic || method.ContainingSymbol is not NamedTypeSymbol declaringInterface || declaringInterface.TypeKind != TypeKind.Interface)
                 return null;
             if (first is TypeParameterSymbol firstParameter && ConstraintsInclude(firstParameter, declaringInterface))
                 return firstParameter;

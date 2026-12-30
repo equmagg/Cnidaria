@@ -13,7 +13,7 @@ namespace Cnidaria.Cs
         internal static BoundStatement? CreateImplicitBaseConstructorCall(MethodSymbol ctor, SyntaxNode syntax)
         {
             if (ctor.IsStatic ||
-                ctor.ContainingSymbol is not NamedTypeSymbol { TypeKind: TypeKind.Class } containingType ||
+                ctor.ContainingSymbol is not NamedTypeSymbol containingType || containingType.TypeKind != TypeKind.Class ||
                 containingType.BaseType is not NamedTypeSymbol baseType ||
                 FindParameterlessInstanceConstructor(baseType) is not MethodSymbol baseCtor)
             {
@@ -150,10 +150,31 @@ namespace Cnidaria.Cs
 
             protected override BoundStatement RewriteLocalDeclarationStatement(BoundLocalDeclarationStatement node)
             {
-                if (_seen.Add(node.Local))
-                    _locals.Add(node.Local);
-
+                Add(node.Local);
                 return base.RewriteLocalDeclarationStatement(node);
+            }
+
+            protected override BoundExpression RewriteIsPatternExpression(BoundIsPatternExpression node)
+            {
+                if (node.DeclaredLocalOpt is LocalSymbol local)
+                    Add(local);
+
+                return base.RewriteIsPatternExpression(node);
+            }
+
+            protected override BoundExpression RewriteRefExpression(BoundRefExpression node)
+            {
+                if (node.DeclaresOperand && node.Operand is BoundLocalExpression local)
+                    Add(local.Local);
+
+                return base.RewriteRefExpression(node);
+            }
+
+            // References cannot live across a yield, so they stay on the stack
+            private void Add(LocalSymbol local)
+            {
+                if (!local.IsByRef && !local.Type.IsRefLikeType && _seen.Add(local))
+                    _locals.Add(local);
             }
 
             protected override BoundStatement RewriteLocalFunctionStatement(BoundLocalFunctionStatement node)
@@ -1234,6 +1255,19 @@ namespace Cnidaria.Cs
                         RewriteExpression(node.Initializer));
                 }
 
+                protected override BoundExpression RewriteIsPatternExpression(BoundIsPatternExpression node)
+                {
+                    if (node.DeclaredLocalOpt is not LocalSymbol local || !_info.LocalFields.TryGetValue(local, out FieldSymbol? field))
+                        return base.RewriteIsPatternExpression(node);
+
+                    return MatchInto(
+                        node,
+                        RewriteExpression(node.Operand),
+                        Field(node.Syntax, This(node.Syntax, _info), field),
+                        _info.MoveNext,
+                        ImmutableArray<BoundStatement>.Empty);
+                }
+
                 protected override BoundExpression RewriteExpressionCore(BoundExpression node)
                 {
                     if (node is BoundLocalExpression local)
@@ -1574,8 +1608,6 @@ namespace Cnidaria.Cs
             private int _tempId;
             private bool? _checkedContextOverride;
             private HashSet<LocalSymbol>? _spanCollectionStackAllocLocals;
-            private NamespaceSymbol? _systemNsCache;
-            private readonly Dictionary<int, NamedTypeSymbol> _valueTupleDefCache = new();
             private readonly Dictionary<TypeSymbol, MethodSymbol> _unsafeAddRefIntCache = new(ReferenceEqualityComparer<TypeSymbol>.Instance);
             /// <summary>Overrides overflow checking for the lexical checked context</summary>
             private IDisposable PushCheckedContext(bool value)
@@ -1605,20 +1637,6 @@ namespace Cnidaria.Cs
                 _compilation = compilation;
                 _method = method;
             }
-            private NamespaceSymbol GetSystemNamespaceOrThrow()
-            {
-                if (_systemNsCache != null) return _systemNsCache;
-
-                var g = _compilation.GlobalNamespace;
-                var nss = g.GetNamespaceMembers();
-                for (int i = 0; i < nss.Length; i++)
-                {
-                    if (nss[i].Name == "System")
-                        return _systemNsCache = nss[i];
-                }
-
-                throw new InvalidOperationException("Tuples require namespace 'System' with ValueTuple definitions.");
-            }
             private LabelSymbol GenerateLabel(string debugName)
                 => LabelSymbol.CreateGenerated($"<{debugName}_{_labelId++}>", _method);
 
@@ -1636,27 +1654,6 @@ namespace Cnidaria.Cs
                     ImmutableArray.Create(temp),
                     ImmutableArray.Create<BoundStatement>(new BoundLocalDeclarationStatement(syntax, temp, initializer: null)),
                     new BoundLocalExpression(syntax, temp));
-            }
-            private NamedTypeSymbol GetValueTupleDef(int arity)
-            {
-                if (_valueTupleDefCache.TryGetValue(arity, out var t))
-                    return t;
-
-                var sys = GetSystemNamespaceOrThrow();
-                var cands = sys.GetTypeMembers("ValueTuple", arity);
-                if (cands.IsDefaultOrEmpty)
-                    throw new InvalidOperationException($"Tuples require 'System.ValueTuple' with arity {arity}.");
-
-                t = cands[0];
-                _valueTupleDefCache[arity] = t;
-                return t;
-            }
-
-            private TypeSymbol MapTupleElementType(TypeSymbol t)
-            {
-                if (t is TupleTypeSymbol tt)
-                    return GetValueTupleTypeForElements(tt.ElementTypes);
-                return t;
             }
             private BoundStatement MakeConditionalGoto(SyntaxNode syntax, BoundExpression condition, LabelSymbol target, bool jumpIfTrue)
             {
@@ -1714,7 +1711,7 @@ namespace Cnidaria.Cs
                 if (prop is SourcePropertySymbol sp &&
                     sp.BackingFieldOpt is FieldSymbol bf &&
                     HasOnlySemicolonAccessors(sp) &&
-                    (sp.GetMethod ?? sp.SetMethod) is MethodSymbol { IsVirtual: false, IsAbstract: false, IsOverride: false } &&
+                    (sp.GetMethod ?? sp.SetMethod) is MethodSymbol methodSymbol && !methodSymbol.IsVirtual && !methodSymbol.IsAbstract && !methodSymbol.IsOverride &&
                     IsWithinType(sp.ContainingSymbol))
                 {
                     backingField = bf;
@@ -1774,125 +1771,34 @@ namespace Cnidaria.Cs
                 return false;
             }
             /// <summary>Builds the nested value tuple representation for semantic tuple elements</summary>
-            private NamedTypeSymbol GetValueTupleTypeForElements(ImmutableArray<TypeSymbol> elems)
-            {
-                if (elems.Length == 0)
-                    return GetValueTupleDef(0);
-
-                if (elems.Length <= 7)
-                {
-                    var def = GetValueTupleDef(elems.Length);
-                    var b = ImmutableArray.CreateBuilder<TypeSymbol>(elems.Length);
-                    for (int i = 0; i < elems.Length; i++)
-                        b.Add(MapTupleElementType(elems[i]));
-                    return _compilation.ConstructNamedType(def, b.ToImmutable());
-                }
-                else
-                {
-                    var def8 = GetValueTupleDef(8);
-
-                    var b = ImmutableArray.CreateBuilder<TypeSymbol>(8);
-                    for (int i = 0; i < 7; i++)
-                        b.Add(MapTupleElementType(elems[i]));
-
-                    var restElems = SliceTypes(elems, 7, elems.Length - 7);
-                    var restType = GetValueTupleTypeForElements(restElems);
-                    b.Add(restType);
-
-                    return _compilation.ConstructNamedType(def8, b.ToImmutable());
-                }
-            }
-
-            private static ImmutableArray<TypeSymbol> SliceTypes(ImmutableArray<TypeSymbol> src, int start, int count)
-            {
-                var b = ImmutableArray.CreateBuilder<TypeSymbol>(count);
-                for (int i = 0; i < count; i++)
-                    b.Add(src[start + i]);
-                return b.ToImmutable();
-            }
-
-            private static ImmutableArray<BoundExpression> SliceExprs(ImmutableArray<BoundExpression> src, int start, int count)
-            {
-                var b = ImmutableArray.CreateBuilder<BoundExpression>(count);
-                for (int i = 0; i < count; i++)
-                    b.Add(src[start + i]);
-                return b.ToImmutable();
-            }
             /// <summary>Constructs a nested value tuple while preserving element evaluation order</summary>
-            private BoundExpression CreateValueTupleValue(
-                SyntaxNode syntax,
-                ImmutableArray<TypeSymbol> tupleElemTypes,
-                ImmutableArray<BoundExpression> values)
+            private static BoundExpression CreateValueTupleValue(SyntaxNode syntax, TupleTypeSymbol type, ImmutableArray<BoundExpression> values)
             {
-                if (tupleElemTypes.Length != values.Length)
+                if (type.Cardinality != values.Length)
                     throw new InvalidOperationException("Tuple element type/value length mismatch.");
 
-                int n = tupleElemTypes.Length;
-
-                // () => default(ValueTuple)
-                if (n == 0)
+                const int restIndex = TupleTypeSymbol.RestIndex;
+                if (values.Length > restIndex)
                 {
-                    var vt0 = GetValueTupleDef(0);
-                    return new BoundObjectCreationExpression(syntax, vt0, constructorOpt: null, ImmutableArray<BoundExpression>.Empty);
+                    BoundExpression rest = CreateValueTupleValue(syntax, (TupleTypeSymbol)type.TypeArguments[restIndex], values[restIndex..]);
+                    values = values[..restIndex].Add(rest);
                 }
-
-                if (n <= 7)
-                {
-                    var vt = GetValueTupleTypeForElements(tupleElemTypes);
-                    var ctor = FindStructCtorByParamCount(vt, n);
-                    return new BoundObjectCreationExpression(syntax, vt, ctor, values);
-                }
-                else
-                {
-                    // Store elements after the seventh in the recursive Rest field
-                    var firstTypes = SliceTypes(tupleElemTypes, 0, 7);
-                    var restTypes = SliceTypes(tupleElemTypes, 7, n - 7);
-
-                    var firstVals = SliceExprs(values, 0, 7);
-                    var restVals = SliceExprs(values, 7, n - 7);
-
-                    var restExpr = CreateValueTupleValue(syntax, restTypes, restVals);
-
-                    var vt8 = GetValueTupleTypeForElements(tupleElemTypes); // Nested tuple node with seven elements and Rest
-                    var ctor8 = FindStructCtorByParamCount(vt8, 8);
-
-                    var args = ImmutableArray.CreateBuilder<BoundExpression>(8);
-                    args.AddRange(firstVals);
-                    args.Add(restExpr);
-
-                    return new BoundObjectCreationExpression(syntax, vt8, ctor8, args.ToImmutable());
-                }
+                return new BoundObjectCreationExpression(syntax, type, FindStructCtorByParamCount(type, values.Length), values);
             }
-            /// <summary>Reads a semantic tuple element through the nested value tuple field layout</summary>
-            private BoundExpression ReadValueTupleElement(
-                ExpressionSyntax syntax,
-                BoundExpression receiver,
-                NamedTypeSymbol receiverVtType,
-                TupleTypeSymbol semanticTuple,
-                int elementIndex)
+            /// <summary>Reads a tuple element through the nested value tuple field layout</summary>
+            private static BoundExpression ReadValueTupleElement(ExpressionSyntax syntax, BoundExpression receiver, TupleTypeSymbol tuple, int elementIndex)
             {
-                BoundExpression cur = receiver;
-                NamedTypeSymbol curType = receiverVtType;
-
-                int i = elementIndex;
-
-                while (curType.Arity == 8 && i >= 7)
+                bool isLValue = receiver.IsLValue || receiver is BoundThisExpression;
+                while (elementIndex >= TupleTypeSymbol.RestIndex)
                 {
-                    var restField = GetFieldOrThrow(curType, "Rest");
-                    cur = new BoundMemberAccessExpression(
-                        syntax, cur, restField, restField.Type,
-                        isLValue: (cur.IsLValue || cur is BoundThisExpression));
-                    curType = (NamedTypeSymbol)restField.Type;
-                    i -= 7;
+                    FieldSymbol rest = tuple.GetField("Rest");
+                    receiver = new BoundMemberAccessExpression(syntax, receiver, rest, rest.Type, isLValue);
+                    tuple = (TupleTypeSymbol)rest.Type;
+                    elementIndex -= TupleTypeSymbol.RestIndex;
                 }
 
-                string itemName = "Item" + (i + 1).ToString();
-                var itemField = GetFieldOrThrow(curType, itemName);
-
-                var viewType = semanticTuple.ElementTypes[elementIndex];
-                return new BoundMemberAccessExpression(
-                    syntax, cur, itemField, viewType,
-                    isLValue: (cur.IsLValue || cur is BoundThisExpression));
+                FieldSymbol item = tuple.GetElement(elementIndex);
+                return new BoundMemberAccessExpression(syntax, receiver, item, item.Type, isLValue);
             }
             private static bool IsNoOpStatement(BoundStatement statement)
             {
@@ -1911,8 +1817,7 @@ namespace Cnidaria.Cs
                 // Preserve element evaluation order before constructing the tuple
                 var elems = RewriteExpressions(node.Elements, out _);
 
-                var tupleType = (TupleTypeSymbol)node.Type;
-                return CreateValueTupleValue(node.Syntax, tupleType.ElementTypes, elems);
+                return CreateValueTupleValue(node.Syntax, (TupleTypeSymbol)node.Type, elems);
             }
             /// <summary>Lowers a method body and inserts required constructor initialization</summary>
             protected override BoundMethodBody RewriteMethodBody(BoundMethodBody node)
@@ -1956,7 +1861,7 @@ namespace Cnidaria.Cs
                     return false;
                 foreach (var statement in block.Statements)
                 {
-                    if (statement is BoundExpressionStatement { Expression: BoundCallExpression call } &&
+                    if (statement is BoundExpressionStatement expression && expression.Expression is BoundCallExpression call &&
                         call.Method.IsConstructor &&
                         call.ReceiverOpt is BoundThisExpression or BoundBaseExpression)
                     {
@@ -2705,6 +2610,12 @@ namespace Cnidaria.Cs
                 };
             }
 
+            private BoundLocalDeclarationStatement DeclareIterationVariable(BoundForEachStatement node, BoundExpression current)
+                => new BoundLocalDeclarationStatement(node.Syntax, node.IterationVariable, node.IterationVariable.IsByRef ? MakeRef(current) : current);
+
+            private BoundRefExpression MakeRef(BoundExpression operand)
+                => new BoundRefExpression(operand.Syntax, _compilation.CreateByRefType(operand.Type is ByRefTypeSymbol byRef ? byRef.ElementType : operand.Type), operand);
+
             private BoundStatement LowerArrayForEach(
                 BoundForEachStatement node,
                 BoundExpression collection,
@@ -2763,7 +2674,7 @@ namespace Cnidaria.Cs
                 if (branch is not BoundEmptyStatement)
                     builder.Add(branch);
 
-                builder.Add(new BoundLocalDeclarationStatement(node.Syntax, node.IterationVariable, current));
+                builder.Add(DeclareIterationVariable(node, current));
                 builder.Add(body);
                 builder.Add(new BoundLabelStatement(node.Syntax, node.ContinueLabel));
                 builder.Add(new BoundExpressionStatement(node.Syntax, RewriteExpression(increment)));
@@ -2826,7 +2737,7 @@ namespace Cnidaria.Cs
                 if (branch is not BoundEmptyStatement)
                     builder.Add(branch);
 
-                builder.Add(new BoundLocalDeclarationStatement(node.Syntax, node.IterationVariable, current));
+                builder.Add(DeclareIterationVariable(node, current));
                 builder.Add(body);
                 builder.Add(new BoundLabelStatement(node.Syntax, node.ContinueLabel));
                 builder.Add(new BoundExpressionStatement(node.Syntax, RewriteExpression(increment)));
@@ -2889,7 +2800,7 @@ namespace Cnidaria.Cs
                 if (branch is not BoundEmptyStatement)
                     builder.Add(branch);
 
-                builder.Add(new BoundLocalDeclarationStatement(node.Syntax, node.IterationVariable, current));
+                builder.Add(DeclareIterationVariable(node, current));
                 builder.Add(body);
                 builder.Add(new BoundLabelStatement(node.Syntax, node.ContinueLabel));
                 builder.Add(new BoundExpressionStatement(node.Syntax, RewriteExpression(increment)));
@@ -2915,8 +2826,8 @@ namespace Cnidaria.Cs
                 BoundExpression buffer = collection;
                 if (collection is not (BoundLocalExpression or BoundParameterExpression))
                 {
-                    var bufferTemp = CreateTempLocal(collection.Type);
-                    builder.Add(new BoundLocalDeclarationStatement(node.Syntax, bufferTemp, collection));
+                    LocalSymbol bufferTemp = node.IterationVariable.IsByRef ? CreateRefTempLocal(collection.Type) : CreateTempLocal(collection.Type);
+                    builder.Add(new BoundLocalDeclarationStatement(node.Syntax, bufferTemp, node.IterationVariable.IsByRef ? MakeRef(collection) : collection));
                     buffer = new BoundLocalExpression(node.Syntax, bufferTemp);
                 }
 
@@ -2954,7 +2865,7 @@ namespace Cnidaria.Cs
                 if (branch is not BoundEmptyStatement)
                     builder.Add(branch);
 
-                builder.Add(new BoundLocalDeclarationStatement(node.Syntax, node.IterationVariable, current));
+                builder.Add(DeclareIterationVariable(node, current));
                 builder.Add(body);
                 builder.Add(new BoundLabelStatement(node.Syntax, node.ContinueLabel));
                 builder.Add(new BoundExpressionStatement(node.Syntax, RewriteExpression(increment)));
@@ -3035,7 +2946,7 @@ namespace Cnidaria.Cs
                 if (branch is not BoundEmptyStatement)
                     loopBuilder.Add(branch);
 
-                loopBuilder.Add(new BoundLocalDeclarationStatement(node.Syntax, node.IterationVariable, currentRead));
+                loopBuilder.Add(DeclareIterationVariable(node, currentRead));
                 loopBuilder.Add(body);
                 loopBuilder.Add(new BoundGotoStatement(node.Syntax, node.ContinueLabel));
                 loopBuilder.Add(new BoundLabelStatement(node.Syntax, node.BreakLabel));
@@ -3866,14 +3777,13 @@ namespace Cnidaria.Cs
                             converted.Add(e);
                         }
 
-                        return CreateValueTupleValue(node.Syntax, toTuple.ElementTypes, converted.ToImmutable());
+                        return CreateValueTupleValue(node.Syntax, toTuple, converted.ToImmutable());
                     }
 
                     // Spill a nonliteral tuple so its operand is evaluated once
                     var operandLowered = RewriteExpression(node.Operand);
 
-                    var srcVtType = GetValueTupleTypeForElements(fromTuple.ElementTypes);
-                    var tmp = CreateTempLocal(srcVtType);
+                    var tmp = CreateTempLocal(fromTuple);
                     var tmpExpr = new BoundLocalExpression(exprSyntax, tmp);
 
                     var assign = new BoundAssignmentExpression(exprSyntax, tmpExpr, operandLowered);
@@ -3883,7 +3793,7 @@ namespace Cnidaria.Cs
 
                     for (int i = 0; i < n; i++)
                     {
-                        var read = ReadValueTupleElement(exprSyntax, tmpExpr, srcVtType, fromTuple, i);
+                        var read = ReadValueTupleElement(exprSyntax, tmpExpr, fromTuple, i);
                         var targetType = toTuple.ElementTypes[i];
 
                         var conv = LocalScopeBinder.ClassifyConversion(read, targetType);
@@ -3898,7 +3808,7 @@ namespace Cnidaria.Cs
                         converted2.Add(e);
                     }
 
-                    var value = CreateValueTupleValue(node.Syntax, toTuple.ElementTypes, converted2.ToImmutable());
+                    var value = CreateValueTupleValue(node.Syntax, toTuple, converted2.ToImmutable());
 
                     return new BoundSequenceExpression(
                         syntax: exprSyntax,
@@ -4573,16 +4483,6 @@ namespace Cnidaria.Cs
                 }
                 throw new InvalidOperationException($"No ctor found for '{type.Name}' with {paramCount} parameters.");
             }
-            private static FieldSymbol GetFieldOrThrow(NamedTypeSymbol type, string fieldName)
-            {
-                var members = type.GetMembers();
-                for (int i = 0; i < members.Length; i++)
-                {
-                    if (members[i] is FieldSymbol f && f.Name == fieldName)
-                        return f;
-                }
-                throw new InvalidOperationException($"Field '{fieldName}' not found in '{type.Name}'.");
-            }
             protected override BoundStatement RewriteExpressionStatement(BoundExpressionStatement node)
             {
                 if (node.Expression is BoundIncrementDecrementExpression ide && ide.IsPostfix)
@@ -4853,7 +4753,7 @@ namespace Cnidaria.Cs
                     return LowerIndexerAssignment(node, leftIndexer, indexerSetMethod);
                 }
 
-                if (node.Left is BoundMemberAccessExpression { Member: PropertySymbol prop } left)
+                if (node.Left is BoundMemberAccessExpression left && left.Member is PropertySymbol prop)
                 {
                     // Access the backing field directly for a semicolon-only property
                     if (TryGetAutoPropertyBackingField(prop, out _))
@@ -4897,8 +4797,7 @@ namespace Cnidaria.Cs
                         ?? throw new InvalidOperationException("Expected ExpressionSyntax for tuple member access.");
 
                     var receiver = RewriteExpression(node.ReceiverOpt);
-                    var vtType = GetValueTupleTypeForElements(tuple.ElementTypes);
-                    return ReadValueTupleElement(exprSyntax, receiver, vtType, tuple, tef.ElementIndex);
+                    return ReadValueTupleElement(exprSyntax, receiver, tuple, tef.ElementIndex);
                 }
 
                 // Read the backing field directly
@@ -5010,7 +4909,7 @@ namespace Cnidaria.Cs
                     ?? throw new InvalidOperationException("System.Runtime.InteropServices.MemoryMarshal was not found.");
                 foreach (var member in marshal.GetMembers())
                 {
-                    if (member is MethodSymbol { IsStatic: true } method &&
+                    if (member is MethodSymbol method && method.IsStatic &&
                         method.Name == factoryName &&
                         method.TypeParameters.Length == 1 &&
                         method.Parameters.Length == 2)
@@ -5029,7 +4928,7 @@ namespace Cnidaria.Cs
                     ?? throw new InvalidOperationException("System.Runtime.CompilerServices.Unsafe was not found.");
                 foreach (var member in unsafeType.GetMembers())
                 {
-                    if (member is MethodSymbol { IsStatic: true, Name: "As" } method &&
+                    if (member is MethodSymbol method && method.IsStatic && method.Name == "As" &&
                         method.TypeParameters.Length == 2 &&
                         method.Parameters.Length == 1 &&
                         method.Parameters[0].Type is ByRefTypeSymbol)
@@ -5473,7 +5372,7 @@ namespace Cnidaria.Cs
                     return LowerIndexerIncrementDecrement(node, leftIndexer, indexerGetMethod, indexerSetMethod);
                 }
 
-                if (node.Target is BoundMemberAccessExpression { Member: PropertySymbol prop } leftProp &&
+                if (node.Target is BoundMemberAccessExpression leftProp && leftProp.Member is PropertySymbol prop &&
                     !TryGetAutoPropertyBackingField(prop, out _) &&
                     prop.GetMethod is MethodSymbol getMethod &&
                     prop.SetMethod is MethodSymbol setMethod)
@@ -5634,7 +5533,7 @@ namespace Cnidaria.Cs
                     return LowerIndexerCompoundAssignment(node, leftIndexer, indexerGetMethod, indexerSetMethod);
                 }
 
-                if (node.Left is BoundMemberAccessExpression { Member: PropertySymbol prop } leftProp &&
+                if (node.Left is BoundMemberAccessExpression leftProp && leftProp.Member is PropertySymbol prop &&
                     !TryGetAutoPropertyBackingField(prop, out _) &&
                     prop.GetMethod is MethodSymbol getMethod &&
                     prop.SetMethod is MethodSymbol setMethod)
@@ -5786,7 +5685,7 @@ namespace Cnidaria.Cs
                 }
 
                 // Property target
-                if (node.Left is BoundMemberAccessExpression { Member: PropertySymbol prop } leftProp)
+                if (node.Left is BoundMemberAccessExpression leftProp && leftProp.Member is PropertySymbol prop)
                 {
                     // Treat an auto property as its backing field
                     if (TryGetAutoPropertyBackingField(prop, out var backingField))

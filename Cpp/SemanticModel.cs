@@ -16,6 +16,7 @@ public sealed class SyntaxTree
         PreprocessorOptions = options;
         Root = parseResult.Root;
         Diagnostics = parseResult.Diagnostics;
+        DeclaresRiscVVectorIntrinsics = parseResult.DeclaresRiscVVectorIntrinsics;
     }
 
     public string Text { get; }
@@ -23,6 +24,7 @@ public sealed class SyntaxTree
     public C.PreprocessorOptions PreprocessorOptions { get; }
     public TranslationUnitSyntax Root { get; }
     public ImmutableArray<C.SyntaxDiagnostic> Diagnostics { get; }
+    internal bool DeclaresRiscVVectorIntrinsics { get; }
 
     public static SyntaxTree ParseText(string text, C.PreprocessorOptions? options = null)
     {
@@ -92,7 +94,11 @@ public sealed class Compilation
         => [.. SyntaxTrees.SelectMany(tree => GetSemanticModel(tree).GetDiagnostics())];
 
     /// <summary>Lowers every translation unit for the C backend, or none if there are errors</summary>
-    public (ImmutableArray<C.GimpleTranslationUnit> Units, ImmutableArray<IDiagnostic> Diagnostics) GetTranslationUnits()
+    /// <param name="libraryInitializer">
+    /// The name of a function to define that initializes the variables of a library, which the loader has to call.
+    /// Without it, 'main' initializes them.
+    /// </param>
+    public (ImmutableArray<C.GimpleTranslationUnit> Units, ImmutableArray<IDiagnostic> Diagnostics) GetTranslationUnits(string? libraryInitializer = null)
     {
         ImmutableArray<IDiagnostic> diagnostics = GetDiagnostics();
         if (diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
@@ -112,12 +118,12 @@ public sealed class Compilation
         }
 
         string[] initializers = [.. units.Select(static unit => unit.InitializerName).OfType<string>()];
-        if (initializers.Length != 0 && !units.Any(static unit => unit.HasMain))
+        if (libraryInitializer is null && initializers.Length != 0 && !units.Any(static unit => unit.HasMain))
             return ([], diagnostics.Add(C.SemanticDiagnostic.Error("Variables that are initialized at run time need a function 'main' written in C++.", default)));
 
         return ([.. units.Select((unit, index) => new C.GimpleTranslationUnit(
             SyntaxTrees[index].FilePath ?? string.Create(CultureInfo.InvariantCulture, $"unit{index}.cpp"),
-            unit.Finish(initializers)))], diagnostics);
+            libraryInitializer is null ? unit.Finish(initializers) : unit.Finish([], index == 0 ? (libraryInitializer, initializers) : null)))], diagnostics);
     }
 
     /// <summary>Compiles and links a program from this compilation and units in other languages</summary>

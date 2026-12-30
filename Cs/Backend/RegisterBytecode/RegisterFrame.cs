@@ -346,6 +346,9 @@ namespace Cnidaria.Cs
     }
     internal sealed class StackFrameSlot
     {
+        // Promoted fields of arguments take the indices that follow the arguments
+        public const int HiddenReturnBufferIndex = int.MaxValue;
+
         public StackFrameSlotKind Kind { get; }
         public int Index { get; }
         public int Offset { get; }

@@ -615,8 +615,13 @@ namespace Cnidaria.Cs
                 GenTreeKind.Box or
                 GenTreeKind.NewDelegate or
                 GenTreeKind.DelegateCombine or
-                GenTreeKind.DelegateRemove;
+                GenTreeKind.DelegateRemove ||
+                IsFloatingRemainder(source);
         }
+
+        // No machine target has an instruction for it
+        private static bool IsFloatingRemainder(GenTree source)
+            => source.Kind == GenTreeKind.Binary && source.Operator == GenTreeOperator.Rem && source.StackKind is (GenStackKind.R4 or GenStackKind.R8);
 
         // These expand into reserved scratch and allocated internals, and the only call they make throws
         private static bool ThrowsWithoutReturningCall(GenTree source)
@@ -655,13 +660,8 @@ namespace Cnidaria.Cs
 
             if (source.Kind == GenTreeKind.Binary)
             {
-                // No machine target has a floating remainder instruction, so it becomes a call
-                if (!target.IsRegisterBytecode &&
-                    source.Operator == GenTreeOperator.Rem &&
-                    source.StackKind is GenStackKind.R4 or GenStackKind.R8)
-                {
+                if (!target.IsRegisterBytecode && IsFloatingRemainder(source))
                     return true;
-                }
 
                 if (source.Operator is
                     GenTreeOperator.AddOvf or GenTreeOperator.AddOvfUn or
@@ -804,8 +804,15 @@ namespace Cnidaria.Cs
                 count = 1;
 
             // The ARM64 type check walks a hierarchy with one pointer more live than those two
-            if (_target.IsArm && RequiresArmTypeCheckRegister(source))
+            if (_target.IsArm && IsReferenceTypeCheck(source))
                 count++;
+
+            // Walking the interface map takes one more register than the code generators keep out of allocation
+            if ((_target.IsArm || _target.IsRiscV) &&
+                (IsReferenceTypeCheck(source) || GenTree.RequiresArrayElementTypeCheck(source.Kind, source.RuntimeType ?? source.Type)))
+            {
+                count++;
+            }
 
             // The field and indirection expansions can need an address register beyond what the value
             // itself takes. Asking for it here is what lets them stay out of UsesX86CodegenScratch, so
@@ -1152,7 +1159,7 @@ namespace Cnidaria.Cs
             return MachineAbi.IsBlockCopyValue(operand.RuntimeType ?? operand.Type, operand.StackKind, _target);
         }
 
-        private static bool RequiresArmTypeCheckRegister(GenTree source)
+        private static bool IsReferenceTypeCheck(GenTree source)
             => source.Kind is GenTreeKind.CastClass or GenTreeKind.IsInst ||
                (source.Kind == GenTreeKind.UnboxAny && (source.RuntimeType ?? source.Type)?.IsValueType != true);
 

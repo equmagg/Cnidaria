@@ -339,7 +339,7 @@ internal sealed class LinearScanRegisterAllocator
     private int BlockWeight(LirBlock block, BlockRange range, int loopDepth, Dictionary<LirBlock, BlockRange> placed)
     {
         // Edge-split blocks may sit far from both ends of their edge, so their place says nothing about their loop
-        if (block.IsEdgeSplit && block.Instructions.Length != 0 && block.Instructions[^1] is { Kind: LirInstructionKind.Jump, Target: { } target } &&
+        if (block.IsEdgeSplit && block.Instructions.Length != 0 && block.Instructions[^1].Kind == LirInstructionKind.Jump && block.Instructions[^1].Target is LirBlock target &&
             placed.TryGetValue(target, out var targetRange) && targetRange.Start < range.Start)
             return WeightAt(targetRange.Start);
 
@@ -430,7 +430,7 @@ internal sealed class LinearScanRegisterAllocator
                 // The result is written before the right operand is read, so the two cannot share a register
                 if (_scratchNeeds is not null && UpdatesFirstOperandInPlace(instruction) &&
                     _scratchNeeds.ReadsRightAfterWrite(instruction) &&
-                    instruction.Operands[1] is { Kind: LirOperandKind.Register, Register: { } right } && ShouldTrack(right))
+                    instruction.Operands[1].Kind == LirOperandKind.Register && instruction.Operands[1].Register is LirVirtualRegister right && ShouldTrack(right))
                 {
                     Touch(intervals, right, pos + 1, isUse: true);
                     lastUses[right] = pos + 1;
@@ -493,7 +493,7 @@ internal sealed class LinearScanRegisterAllocator
                 loopClosings[loopEnd] = loopClosings.GetValueOrDefault(loopEnd) + 1;
             }
             _blockRuns.Add(previousBlock is not null && predecessorCounts.GetValueOrDefault(block) == 1 &&
-                previousBlock.Instructions.Length != 0 && previousBlock.Instructions[^1] is { Kind: LirInstructionKind.Jump } jump && ReferenceEquals(jump.Target, block)
+                previousBlock.Instructions.Length != 0 && previousBlock.Instructions[^1] is LirInstruction jump && jump.Kind == LirInstructionKind.Jump && ReferenceEquals(jump.Target, block)
                 ? _blockRuns[^1]
                 : _blockRuns.Count);
             _blockStarts.Add(range.Start);
@@ -596,6 +596,7 @@ internal sealed class LinearScanRegisterAllocator
            instruction.Kind == LirInstructionKind.Vector && instruction.VectorOperation == VectorOperation.MultiplyAdd ||
            instruction.Kind == LirInstructionKind.Load && instruction.Result is not null &&
                TargetRegisterInfo.RegisterGroupCount(_target, instruction.Result.Type) == 1 ||
+           instruction.IsScaledSum ||
            UpdatesFirstOperandInPlace(instruction) ||
            IsThreeAddressArithmetic(instruction)
             ? position + 1
@@ -674,7 +675,7 @@ internal sealed class LinearScanRegisterAllocator
         if (_target.Architecture == TargetArchitectureKind.X86_64 &&
             !TargetRegisterInfo.IsWindowsX64(_target) &&
             instruction.Kind == LirInstructionKind.Call &&
-            instruction.CallSignature is { IsVariadic: true })
+            instruction.CallSignature?.IsVariadic == true)
         {
             clobbers.Add(MachineRegister.X0);
         }
@@ -802,7 +803,7 @@ internal sealed class LinearScanRegisterAllocator
             {
                 for (var j = 0; j < operand.Parts.Length; j++)
                 {
-                    if (operand.Parts[j].Register is { } part && ShouldTrack(part))
+                    if (operand.Parts[j].Register is LirVirtualRegister part && ShouldTrack(part))
                     {
                         RecordCallArgumentTarget(targets, part, j < locations.Length
                             ? SingleCompatibleArgumentRegister(ImmutableArray.Create(locations[j]), part.RegisterClass)
@@ -897,7 +898,7 @@ internal sealed class LinearScanRegisterAllocator
         {
             for (var i = 0; i < operand.Parts.Length && i < returnValue.Segments.Length; i++)
             {
-                if (operand.Parts[i].Register is { } part)
+                if (operand.Parts[i].Register is LirVirtualRegister part)
                     AddAbiPreference(part, CAbi.SegmentReturnRegister(returnValue, i));
             }
             return;
@@ -2574,13 +2575,13 @@ internal sealed class LinearScanRegisterAllocator
                 }
             }
 
-            if (previous is { Count: not 0 })
+            if (previous is not null && previous.Count != 0)
                 result[previousPosition] = previous.ToImmutable();
             previous = builder;
             previousPosition = position;
         }
 
-        if (previous is { Count: not 0 })
+        if (previous is not null && previous.Count != 0)
             result[previousPosition] = previous.ToImmutable();
 
         preservationRegisters = usedPreservationRegisters.ToImmutable();
@@ -2718,7 +2719,7 @@ internal sealed class LinearScanRegisterAllocator
 
         // Run-time stack allocation addresses the frame from a base register and puts new space above an aligned outgoing area
         var dynamicStack = HasDynamicStack(_function) || scalableCopies ||
-            allocations.Any(static pair => pair.Value.NeedsStackSlot && pair.Key.Type.Type is VectorType { IsScalable: true });
+            allocations.Any(static pair => pair.Value.NeedsStackSlot && pair.Key.Type.Type is VectorType vector && vector.IsScalable);
         var outgoingSize = ComputeOutgoingArgumentAreaSize();
         if (dynamicStack)
             outgoingSize = AlignUp(outgoingSize, _options.StackAlignment);
@@ -2770,7 +2771,7 @@ internal sealed class LinearScanRegisterAllocator
             if (!pair.Value.NeedsStackSlot || pair.Key.HomeSlot is not null)
                 continue;
 
-            if (pair.Key.Type.Type is VectorType { IsScalable: true })
+            if (pair.Key.Type.Type is VectorType vector && vector.IsScalable)
             {
                 spillOffsets.Add(pair.Key, StackFrameMap.ScalableOffset(scalableSpills++));
                 continue;
@@ -3077,7 +3078,7 @@ internal sealed class LinearScanRegisterAllocator
             int scalable = 0;
             foreach (var copy in copies)
             {
-                if (copy.Destination.Type.Type is VectorType { IsScalable: true })
+                if (copy.Destination.Type.Type is VectorType vector && vector.IsScalable)
                     scalable++;
                 else
                     size = checked(size + ParallelCopyTempSlotSize(copy));
@@ -3371,7 +3372,7 @@ internal sealed class LinearScanRegisterAllocator
             return false;
 
         if (copy.Source.Kind == LirOperandKind.Register &&
-            copy.Source.Register is { RegisterClass: LirRegisterClass.Void or LirRegisterClass.Memory })
+            copy.Source.Register?.RegisterClass is LirRegisterClass.Void or LirRegisterClass.Memory)
         {
             return false;
         }
@@ -4074,7 +4075,7 @@ internal sealed class AllocationResult
             return false;
 
         if (copy.Source.Kind == LirOperandKind.Register &&
-            copy.Source.Register is { RegisterClass: LirRegisterClass.Void or LirRegisterClass.Memory })
+            copy.Source.Register?.RegisterClass is LirRegisterClass.Void or LirRegisterClass.Memory)
         {
             return false;
         }
@@ -4110,7 +4111,7 @@ internal sealed class AllocationResult
     {
         target = null!;
         var instructions = block.Instructions;
-        if (instructions.Length == 0 || instructions[^1] is not { Kind: LirInstructionKind.Jump, Target: LirBlock jumpTarget })
+        if (instructions.Length == 0 || instructions[^1].Kind != LirInstructionKind.Jump || instructions[^1].Target is not LirBlock jumpTarget)
             return false;
 
         for (var i = 0; i < instructions.Length - 1; i++)

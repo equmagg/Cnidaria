@@ -174,6 +174,6 @@ internal sealed class NameTable
                 return entry;
         }
 
-        return null;
+        return C.RVVectorType.IsBuiltinName(name) ? Global.Declare(name, NameKinds.Type) : null;
     }
 }

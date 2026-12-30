@@ -244,6 +244,8 @@ internal sealed partial class Binder
         if (template is not null)
             filter = null;
         ImmutableArray<Symbol> symbols = qualifier is null ? NameLookup.Lookup(_scope, text, filter) : LookupIn(qualifier, text, filter);
+        if (symbols.IsEmpty && (qualifier is null || qualifier == _global) && DeclareVectorName(text) is Symbol declared && (filter is null || filter(declared)))
+            symbols = [declared];
         if (symbols is [ParameterPackSymbol pack])
             symbols = [SelectElement(name, pack)];
         var result = new NameResult(text, symbols, qualified is not null, qualifier, HasErrors: false);

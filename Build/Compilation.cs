@@ -20,6 +20,7 @@ internal sealed class BuildCompileRequest
         string configuration,
         IReadOnlyList<BuildSource> sources,
         IReadOnlyList<BuildSource> nativeLibraries,
+        IReadOnlyList<BuildSource> references,
         IReadOnlyDictionary<string, string> properties,
         Func<string, byte[]> read,
         CancellationToken cancellationToken)
@@ -32,6 +33,7 @@ internal sealed class BuildCompileRequest
         Configuration = configuration;
         Sources = sources;
         NativeLibraries = nativeLibraries;
+        References = references;
         Properties = properties;
         _read = read;
         CancellationToken = cancellationToken;
@@ -45,6 +47,8 @@ internal sealed class BuildCompileRequest
     internal string Configuration { get; }
     internal IReadOnlyList<BuildSource> Sources { get; }
     internal IReadOnlyList<BuildSource> NativeLibraries { get; }
+    ///<summary>The metadata libraries of the same project that the sources use</summary>
+    internal IReadOnlyList<BuildSource> References { get; }
     internal IReadOnlyDictionary<string, string> Properties { get; }
     internal CancellationToken CancellationToken { get; }
 
@@ -69,6 +73,8 @@ internal static class BuildCompilation
             if (explicitCompiler.Equals("csharp", StringComparison.OrdinalIgnoreCase) ||
                 explicitCompiler.Equals("cs", StringComparison.OrdinalIgnoreCase))
                 return Language.Cs;
+            if (explicitCompiler.Equals("java", StringComparison.OrdinalIgnoreCase))
+                return Language.Java;
 
             if (explicitCompiler.Equals("python", StringComparison.OrdinalIgnoreCase) || explicitCompiler.Equals("py", StringComparison.OrdinalIgnoreCase))
                 return Language.Python;
@@ -83,6 +89,8 @@ internal static class BuildCompilation
             return Language.C;
         if (path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             return Language.Cs;
+        if (path.EndsWith(".java", StringComparison.OrdinalIgnoreCase))
+            return Language.Java;
         if (path.EndsWith(".rs", StringComparison.OrdinalIgnoreCase))
             return Language.Rust;
 
@@ -98,7 +106,7 @@ internal static class BuildCompilation
     internal static BuildBackend Backend(Language language) => language switch
     {
         Language.C or Language.Cpp or Language.Rust or Language.Python => BuildBackend.Unmanaged,
-        Language.Cs => BuildBackend.Managed,
+        Language.Cs or Language.Java => BuildBackend.Managed,
         _ => throw new ArgumentOutOfRangeException(nameof(language))
     };
 
@@ -112,6 +120,7 @@ internal static class BuildCompilation
                 Language.Cpp => CompileCpp(request),
                 Language.Rust => CompileRust(request),
                 Language.Cs => CompileCSharp(request),
+                Language.Java => CompileJava(request),
                 Language.Python => CompilePython(request),
                 _ => throw new ArgumentOutOfRangeException(nameof(language))
             };
@@ -137,6 +146,8 @@ internal static class BuildCompilation
         return CompileUnmanaged(request, sources, CreateUnmanagedOptions(request));
     }
 
+    private const string CppLibraryInitializer = "__cxx_global_init";
+
     private static BuildCompilerOutput CompileCpp(BuildCompileRequest request)
     {
         if (request.OutputKind == BuildOutputKind.Library)
@@ -151,14 +162,19 @@ internal static class BuildCompilation
                 Cpp.Compilation.CreatePreprocessorOptions(source.Path, compilationOptions.Target, options.IncludeFiles, options.IncludeSearchPaths, options.IncludeResolver, options.PredefinedMacros, request.CancellationToken))),
             compilationOptions);
         string[] diagnostics = [.. compilation.SyntaxTrees.SelectMany(tree => compilation.GetSemanticModel(tree).GetDiagnostics().Select(diagnostic => $"{tree.FilePath}: {diagnostic.GetMessage(tree.Text)}"))];
-        (ImmutableArray<C.GimpleTranslationUnit> units, ImmutableArray<IDiagnostic> lowering) = compilation.GetTranslationUnits();
+        // The loader of an ELF object calls the function that DT_INIT names
+        string? libraryInitializer = request.OutputKind == BuildOutputKind.SharedLibrary && request.OperatingSystem == OperatingSystemKind.Linux && !compilationOptions.Target.IsRegisterBytecode
+            ? CppLibraryInitializer
+            : null;
+        (ImmutableArray<C.GimpleTranslationUnit> units, ImmutableArray<IDiagnostic> lowering) = compilation.GetTranslationUnits(libraryInitializer);
         if (units.IsEmpty)
             return Emit([.. diagnostics, .. lowering.Skip(diagnostics.Length).Select(static diagnostic => diagnostic.Message)], null);
 
         BuildCompilerOutput output = CompileUnmanaged(
             request,
             [.. units, .. sources[false].Select(static source => new C.SourceFile(source.Path, Decode(source.Contents.Span)))],
-            options.WithLibraries(Cpp.StandardLibrary.CreateUnits(compilationOptions)));
+            options.WithLibraries(Cpp.StandardLibrary.CreateUnits(compilationOptions)),
+            libraryInitializer);
         return output with { Diagnostics = [.. diagnostics, .. output.Diagnostics] };
     }
 
@@ -189,7 +205,7 @@ internal static class BuildCompilation
             cancellationToken: request.CancellationToken);
     }
 
-    private static BuildCompilerOutput CompileUnmanaged(BuildCompileRequest request, IEnumerable<C.TranslationUnit> sources, C.StaticLinkerOptions options)
+    private static BuildCompilerOutput CompileUnmanaged(BuildCompileRequest request, IEnumerable<C.TranslationUnit> sources, C.StaticLinkerOptions options, string? initSymbol = null)
     {
         var target = options.CompilationOptions.Target;
         bool shared = request.OutputKind == BuildOutputKind.SharedLibrary;
@@ -202,7 +218,7 @@ internal static class BuildCompilation
             return Emit(result.Diagnostics.Select(x => x.ToString()), result.Program is null ? null :
                 shared ? request.OperatingSystem == OperatingSystemKind.Windows
                     ? result.Program.ToWindowsDynamicLibraryBytes(request.Module + ".dll")
-                    : result.Program.ToSharedObjectBytes("lib" + request.Module + ".so")
+                    : result.Program.ToSharedObjectBytes("lib" + request.Module + ".so", initSymbol: initSymbol)
                     : result.Program.ToExecutableBytes());
         }
         if (target.IsArm)
@@ -211,14 +227,14 @@ internal static class BuildCompilation
             return Emit(result.Diagnostics.Select(x => x.ToString()), result.Program is null ? null :
                 shared ? request.OperatingSystem == OperatingSystemKind.Windows
                     ? result.Program.ToWindowsDynamicLibraryBytes(request.Module + ".dll")
-                    : result.Program.ToSharedObjectBytes("lib" + request.Module + ".so")
+                    : result.Program.ToSharedObjectBytes("lib" + request.Module + ".so", initSymbol: initSymbol)
                     : result.Program.ToExecutableBytes());
         }
         if (target.IsRiscV)
         {
             var result = C.StaticLinker.LinkRiscV(sources, options);
             return Emit(result.Diagnostics.Select(x => x.ToString()), result.Program is null ? null :
-                shared ? result.Program.ToSharedObjectBytes("lib" + request.Module + ".so") : result.Program.ToExecutableBytes());
+                shared ? result.Program.ToSharedObjectBytes("lib" + request.Module + ".so", initSymbol: initSymbol) : result.Program.ToExecutableBytes());
         }
         if (target.IsRegisterBytecode)
         {
@@ -383,7 +399,7 @@ internal static class BuildCompilation
                 directive.Name.StartsWith("\\", StringComparison.Ordinal) || directive.Name.Contains(':'))
                 return false;
             var directories = new List<string>();
-            if (!directive.IsAngled && directive.CurrentFilePath is { Length: > 0 })
+            if (!directive.IsAngled && directive.CurrentFilePath?.Length > 0)
                 directories.Add(BuildPath.Directory(directive.CurrentFilePath));
             directories.AddRange(_search);
             foreach (var root in directories)
@@ -404,19 +420,76 @@ internal static class BuildCompilation
         }
     }
 
-    private static BuildCompilerOutput CompileCSharp(BuildCompileRequest request)
+    ///<summary>Returns the reason why a managed language cannot produce the requested output</summary>
+    private static string? CheckManagedOutput(BuildCompileRequest request)
     {
         if (request.OutputKind == BuildOutputKind.SharedLibrary)
-            return BuildCompilerOutput.Failure("The managed compiler cannot emit native shared libraries.");
-        if (request.OutputKind == BuildOutputKind.Library && request.NativeLibraries.Count != 0)
-            return BuildCompilerOutput.Failure("NativeReference requires a managed executable, not a metadata library.");
+            return "The managed compiler cannot emit native shared libraries.";
+
+        return request.OutputKind == BuildOutputKind.Library && request.NativeLibraries.Count != 0
+            ? "NativeReference requires a managed executable, not a metadata library."
+            : null;
+    }
+
+    private static string[]? GetNeededLibraries(BuildCompileRequest request, Cs.TargetInfo target)
+        => target.IsRegisterBytecode ? null : [.. request.NativeLibraries.Select(static l => System.IO.Path.GetFileName(l.Path))];
+
+    private static Cs.RegisterBytecodeLibrary[]? GetBytecodeLibraries(BuildCompileRequest request, Cs.TargetInfo target)
+        => target.IsRegisterBytecode ? [.. request.NativeLibraries.Select(static l => Cs.RegisterBytecodeLibrary.FromBytes(l.Contents.ToArray()))] : null;
+
+    private static ImmutableArray<Cs.EcmaMetadata> GetReferences(BuildCompileRequest request)
+        => [.. request.References.Select(static r => new Cs.EcmaMetadata(r.Contents.ToArray()))];
+
+    private static bool UsesJavaLibrary(Cs.EcmaMetadata module)
+        => Enumerable.Range(1, module.GetRowCount(Cs.MetadataTableKind.AssemblyRef)).Any(row => module.GetString(module.GetAssemblyRef(row).Name) == Java.StandardLibrary.ModuleName);
+
+    private static BuildCompilerOutput CompileJava(BuildCompileRequest request)
+    {
+        if (CheckManagedOutput(request) is string failure)
+            return BuildCompilerOutput.Failure(failure);
+
+        Cs.TargetInfo target = Cs.TargetInfo.ForArchitecture(request.Architecture, request.OperatingSystem, request.Features);
+        ImmutableArray<Java.SyntaxTree> trees = [.. request.Sources.Select(static s => Java.SyntaxTree.ParseText(Decode(s.Contents.Span), s.Path))];
+        string[] syntaxErrors = [.. trees.SelectMany(static t => t.Diagnostics.Select(d => $"{t.FilePath}: {d.GetMessage(t.Text)}"))];
+        if (syntaxErrors.Length != 0)
+            return Emit(syntaxErrors, null);
+
+        Java.Compilation compilation = Java.Compilation.Create(trees, new Java.CompilationOptions(target, request.CancellationToken, GetReferences(request)));
+        ImmutableArray<Java.SemanticDiagnostic> errors = compilation.GetDiagnostics();
+        if (!errors.IsEmpty)
+            return Emit(errors.Select(static d => d.ToString()), null);
+
+        bool library = request.OutputKind == BuildOutputKind.Library;
+        if (!library && compilation.EntryPoint is null)
+            return BuildCompilerOutput.Failure($"The Java module '{request.Module}' has no main method.");
+
+        byte[] module = Java.ModuleEmitter.Emit(compilation, request.Module, library);
+        if (library)
+            return Emit([], module);
+
+        var diagnostics = new List<IDiagnostic>();
+        byte[]? executable = Cs.CSharp.CompileModule(
+            module, compilation.GetReferences(), target, GetNeededLibraries(request, target), GetBytecodeLibraries(request, target),
+            diagnostics, request.CancellationToken);
+        return Emit(diagnostics.Select(static d => d.Message), executable);
+    }
+
+    private static BuildCompilerOutput CompileCSharp(BuildCompileRequest request)
+    {
+        if (CheckManagedOutput(request) is string failure)
+            return BuildCompilerOutput.Failure(failure);
+
         var sources = request.Sources.Select(s => (s.Path, Decode(s.Contents.Span))).ToImmutableArray();
         var target = Cs.TargetInfo.ForArchitecture(request.Architecture, request.OperatingSystem, request.Features);
+        ImmutableArray<Cs.EcmaMetadata> references = GetReferences(request);
+        if (references.Any(UsesJavaLibrary))
+            references = references.Insert(0, Java.StandardLibrary.GetLibrary(target));
         request.CancellationToken.ThrowIfCancellationRequested();
         var (bytes, diagnostics) = Cs.CSharp.CompileProjectSources(sources, target,
             library: request.OutputKind == BuildOutputKind.Library, moduleName: request.Module,
-            neededLibraries: target.IsRegisterBytecode ? null : request.NativeLibraries.Select(l => System.IO.Path.GetFileName(l.Path)).ToArray(),
-            bytecodeLibraries: target.IsRegisterBytecode ? request.NativeLibraries.Select(l => Cs.RegisterBytecodeLibrary.FromBytes(l.Contents.ToArray())).ToArray() : null,
+            neededLibraries: GetNeededLibraries(request, target),
+            bytecodeLibraries: GetBytecodeLibraries(request, target),
+            references: references,
             cancellationToken: request.CancellationToken);
         return new BuildCompilerOutput(bytes, diagnostics.Select(d => d.Message).ToArray());
     }

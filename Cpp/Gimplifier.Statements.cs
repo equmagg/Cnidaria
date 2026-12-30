@@ -398,14 +398,14 @@ internal sealed partial class Gimplifier
 
         if (type.Type is ReferenceTypeSymbol)
             return AddressOf(LowerPlace(expression), WithoutQualifiers(Translate(type)));
-        if (type.Type is not ClassSymbol @class)
-            return Convert(LowerValue(expression), WithoutQualifiers(Translate(type)));
-
         if (_state.ResultAddress is not null)
         {
-            Initialize(Dereference(_state.ResultAddress, GetClass(@class).Type), expression);
+            Initialize(Dereference(_state.ResultAddress, WithoutQualifiers(Translate(type))), expression);
             return null;
         }
+
+        if (type.Type is not ClassSymbol)
+            return Convert(LowerValue(expression), WithoutQualifiers(Translate(type)));
 
         C.GimplePlace result = CreateObject(type, "result");
         Initialize(result, expression);

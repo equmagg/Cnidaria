@@ -348,7 +348,11 @@ namespace Cnidaria.Cs
                 if (e.Identifier.Span.Length != 0)
                     name = e.Identifier.ValueText;
 
-                if (!string.IsNullOrEmpty(name) && !seen.Add(name!))
+                if (!string.IsNullOrEmpty(name) && !CheckTupleElementName(name, i, e.Identifier.Span, context, diagnostics))
+                {
+                    name = null;
+                }
+                else if (!string.IsNullOrEmpty(name) && !seen.Add(name))
                 {
                     diagnostics.Add(new Diagnostic(
                         "CN_TUPNAME000",
@@ -360,6 +364,21 @@ namespace Cnidaria.Cs
                 names.Add(name);
             }
             return context.Compilation.CreateTupleType(types.ToImmutable(), names.ToImmutable());
+        }
+        internal static bool CheckTupleElementName(string name, int index, TextSpan span, BindingContext context, DiagnosticBag diagnostics)
+        {
+            int position = TupleTypeSymbol.GetReservedPosition(name);
+            if (position < 0 || position == index + 1)
+                return true;
+
+            diagnostics.Add(new Diagnostic(
+                "CN_TUPNAME001",
+                DiagnosticSeverity.Error,
+                position == 0
+                    ? $"Tuple element name '{name}' is disallowed at any position."
+                    : $"Tuple element name '{name}' is only allowed at position {position}.",
+                new Location(context.SemanticModel.SyntaxTree, span)));
+            return false;
         }
         private TypeSymbol BindRefType(RefTypeSyntax rt, BindingContext context, DiagnosticBag diagnostics)
         {
@@ -717,7 +736,15 @@ namespace Cnidaria.Cs
             var current = new List<Symbol>(capacity: 8);
             int startIndex = 0;
 
-            if (imports.TryGetAlias(parts[0].Name, out var alias))
+            if (parts[0].Syntax is AliasQualifiedNameSyntax aliasQualified)
+            {
+                if (BindAliasQualifier(aliasQualified.Alias, imports, context, diagnostics) is not Symbol qualifier)
+                    return new ErrorTypeSymbol(parts[0].Name, containing: null, ImmutableArray<Location>.Empty);
+
+                current.Add(qualifier);
+                startIndex = 1;
+            }
+            else if (imports.TryGetAlias(parts[0].Name, out var alias))
             {
                 current.Add(alias!.Target);
                 startIndex = 1;
@@ -805,14 +832,14 @@ namespace Cnidaria.Cs
             if (typeCandidates.Length > 1)
             {
                 diagnostics.Add(new Diagnostic("CN_TYPE_NAME002", DiagnosticSeverity.Error,
-                    $"Type name '{name}' is ambiguous.",
+                    $"Type name '{string.Join(".", parts.Select(static p => p.Name))}' is ambiguous.",
                     new Location(context.SemanticModel.SyntaxTree, name.Span)));
 
                 return new ErrorTypeSymbol("ambiguous", containing: null, ImmutableArray<Location>.Empty);
             }
 
             diagnostics.Add(new Diagnostic("CN_TYPE_NAME003", DiagnosticSeverity.Error,
-                $"'{name}' does not name a type.",
+                $"'{string.Join(".", parts.Select(static p => p.Name))}' does not name a type.",
                 new Location(context.SemanticModel.SyntaxTree, name.Span)));
 
             return new ErrorTypeSymbol("not-a-type", containing: null, ImmutableArray<Location>.Empty);
@@ -863,7 +890,15 @@ namespace Cnidaria.Cs
                     return typeParameter;
             }
 
-            if (imports.TryGetAlias(parts[0].Name, out var alias))
+            if (parts[0].Syntax is AliasQualifiedNameSyntax aliasQualified)
+            {
+                if (BindAliasQualifier(aliasQualified.Alias, imports, context, diagnostics) is not Symbol qualifier)
+                    return null;
+
+                current.Add(qualifier);
+                startIndex = 1;
+            }
+            else if (imports.TryGetAlias(parts[0].Name, out var alias))
             {
                 current.Add(alias!.Target);
                 startIndex = 1;
@@ -895,6 +930,8 @@ namespace Cnidaria.Cs
                     diagnostics.Add(new Diagnostic("CN_NSORTYPE001", DiagnosticSeverity.Error,
                         $"Name '{first.Name}' not found.",
                         new Location(context.SemanticModel.SyntaxTree, first.Syntax.Span)));
+
+                    return null;
                 }
                 current = next;
                 startIndex = 1;
@@ -927,12 +964,36 @@ namespace Cnidaria.Cs
                 return current[0];
 
             diagnostics.Add(new Diagnostic("CN_NSORTYPE002", DiagnosticSeverity.Error,
-                $"Name '{expr}' is ambiguous.",
+                $"Name '{string.Join(".", parts.Select(static p => p.Name))}' is ambiguous.",
                 new Location(context.SemanticModel.SyntaxTree, expr.Span)));
 
             return null;
         }
 
+        private Symbol? BindAliasQualifier(IdentifierNameSyntax alias, Imports imports, BindingContext context, DiagnosticBag diagnostics)
+        {
+            if (alias.Identifier.Kind == SyntaxKind.GlobalKeyword)
+                return _compilation.GlobalNamespace;
+
+            string name = alias.Identifier.ValueText ?? "";
+            if (imports.TryGetAlias(name, out AliasSymbol? symbol))
+            {
+                if (symbol!.Target is NamespaceSymbol)
+                    return symbol.Target;
+
+                diagnostics.Add(new Diagnostic("CN_ALIAS002", DiagnosticSeverity.Error,
+                    $"Alias '{name}' cannot be used with '::' since the alias references a type, use '.' instead.",
+                    new Location(context.SemanticModel.SyntaxTree, alias.Span)));
+                return null;
+            }
+
+            diagnostics.Add(new Diagnostic("CN_ALIAS001", DiagnosticSeverity.Error,
+                $"Alias '{name}' not found.",
+                new Location(context.SemanticModel.SyntaxTree, alias.Span)));
+            return null;
+        }
+
+        // The first part of a name with an alias qualifier is the qualifier itself
         private static List<ExprPart> CollectExprParts(ExpressionSyntax expr)
         {
             var parts = new List<ExprPart>(capacity: 4);
@@ -949,6 +1010,11 @@ namespace Cnidaria.Cs
 
                     case GenericNameSyntax g:
                         dst.Add(new ExprPart(g.Identifier.ValueText ?? "", g.TypeArgumentList.Arguments.Count, g, g.TypeArgumentList));
+                        return;
+
+                    case AliasQualifiedNameSyntax a:
+                        dst.Add(new ExprPart(a.Alias.Identifier.ValueText ?? "", 0, a, typeArgListOpt: null));
+                        Collect(a.Name, dst);
                         return;
 
                     case MemberAccessExpressionSyntax ma:
@@ -993,6 +1059,11 @@ namespace Cnidaria.Cs
                     case QualifiedNameSyntax q:
                         Collect(q.Left, dst);
                         Collect(q.Right, dst);
+                        return;
+
+                    case AliasQualifiedNameSyntax a:
+                        dst.Add(new NamePart(a.Alias.Identifier.ValueText ?? "", 0, a, typeArgListOpt: null));
+                        Collect(a.Name, dst);
                         return;
 
                     default:

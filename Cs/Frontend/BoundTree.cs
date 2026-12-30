@@ -205,14 +205,12 @@ namespace Cnidaria.Cs
     internal sealed class BoundClosureCellCreationExpression : BoundExpression
     {
         public override BoundNodeKind Kind => BoundNodeKind.ClosureCellCreation;
-        public TypeSymbol ValueType { get; }
         public BoundExpression InitialValue { get; }
 
-        public BoundClosureCellCreationExpression(SyntaxNode syntax, TypeSymbol cellType, TypeSymbol valueType, BoundExpression initialValue)
+        public BoundClosureCellCreationExpression(SyntaxNode syntax, TypeSymbol cellType, BoundExpression initialValue)
             : base(syntax)
         {
             Type = cellType;
-            ValueType = valueType;
             InitialValue = initialValue;
             ConstantValueOpt = Optional<object>.None;
             HasErrors = initialValue.HasErrors;
@@ -287,7 +285,7 @@ namespace Cnidaria.Cs
         public ImmutableArray<string?> ElementNames { get; }
 
         public BoundTupleExpression(
-            TupleExpressionSyntax syntax,
+            ExpressionSyntax syntax,
             TupleTypeSymbol type,
             ImmutableArray<BoundExpression> elements,
             ImmutableArray<string?> elementNames,
@@ -508,6 +506,8 @@ namespace Cnidaria.Cs
     {
         public override BoundNodeKind Kind => BoundNodeKind.RefExpression;
         public BoundExpression Operand { get; }
+        /// <summary>True for `out var x`, whose operand is the local it declares</summary>
+        public bool DeclaresOperand { get; init; }
 
         public BoundRefExpression(SyntaxNode syntax, TypeSymbol byRefType, BoundExpression operand)
             : base(syntax)
@@ -924,6 +924,15 @@ namespace Cnidaria.Cs
     {
         public override BoundNodeKind Kind => BoundNodeKind.TypeOfExpression;
         public TypeSymbol OperandType { get; }
+        /// <summary>The operand leaves its type arguments out, as List&lt;&gt; does, and means the generic definition</summary>
+        public bool IsUnboundGeneric => Syntax is TypeOfExpressionSyntax typeOf && IsUnbound(typeOf.Type);
+        private static bool IsUnbound(TypeSyntax type) => type switch
+        {
+            GenericNameSyntax generic => generic.IsUnboundGenericName,
+            QualifiedNameSyntax qualified => IsUnbound(qualified.Left) || IsUnbound(qualified.Right),
+            AliasQualifiedNameSyntax aliased => IsUnbound(aliased.Name),
+            _ => false,
+        };
         public BoundTypeOfExpression(SyntaxNode syntax, TypeSymbol resultType, TypeSymbol operandType)
             : base(syntax)
         {
@@ -1507,7 +1516,7 @@ namespace Cnidaria.Cs
         public LabelSymbol ContinueLabel { get; }
 
         public BoundForEachStatement(
-            ForEachStatementSyntax syntax,
+            StatementSyntax syntax,
             BoundForEachEnumeratorKind enumeratorKind,
             LocalSymbol iterationVariable,
             BoundExpression collection,
@@ -1567,7 +1576,7 @@ namespace Cnidaria.Cs
         public BoundBlockStatement? FinallyBlockOpt { get; }
 
         public BoundTryStatement(
-            TryStatementSyntax syntax,
+            SyntaxNode syntax,
             BoundBlockStatement tryBlock,
             ImmutableArray<BoundCatchBlock> catchBlocks,
             BoundBlockStatement? finallyBlockOpt)
@@ -1601,7 +1610,7 @@ namespace Cnidaria.Cs
         public BoundExpression? FilterOpt { get; }
         public BoundBlockStatement Body { get; }
         public BoundCatchBlock(
-        CatchClauseSyntax syntax,
+        SyntaxNode syntax,
         TypeSymbol exceptionType,
         LocalSymbol? exceptionLocalOpt,
         BoundExpression? filterOpt,

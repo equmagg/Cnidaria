@@ -303,7 +303,7 @@ public static class RiscVElfWriter
     {
         foreach (var instruction in program.Text.Instructions)
         {
-            if (instruction.Symbol is { Length: > 0 } symbol)
+            if (instruction.Symbol is string symbol && symbol.Length > 0)
                 yield return symbol;
         }
         foreach (var relocation in program.Text.Relocations)

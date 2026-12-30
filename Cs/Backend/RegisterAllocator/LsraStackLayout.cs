@@ -1110,13 +1110,12 @@ namespace Cnidaria.Cs
             private void AllocateArgumentSlots(ImmutableArray<StackFrameSlot>.Builder slots, ref int cursor)
             {
                 var argTypes = _method.GenTreeMethod.ArgTypes;
-                int hiddenReturnBufferHomeIndex = argTypes.Length;
                 if (MachineAbi.RequiresHiddenReturnBuffer(_method.GenTreeMethod.RuntimeMethod, Target))
                 {
                     cursor = AlignUp(cursor, Target.PointerSize);
                     slots.Add(new StackFrameSlot(
                         StackFrameSlotKind.Argument,
-                        hiddenReturnBufferHomeIndex,
+                        StackFrameSlot.HiddenReturnBufferIndex,
                         cursor,
                         Target.PointerSize,
                         Target.PointerSize,

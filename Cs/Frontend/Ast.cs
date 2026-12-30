@@ -289,6 +289,7 @@ namespace Cnidaria.Cs
     public sealed class CompilationUnitSyntax : SyntaxNode
     {
         public ImmutableArray<PragmaWarningDirective> PragmaWarnings { get; init; } = ImmutableArray<PragmaWarningDirective>.Empty;
+        internal ImmutableArray<AnonymousObjectCreationExpressionSyntax> AnonymousObjects { get; init; } = ImmutableArray<AnonymousObjectCreationExpressionSyntax>.Empty;
         public SyntaxList<AttributeListSyntax> AttributeLists { get; }
         public SyntaxList<ExternAliasDirectiveSyntax> Externs { get; }
         public SyntaxList<UsingDirectiveSyntax> Usings { get; }

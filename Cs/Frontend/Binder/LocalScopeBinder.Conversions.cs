@@ -65,7 +65,23 @@ namespace Cnidaria.Cs
             var standard = ClassifyConversion(expr, target, context.Compilation.Target);
             if (standard.Exists)
                 return standard;
+            if (expr.Type is TupleTypeSymbol sourceTuple && target is TupleTypeSymbol targetTuple && sourceTuple.Cardinality == targetTuple.Cardinality)
+                return ClassifyTupleElements(expr, sourceTuple, targetTuple, context);
             return ClassifyUserDefinedConversion(expr, target, context);
+        }
+
+        // Lambdas, method groups and user-defined operators need the context to convert
+        private Conversion ClassifyTupleElements(BoundExpression expr, TupleTypeSymbol source, TupleTypeSymbol target, BindingContext context)
+        {
+            bool allImplicit = true;
+            for (int i = 0; i < source.Cardinality; i++)
+            {
+                Conversion element = ClassifyConversion(GetTupleElement(expr.Syntax, expr, source, i), target.ElementTypes[i], context);
+                if (!element.Exists)
+                    return new Conversion(ConversionKind.None);
+                allImplicit &= element.IsImplicit;
+            }
+            return new Conversion(allImplicit ? ConversionKind.ImplicitTuple : ConversionKind.ExplicitTuple);
         }
         // User-defined candidates are collected from both source and destination types
         private Conversion ClassifyUserDefinedConversion(BoundExpression expr, TypeSymbol target, BindingContext context)
@@ -212,16 +228,6 @@ namespace Cnidaria.Cs
                     }
                     return true;
 
-                case (TupleTypeSymbol aa, TupleTypeSymbol bb):
-                    if (aa.ElementTypes.Length != bb.ElementTypes.Length)
-                        return false;
-                    for (int i = 0; i < aa.ElementTypes.Length; i++)
-                    {
-                        if (!AreSameType(aa.ElementTypes[i], bb.ElementTypes[i]))
-                            return false;
-                    }
-                    return true;
-
                 case (NamedTypeSymbol aa, NamedTypeSymbol bb):
                     if (!ReferenceEquals(aa.OriginalDefinition, bb.OriginalDefinition))
                         return false;
@@ -364,7 +370,7 @@ namespace Cnidaria.Cs
                 // Nullable<S> to Nullable<T>
                 if (TryGetSystemNullableInfo(expr.Type, out _, out var fromUnderlying))
                 {
-                    var dummy = new BoundTypeOnlyExpression((ExpressionSyntax)expr.Syntax, fromUnderlying);
+                    var dummy = new BoundTypeOnlyExpression(SyntheticExpression(expr.Syntax), fromUnderlying);
                     var underlyingConv = ClassifyConversion(dummy, targetUnderlying);
                     if (!underlyingConv.Exists)
                         return new Conversion(ConversionKind.None);
@@ -462,7 +468,7 @@ namespace Cnidaria.Cs
                 {
                     for (int i = 0; i < toTuple.ElementTypes.Length; i++)
                     {
-                        var dummy = new BoundTypeOnlyExpression((ExpressionSyntax)expr.Syntax, fromTuple.ElementTypes[i]);
+                        var dummy = new BoundTypeOnlyExpression(SyntheticExpression(expr.Syntax), fromTuple.ElementTypes[i]);
                         var ec = ClassifyConversion(dummy, toTuple.ElementTypes[i]);
                         if (!ec.Exists)
                             return new Conversion(ConversionKind.None);
@@ -567,13 +573,6 @@ namespace Cnidaria.Cs
 
             return new Conversion(ConversionKind.None);
 
-            static bool IsIntegralConstantSource(SpecialType t) => t is
-                SpecialType.System_Int8 or SpecialType.System_UInt8 or
-                SpecialType.System_Int16 or SpecialType.System_UInt16 or
-                SpecialType.System_Char or
-                SpecialType.System_Int32 or SpecialType.System_UInt32 or
-                SpecialType.System_Int64 or SpecialType.System_UInt64;
-
             static SpecialType GetEnumOrSelfNumericSpecialType(TypeSymbol t)
             {
                 if (t is NamedTypeSymbol nt && nt.TypeKind == TypeKind.Enum)
@@ -647,10 +646,13 @@ namespace Cnidaria.Cs
                 if (!expr.ConstantValueOpt.HasValue)
                     return false;
 
-                if (!IsIntegralConstantSource(expr.Type.SpecialType))
-                    return false;
-
-                if (!IsIntegral(target.SpecialType))
+                bool isSupported = expr.Type.SpecialType switch
+                {
+                    SpecialType.System_Int32 => IsIntegral(target.SpecialType) && target.SpecialType != SpecialType.System_Char,
+                    SpecialType.System_Int64 => target.SpecialType == SpecialType.System_UInt64,
+                    _ => false,
+                };
+                if (!isSupported)
                     return false;
 
                 if (!TryToDecimal(expr.ConstantValueOpt.Value!, out var value))

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 
@@ -652,6 +653,8 @@ namespace Cnidaria.Cs
         public abstract Symbol? ContainingSymbol { get; }
         public abstract ImmutableArray<Location> Locations { get; }
         public virtual Accessibility DeclaredAccessibility => Accessibility.NotApplicable;
+        /// <summary>Accessibility written to metadata, wider where a language permits more access than the runtime does</summary>
+        internal virtual Accessibility MetadataAccessibility => DeclaredAccessibility;
         public virtual ImmutableArray<SyntaxReference> DeclaringSyntaxReferences => ImmutableArray<SyntaxReference>.Empty;
         public virtual ImmutableArray<AttributeData> GetAttributes() => ImmutableArray<AttributeData>.Empty;
         public virtual bool IsFromMetadata => false;
@@ -706,6 +709,8 @@ namespace Cnidaria.Cs
         public virtual SpecialType SpecialType => SpecialType.None;
         public virtual TypeSymbol? BaseType => null;
         public virtual ImmutableArray<TypeSymbol> Interfaces => ImmutableArray<TypeSymbol>.Empty;
+        /// <summary>Replaces the type parameters inside a type that has no counterpart in metadata</summary>
+        internal virtual TypeSymbol SubstituteTypeParameters(TypeManager types, ImmutableDictionary<TypeParameterSymbol, TypeSymbol> map) => this;
     }
     /// <summary>Represents the typeless null literal during binding</summary>
     internal sealed class NullTypeSymbol : TypeSymbol
@@ -790,6 +795,9 @@ namespace Cnidaria.Cs
         {
         }
         internal virtual IEnumerable<NamedTypeSymbol> GetNestedTypes() => GetMembers().OfType<NamedTypeSymbol>();
+        /// <summary>The type initializer runs at the first access to a member and never earlier</summary>
+        internal virtual bool HasPreciseInitializer => GetMembers().Any(static m => m is MethodSymbol method && method.IsStatic &&
+            method.Parameters.Length == 0 && method.Name == ".cctor" && !method.DeclaringSyntaxReferences.IsDefaultOrEmpty);
         public abstract int Arity { get; }
         public virtual bool IsSealed => false;
         public virtual bool IsAbstract => false;
@@ -888,7 +896,7 @@ namespace Cnidaria.Cs
                 if (!constraint.IsReferenceType || constraint.Kind == SymbolKind.Error)
                     continue;
 
-                if (constraint is NamedTypeSymbol { TypeKind: TypeKind.Interface })
+                if (constraint is NamedTypeSymbol named && named.TypeKind == TypeKind.Interface)
                     continue;
 
                 if (constraint.SpecialType is
@@ -1121,97 +1129,7 @@ namespace Cnidaria.Cs
         public ByRefTypeSymbol(TypeSymbol elementType)
             => ElementType = elementType;
     }
-    /// <summary>Represents a tuple type with element types and optional names</summary>
-    public sealed class TupleTypeSymbol : NamedTypeSymbol
-    {
-        private readonly TypeSymbol _baseType;
-
-        private ImmutableArray<Symbol> _members;
-        private bool _membersInitialized;
-        public override Symbol? ContainingSymbol => null;
-        public override ImmutableArray<Location> Locations => ImmutableArray<Location>.Empty;
-
-        public override TypeKind TypeKind => TypeKind.Struct;
-        public override int Arity => 0;
-        public override ImmutableArray<TypeParameterSymbol> TypeParameters => ImmutableArray<TypeParameterSymbol>.Empty;
-
-        public override bool IsReferenceType => false;
-        public override bool IsValueType => true;
-        public override TypeSymbol? BaseType => _baseType;
-
-        public ImmutableArray<TypeSymbol> ElementTypes { get; }
-        public ImmutableArray<string?> ElementNames { get; }
-        public int Cardinality => ElementTypes.Length;
-
-        public override string Name
-        {
-            get
-            {
-                if (ElementTypes.IsDefaultOrEmpty)
-                    return "()";
-
-                var sb = new StringBuilder();
-                sb.Append('(');
-                for (int i = 0; i < ElementTypes.Length; i++)
-                {
-                    if (i != 0) sb.Append(", ");
-                    sb.Append(ElementTypes[i].Name);
-
-                    var n = ElementNames.IsDefault ? null : ElementNames[i];
-                    if (!string.IsNullOrEmpty(n))
-                    {
-                        sb.Append(' ');
-                        sb.Append(n);
-                    }
-                }
-                sb.Append(')');
-                return sb.ToString();
-            }
-        }
-
-        internal TupleTypeSymbol(
-            ImmutableArray<TypeSymbol> elementTypes,
-            ImmutableArray<string?> elementNames,
-            TypeSymbol baseType)
-        {
-            ElementTypes = elementTypes;
-            ElementNames = elementNames;
-            _baseType = baseType;
-        }
-
-        public override ImmutableArray<Symbol> GetMembers()
-        {
-            if (_membersInitialized)
-                return _members;
-
-            _membersInitialized = true;
-
-            if (ElementTypes.IsDefaultOrEmpty)
-            {
-                _members = ImmutableArray<Symbol>.Empty;
-                return _members;
-            }
-
-            var b = ImmutableArray.CreateBuilder<Symbol>(ElementTypes.Length * 2);
-
-            for (int i = 0; i < ElementTypes.Length; i++)
-            {
-                string itemName = "Item" + (i + 1).ToString();
-                b.Add(new TupleElementFieldSymbol(itemName, this, i, ElementTypes[i]));
-
-                var n = ElementNames.IsDefault ? null : ElementNames[i];
-                if (!string.IsNullOrEmpty(n) && n != itemName)
-                    b.Add(new TupleElementFieldSymbol(n!, this, i, ElementTypes[i]));
-            }
-
-            _members = b.ToImmutable();
-            return _members;
-        }
-
-        public override ImmutableArray<NamedTypeSymbol> GetTypeMembers(string name, int arity)
-            => ImmutableArray<NamedTypeSymbol>.Empty;
-    }
-    /// <summary>Exposes one tuple element as a field symbol</summary>
+    /// <summary>Names a tuple element that has no field of that name in the ValueTuple holding it</summary>
     internal sealed class TupleElementFieldSymbol : FieldSymbol
     {
         public override string Name { get; }
@@ -1225,12 +1143,12 @@ namespace Cnidaria.Cs
 
         public int ElementIndex { get; }
 
-        public TupleElementFieldSymbol(string name, TupleTypeSymbol containingTuple, int elementIndex, TypeSymbol elementType)
+        public TupleElementFieldSymbol(string name, TupleTypeSymbol containingTuple, int elementIndex)
         {
             Name = name;
             ContainingSymbol = containingTuple;
             ElementIndex = elementIndex;
-            Type = elementType;
+            Type = containingTuple.ElementTypes[elementIndex];
         }
     }
     /// <summary>Represents an unresolved or invalid type while preserving binding progress</summary>
@@ -1539,6 +1457,7 @@ namespace Cnidaria.Cs
         internal virtual ExtensionMemberInfo? ExtensionMember => null;
         public sealed override SymbolKind Kind => SymbolKind.Method;
         public abstract TypeSymbol ReturnType { get; }
+        internal virtual string MetadataName => IsConstructor ? (IsStatic ? ".cctor" : ".ctor") : Name;
         public virtual bool ReturnsByRefReadonly => false;
         public virtual bool IsInitOnly => DeclaringSyntaxReferences.Any(r => r.Node.Kind == SyntaxKind.InitAccessorDeclaration);
         public abstract ImmutableArray<ParameterSymbol> Parameters { get; }
@@ -2545,12 +2464,12 @@ namespace Cnidaria.Cs
 
 
                 default:
-                    return type;
+                    return type.SubstituteTypeParameters(types, map);
             }
         }
     }
     /// <summary>Projects a named type through substitutions from its containing type</summary>
-    internal sealed class SubstitutedNamedTypeSymbol : NamedTypeSymbol
+    public class SubstitutedNamedTypeSymbol : NamedTypeSymbol
     {
         private readonly TypeManager _types;
 
@@ -2567,7 +2486,7 @@ namespace Cnidaria.Cs
         private ImmutableArray<Symbol> _members;
         private ImmutableArray<Symbol> _originalMembers;
 
-        private bool _baseInitialized;
+        private TypeSymbol? _originalBaseType;
         private TypeSymbol? _baseType;
 
         private ImmutableArray<TypeSymbol> _lazyInterfaces;
@@ -2579,7 +2498,7 @@ namespace Cnidaria.Cs
         public override bool IsReadOnlyStruct => _originalDefinition.IsReadOnlyStruct;
         public override bool IsRecord => _originalDefinition.IsRecord;
         public override bool IsAbstract => _originalDefinition.IsAbstract;
-        public SubstitutedNamedTypeSymbol(
+        internal SubstitutedNamedTypeSymbol(
             TypeManager types,
             NamedTypeSymbol originalDefinition,
             NamedTypeSymbol? containingTypeOpt,
@@ -2656,9 +2575,9 @@ namespace Cnidaria.Cs
         {
             get
             {
-                if (_baseInitialized) return _baseType;
-                _baseInitialized = true;
                 var bt = _originalDefinition.BaseType;
+                if (ReferenceEquals(bt, _originalBaseType)) return _baseType;
+                _originalBaseType = bt;
                 _baseType = bt is null ? null : TypeSubstituter.Substitute(bt, _types, SubstitutionMap);
                 return _baseType;
             }
@@ -2718,6 +2637,110 @@ namespace Cnidaria.Cs
                 b.Add(_types.SubstituteNamedType(nested[i], this));
 
             return b.ToImmutable();
+        }
+    }
+    /// <summary>A ValueTuple instance as a tuple, with the names its elements may have</summary>
+    public sealed class TupleTypeSymbol : SubstitutedNamedTypeSymbol
+    {
+        /// <summary>Elements past the seventh live in a tuple of their own, the field Rest</summary>
+        internal const int RestIndex = 7;
+
+        private ImmutableArray<Symbol> _declaredMembers;
+        private ImmutableArray<Symbol> _members;
+
+        public ImmutableArray<TypeSymbol> ElementTypes { get; }
+        public ImmutableArray<string?> ElementNames { get; }
+        public int Cardinality => ElementTypes.Length;
+
+        public override string Name
+        {
+            get
+            {
+                if (Cardinality == 1)
+                    return base.Name;
+
+                var sb = new StringBuilder();
+                sb.Append('(');
+                for (int i = 0; i < Cardinality; i++)
+                {
+                    if (i != 0) sb.Append(", ");
+                    sb.Append(ElementTypes[i].Name);
+                    if (ElementNames[i] is string name)
+                        sb.Append(' ').Append(name);
+                }
+                return sb.Append(')').ToString();
+            }
+        }
+
+        internal TupleTypeSymbol(
+            TypeManager types,
+            NamedTypeSymbol definition,
+            ImmutableArray<TypeSymbol> typeArguments,
+            ImmutableDictionary<TypeParameterSymbol, TypeSymbol> substitutionMap,
+            ImmutableArray<TypeSymbol> elementTypes,
+            ImmutableArray<string?> elementNames)
+            : base(types, definition, containingTypeOpt: null, typeArguments, substitutionMap)
+        {
+            ElementTypes = elementTypes;
+            ElementNames = elementNames;
+        }
+
+        public override ImmutableArray<Symbol> GetMembers()
+        {
+            ImmutableArray<Symbol> declared = base.GetMembers();
+            if (_declaredMembers == declared)
+                return _members;
+
+            var members = declared.ToBuilder();
+            for (int i = 0; i < Cardinality; i++)
+            {
+                string itemName = ItemName(i);
+                if (i >= RestIndex)
+                    members.Add(new TupleElementFieldSymbol(itemName, this, i));
+                if (ElementNames[i] is string name && name != itemName)
+                    members.Add(new TupleElementFieldSymbol(name, this, i));
+            }
+
+            _declaredMembers = declared;
+            return _members = members.ToImmutable();
+        }
+
+        internal FieldSymbol GetElement(int index) => GetField(ItemName(index));
+
+        internal FieldSymbol GetField(string name)
+        {
+            foreach (Symbol member in GetMembers())
+            {
+                if (member is FieldSymbol field && field.Name == name)
+                    return field;
+            }
+            throw new InvalidOperationException($"Field '{name}' not found in '{Name}'.");
+        }
+
+        private static string ItemName(int index) => "Item" + (index + 1).ToString();
+
+        /// <summary>The elements of a ValueTuple with these type arguments, or default if its eighth is not a tuple</summary>
+        internal static ImmutableArray<TypeSymbol> GetElementTypes(ImmutableArray<TypeSymbol> typeArguments)
+        {
+            if (typeArguments.Length <= RestIndex)
+                return typeArguments;
+
+            return typeArguments[RestIndex] is TupleTypeSymbol rest
+                ? typeArguments.RemoveAt(RestIndex).AddRange(rest.ElementTypes)
+                : default;
+        }
+
+        /// <summary>The only position where an element may have a name that ValueTuple declares, 0 for nowhere, or -1 for any other name</summary>
+        internal static int GetReservedPosition(string name)
+        {
+            if (name is "CompareTo" or "Deconstruct" or "Equals" or "GetHashCode" or "Rest" or "ToString")
+                return 0;
+
+            return name.StartsWith("Item", StringComparison.Ordinal) &&
+                int.TryParse(name.AsSpan(4), NumberStyles.None, CultureInfo.InvariantCulture, out int position) &&
+                position > 0 && ItemName(position - 1) == name
+                ? position
+                : -1;
         }
     }
     /// <summary>Projects a field through its containing type substitutions</summary>
@@ -2972,6 +2995,10 @@ namespace Cnidaria.Cs
         public override bool IsAsync => _definition.IsAsync;
         public override bool IsExtern => _definition.IsExtern;
         public override bool IsExtensionMethod => _definition.IsExtensionMethod;
+        public override bool IsVirtual => _definition.IsVirtual;
+        public override bool IsAbstract => _definition.IsAbstract;
+        public override bool IsOverride => _definition.IsOverride;
+        public override bool IsSealed => _definition.IsSealed;
         public override ImmutableArray<TypeParameterSymbol> TypeParameters => _definition.TypeParameters;
         internal override ExtensionMemberInfo? ExtensionMember => _definition.ExtensionMember;
 
@@ -3380,6 +3407,7 @@ namespace Cnidaria.Cs
         public override TypeSymbol Type { get; }
         public override bool IsStatic { get; }
         public override bool IsConst { get; }
+        public override bool IsReadOnly { get; }
         public override Optional<object> ConstantValueOpt { get; }
 
         public ExternalFieldSymbol(
@@ -3388,6 +3416,7 @@ namespace Cnidaria.Cs
             TypeSymbol type,
             bool isStatic,
             bool isConst,
+            bool isReadOnly,
             Accessibility declaredAccessibility,
             Optional<object> constantValueOpt)
         {
@@ -3396,6 +3425,7 @@ namespace Cnidaria.Cs
             Type = type;
             IsStatic = isStatic;
             IsConst = isConst;
+            IsReadOnly = isReadOnly;
             DeclaredAccessibility = declaredAccessibility;
             ConstantValueOpt = isConst ? constantValueOpt : Optional<object>.None;
         }

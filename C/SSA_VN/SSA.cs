@@ -161,7 +161,7 @@ public sealed class GimplePipelineResult
         var members = ImmutableArray.CreateBuilder<GimpleNode>(InputTree.Members.Length);
         foreach (GimpleNode member in InputTree.Members)
         {
-            if (member is GimpleFunctionDefinition { Symbol: FunctionSymbol function } && symbols.Contains(function))
+            if (member is GimpleFunctionDefinition gimpleFunctionDefinition && gimpleFunctionDefinition.Symbol is FunctionSymbol function && symbols.Contains(function))
                 continue;
 
             if (member is not GimpleGlobalDeclaration global)
@@ -1056,7 +1056,7 @@ internal static class SsaRewriting
         {
             GimpleName? result = statement switch
             {
-                GimpleAssignStatement { Lhs: GimpleName name } => name,
+                GimpleAssignStatement assign when assign.Lhs is GimpleName name => name,
                 GimpleVectorStatement vector => vector.Result,
                 _ => null,
             };
@@ -1243,7 +1243,7 @@ internal static class SsaRewriting
 
     private static GimpleOperandInfo Replace(GimpleOperandInfo node, Func<GimpleOperandInfo, GimpleOperandInfo?> replace)
     {
-        if (replace(node) is { } replacement)
+        if (replace(node) is GimpleOperandInfo replacement)
             return replacement;
         if (node.Name is not null || node.Children.Length == 0)
             return node;
@@ -1728,7 +1728,7 @@ internal sealed class GimpleAnnotationBuilder
         if (candidate.Type.Type.Kind == TypeKind.Function)
             return false;
 
-        if (candidate.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void })
+        if (candidate.Type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void)
             return false;
 
         if (candidate.Key.Symbol is VariableSymbol variableSymbol)
@@ -2637,7 +2637,7 @@ internal sealed class GimpleAnnotationBuilder
     {
         switch (value)
         {
-            case GimpleSymbolValue { Symbol: VariableSymbol or ParameterSymbol } symbolValue:
+            case GimpleSymbolValue symbolValue when symbolValue.Symbol is VariableSymbol or ParameterSymbol:
                 key = GimpleVariableKey.FromSymbol(symbolValue.Symbol);
                 return true;
 

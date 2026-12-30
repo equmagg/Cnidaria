@@ -1733,9 +1733,14 @@ namespace Cnidaria.Cs
                 for (int rid = 1; rid <= m.Md.GetRowCount(MetadataTableKind.GenericParam); rid++)
                 {
                     GenericParamRow row = m.Md.GetGenericParam(rid);
+                    if (MetadataToken.Table(row.OwnerToken) != MetadataToken.TypeDef)
+                        continue;
+
+                    RuntimeType owner = _typeCache[(m.Name, row.OwnerToken)];
+                    owner.GenericParameterNames = [.. owner.GenericParameterNames, m.Md.GetString(row.Name)];
                     var variance = (VarianceKind)((System.Reflection.GenericParameterAttributes)row.Flags & System.Reflection.GenericParameterAttributes.VarianceMask);
-                    if (variance != VarianceKind.None && MetadataToken.Table(row.OwnerToken) == MetadataToken.TypeDef)
-                        _genericVariance[(_typeCache[(m.Name, row.OwnerToken)].TypeId, row.Number)] = variance;
+                    if (variance != VarianceKind.None)
+                        _genericVariance[(owner.TypeId, row.Number)] = variance;
                 }
             }
         }
@@ -2408,17 +2413,18 @@ namespace Cnidaria.Cs
 
         internal bool HasGenericVariance(RuntimeType type)
         {
-            if (type.GenericTypeDefinition is RuntimeType definition)
+            RuntimeType definition = type.GenericTypeDefinition ?? type;
+            for (int i = 0; i < definition.GenericParameterNames.Length; i++)
             {
-                for (int i = 0; i < type.GenericTypeArguments.Length; i++)
-                {
-                    if (_genericVariance.ContainsKey((definition.TypeId, i)))
-                        return true;
-                }
+                if (GetGenericVariance(definition, i) != VarianceKind.None)
+                    return true;
             }
 
             return false;
         }
+
+        internal VarianceKind GetGenericVariance(RuntimeType definition, int ordinal)
+            => _genericVariance.GetValueOrDefault((definition.TypeId, ordinal));
 
         // The program is closed, so a type can list ahead of time the given interfaces and delegates it converts to only through variance
         internal Dictionary<int, List<RuntimeType>> CollectVariantCastTargets(RuntimeType[] types)
@@ -2437,6 +2443,9 @@ namespace Cnidaria.Cs
             var targetsByType = new Dictionary<int, List<RuntimeType>>();
             foreach (RuntimeType source in types)
             {
+                if (!source.HasObjects)
+                    continue;
+
                 bool isArray = source.Kind == RuntimeTypeKind.Array;
                 Dictionary<int, RuntimeType> implemented = CollectImplementedInterfaces(source);
                 implemented.TryAdd(source.TypeId, source);
@@ -3798,6 +3807,12 @@ namespace Cnidaria.Cs
             }
 
             ApplyClassMethodImpls(type, vtable);
+            if (RequiresFieldHelper(type))
+            {
+                int slot = vtable.FindIndex(static method => method.Name == "__GetFieldHelper");
+                if (slot >= 0)
+                    vtable[slot] = CreateFieldHelper(type, vtable[slot]);
+            }
             type.VTable = vtable.ToArray();
         }
 
@@ -4985,6 +5000,87 @@ namespace Cnidaria.Cs
             return accessor;
         }
 
+        // The default Equals and GetHashCode of a struct need its fields when comparing bytes is not enough, primitives and tuples have their own
+        private bool RequiresFieldHelper(RuntimeType type)
+            => type.Kind == RuntimeTypeKind.Struct && !type.IsByRefLike && type.PrimitiveKind == RuntimePrimitiveKind.None &&
+               !(type.Namespace == "System" && type.Name.StartsWith("ValueTuple`", StringComparison.Ordinal)) &&
+               !Array.Exists(type.InstanceFields, static field => RuntimeTypeNames.ContainsGenericParameters(field.FieldType)) &&
+               !CanCompareBits(type);
+
+        private bool CanCompareBits(RuntimeType type)
+        {
+            EnsureLayout(type);
+            if (type.PrimitiveKind != RuntimePrimitiveKind.None)
+                return type.PrimitiveKind is not (RuntimePrimitiveKind.Single or RuntimePrimitiveKind.Double);
+            if (type.Kind != RuntimeTypeKind.Struct)
+                return !type.ContainsGcPointers && !type.IsReferenceType;
+            if (type.ContainsGcPointers || type.InlineArrayLength != 0)
+                return false;
+
+            // Padding holds arbitrary bytes, and overlapping fields have no single type to compare
+            int end = 0;
+            foreach (RuntimeField field in type.InstanceFields.OrderBy(static field => field.Offset))
+            {
+                if (field.Offset != end || OverridesEquals(field.FieldType) || !CanCompareBits(field.FieldType))
+                    return false;
+                end += field.FieldType.SizeOf;
+            }
+            return end == type.SizeOf;
+        }
+
+        private bool OverridesEquals(RuntimeType type)
+        {
+            EnsureConstructedMembers(type);
+            return type.Kind == RuntimeTypeKind.Struct && type.PrimitiveKind is RuntimePrimitiveKind.None or RuntimePrimitiveKind.Decimal &&
+                Array.Exists(type.Methods, method => method.IsVirtual && !method.IsNewSlot && method.Name == nameof(Equals) &&
+                    method.ParameterTypes.Length == 1 && ReferenceEquals(method.ParameterTypes[0], SystemObject));
+        }
+
+        private RuntimeMethod CreateFieldHelper(RuntimeType type, RuntimeMethod declaration)
+        {
+            var helper = new RuntimeMethod(_nextMethodId++, type, declaration.Name, declaration.ReturnType, declaration.ParameterTypes,
+                hasThis: true, isVirtual: true, isStatic: false, isNewSlot: false, isFinal: false,
+                flags: (ushort)(declaration.Flags & ~(int)System.Reflection.MethodAttributes.NewSlot),
+                implFlags: declaration.ImplFlags)
+            {
+                VTableSlot = declaration.VTableSlot,
+            };
+            _methodById[helper.MethodId] = helper;
+
+            var il = new CilStubBuilder(this);
+            if (type.InlineArrayLength != 0)
+                il.Call(FindMethod(FindRequired("std", "System", "ThrowHelper"), "ThrowNotSupportedException", 0));
+
+            RuntimeMethod methodTableOf = FindMethod(FindRequired("std", "Internal.Runtime", "MethodTable"), "Of", 0, genericArity: 1);
+            RuntimeField[] fields = type.InstanceFields;
+            for (int i = 0; i < fields.Length; i++)
+            {
+                il.Emit(ILOpCode.Ldarg, 1, 0, 1);
+                il.Emit(ILOpCode.Ldc_I4, i, 0, 1);
+                int toNext = il.EmitBranch(ILOpCode.Bne_Un, 2);
+                il.Emit(ILOpCode.Ldarg, 2, 0, 1);
+                il.Call(GetOrCreateConstructedMethod(methodTableOf, new[] { ComparedFieldType(fields[i].FieldType) }));
+                il.Emit(ILOpCode.Stind_I, 0, 2, 0);
+                il.Emit(ILOpCode.Ldc_I4, fields[i].Offset, 0, 1);
+                il.Emit(ILOpCode.Ret, 0, 1, 0);
+                il.PatchBranch(toNext, il.Pc);
+            }
+            il.Emit(ILOpCode.Ldc_I4, fields.Length, 0, 1);
+            il.Emit(ILOpCode.Ret, 0, 1, 0);
+
+            AttachGeneratedBody(helper, il.Build());
+            return helper;
+        }
+
+        // Any reference compares as an object, an enum as its integer and a pointer as a native one
+        private RuntimeType ComparedFieldType(RuntimeType type) => type.Kind switch
+        {
+            RuntimeTypeKind.Pointer or RuntimeTypeKind.FunctionPointer => FindPrimitive(RuntimePrimitiveKind.NativeInt),
+            RuntimeTypeKind.Enum => type.InstanceFields[0].FieldType,
+            RuntimeTypeKind.Struct => type,
+            _ => SystemObject,
+        };
+
         private RuntimeMethod CreateStubMethod(string name, RuntimeType returnType, RuntimeType[] parameterTypes)
         {
             var method = new RuntimeMethod(_nextMethodId++, SystemObject, name, returnType, parameterTypes,
@@ -5165,9 +5261,114 @@ namespace Cnidaria.Cs
     // What a NativeAOT MethodTable records for a type, for the backends that lay one out and the VMs that answer in its place
     internal static class RuntimeMethodTables
     {
-        public const uint HasFinalizerFlag = 0x00100000u;
         public const int GenericVarianceFlagBit = 23;
         public const uint GenericVarianceFlag = 1u << GenericVarianceFlagBit;
+
+        // The vtable follows the fixed fields, then the interface map, then 32-bit relative pointers in the order of EETypeField
+        public static int VTableSlotCountOffset(TargetInfo target) => 8 + target.PointerSize;
+        public static int InterfaceCountOffset(TargetInfo target) => 10 + target.PointerSize;
+        public static int VTableOffset(TargetInfo target) => 16 + target.PointerSize;
+
+        // Two pointers of our own come before the table: the variant cast targets, null-terminated, and the type info
+        public static int VariantCastTargetsOffset(TargetInfo target) => -2 * target.PointerSize;
+
+        public static uint Flags(RuntimeType type, RuntimeTypeSystem? typeSystem, TargetInfo target, bool hasPointers)
+        {
+            const uint functionPointerKind = 0x00010000u;
+            const uint parameterizedKind = 0x00020000u;
+            const uint genericTypeDefinitionKind = 0x00030000u;
+            const uint hasFinalizer = 0x00100000u;
+            const uint hasPointersFlag = 0x01000000u;
+            const uint isGeneric = 0x02000000u;
+            const uint hasComponentSize = 0x80000000u;
+
+            uint flags = ElementType(type) << 26;
+            if (typeSystem?.HasGenericVariance(type) == true)
+                flags |= GenericVarianceFlag;
+            if (type.IsGenericTypeDefinition)
+                return flags | genericTypeDefinitionKind;
+
+            flags |= type.Kind switch
+            {
+                RuntimeTypeKind.Array or RuntimeTypeKind.Pointer or RuntimeTypeKind.ByRef => parameterizedKind,
+                RuntimeTypeKind.FunctionPointer => functionPointerKind,
+                _ => 0u,
+            };
+            if (hasPointers)
+                flags |= hasPointersFlag;
+            if (typeSystem?.HasFinalizer(type) == true)
+                flags |= hasFinalizer;
+            if (type.GenericTypeDefinition is not null)
+                flags |= isGeneric;
+
+            int componentSize = ComponentSize(type, target);
+            return componentSize != 0
+                ? flags | hasComponentSize | checked((ushort)componentSize)
+                : flags | ValueTypeExtendedFlags(type, target);
+        }
+
+        public static uint BaseSize(RuntimeType type, TargetInfo target)
+        {
+            if (type.IsGenericTypeDefinition)
+                return (uint)type.GenericParameterNames.Length;
+
+            const uint isUnmanagedFunctionPointer = 0x80000000u;
+            int size = type.Kind switch
+            {
+                RuntimeTypeKind.Pointer => 0,
+                RuntimeTypeKind.ByRef => 1,
+                RuntimeTypeKind.FunctionPointer => type.FunctionPointerParameterTypes.Length,
+                RuntimeTypeKind.Array => target.SyncBlockSize + target.ArrayDataOffset + (type.IsSzArray ? 0 : type.ArrayRank * 8),
+                _ when IsString(type) => target.SyncBlockSize + target.StringFirstCharOffset + 2,
+                _ when type.IsValueType => Math.Max(target.MinimumGcObjectSize, UnpaddedBoxSize(type, target)),
+                _ => Math.Max(target.MinimumGcObjectSize, checked(target.SyncBlockSize + type.InstanceSize)),
+            };
+            return type.Kind == RuntimeTypeKind.FunctionPointer && type.FunctionPointerCallingConvention != 0
+                ? (uint)size | isUnmanagedFunctionPointer
+                : checked((uint)size);
+        }
+
+        // The element type of an array or pointer, what a function pointer returns, otherwise the base type
+        public static RuntimeType? RelatedType(RuntimeType type, RuntimeTypeSystem? typeSystem) => type.Kind switch
+        {
+            RuntimeTypeKind.Array or RuntimeTypeKind.Pointer or RuntimeTypeKind.ByRef => type.ElementType,
+            RuntimeTypeKind.FunctionPointer => SignatureType(type.FunctionPointerReturnType, type.FunctionPointerReturnByRef, typeSystem),
+            _ => type.BaseType,
+        };
+
+        public static ImmutableArray<RuntimeType> FunctionPointerParameters(RuntimeType type, RuntimeTypeSystem? typeSystem)
+        {
+            var parameters = ImmutableArray.CreateBuilder<RuntimeType>(type.FunctionPointerParameterTypes.Length);
+            for (int i = 0; i < type.FunctionPointerParameterTypes.Length; i++)
+                parameters.Add(SignatureType(type.FunctionPointerParameterTypes[i], type.FunctionPointerParameterByRef[i], typeSystem));
+            return parameters.MoveToImmutable();
+        }
+
+        private static RuntimeType SignatureType(RuntimeType? type, bool byRef, RuntimeTypeSystem? typeSystem)
+        {
+            if (type is null || (byRef && typeSystem is null))
+                throw new InvalidOperationException("A function pointer type has an incomplete signature.");
+
+            return byRef && typeSystem is not null ? typeSystem.GetByRefType(type) : type;
+        }
+
+        private static bool IsString(RuntimeType type) => type.Namespace == "System" && type.Name == "String";
+
+        private static int ComponentSize(RuntimeType type, TargetInfo target)
+        {
+            if (IsString(type))
+                return sizeof(char);
+            if (type.Kind != RuntimeTypeKind.Array)
+                return 0;
+
+            RuntimeType elementType = type.ElementType ?? throw new InvalidOperationException("Array runtime type has no element type.");
+            return elementType.IsReferenceType || elementType.Kind is RuntimeTypeKind.FunctionPointer or RuntimeTypeKind.ByRef or RuntimeTypeKind.TypeParam
+                ? target.PointerSize
+                : Math.Max(1, elementType.SizeOf);
+        }
+
+        private static int UnpaddedBoxSize(RuntimeType type, TargetInfo target)
+            => checked(target.SyncBlockSize + target.ManagedObjectHeaderSize + type.SizeOf);
 
         public static uint ElementType(RuntimeType type)
         {
@@ -5224,12 +5425,12 @@ namespace Cnidaria.Cs
         }
 
         // EETypeFlagsEx bits of a value type: the padding its boxed size adds to the value and, for Nullable<T>, log2 of the value offset
-        public static uint ValueTypeExtendedFlags(RuntimeType type, int baseSize, TargetInfo target)
+        private static uint ValueTypeExtendedFlags(RuntimeType type, TargetInfo target)
         {
-            if (!type.IsValueType)
+            if (type.Kind is not (RuntimeTypeKind.Struct or RuntimeTypeKind.Enum))
                 return 0u;
 
-            int padding = baseSize - (target.SyncBlockSize + target.ManagedObjectHeaderSize + type.SizeOf);
+            int padding = checked((int)BaseSize(type, target)) - UnpaddedBoxSize(type, target);
             if ((uint)padding > 7u)
                 throw new InvalidOperationException($"Boxed '{type.Namespace}.{type.Name}' pads its value by {padding} bytes, more than a MethodTable records.");
 
@@ -5298,7 +5499,8 @@ namespace Cnidaria.Cs
             RuntimeTypeKind.Array => Name(type.ElementType!) + ArraySuffix(type),
             RuntimeTypeKind.Pointer => Name(type.ElementType!) + "*",
             RuntimeTypeKind.ByRef => Name(type.ElementType!) + "&",
-            RuntimeTypeKind.TypeParam or RuntimeTypeKind.FunctionPointer => type.Name,
+            RuntimeTypeKind.TypeParam => type.Name,
+            RuntimeTypeKind.FunctionPointer => string.Empty,
             _ => SimpleName(type.GenericTypeDefinition ?? type),
         };
 
@@ -5306,11 +5508,17 @@ namespace Cnidaria.Cs
         {
             RuntimeTypeKind.Array or RuntimeTypeKind.Pointer or RuntimeTypeKind.ByRef => Namespace(type.ElementType!),
             RuntimeTypeKind.TypeParam or RuntimeTypeKind.FunctionPointer => null,
-            _ => (type.GenericTypeDefinition ?? type).Namespace is { Length: > 0 } ns ? ns : null,
+            _ => (type.GenericTypeDefinition ?? type).Namespace is string ns && ns.Length > 0 ? ns : null,
         };
 
-        // Null while the type still depends on generic parameters, as in runtime.
-        public static string? FullName(RuntimeType type) => ContainsGenericParameters(type) ? null : Format(type, fullName: true);
+        // Null while the type still depends on generic parameters and for function pointers, as in runtime.
+        public static string? FullName(RuntimeType type)
+        {
+            RuntimeType innermost = type;
+            while (innermost.ElementType is RuntimeType element)
+                innermost = element;
+            return innermost.Kind == RuntimeTypeKind.FunctionPointer || ContainsGenericParameters(type) ? null : Format(type, fullName: true);
+        }
 
         public static string DisplayName(RuntimeType type) => Format(type, fullName: false);
 
@@ -5355,12 +5563,20 @@ namespace Cnidaria.Cs
                 case RuntimeTypeKind.ByRef:
                     return Format(type.ElementType!, fullName) + "&";
                 case RuntimeTypeKind.TypeParam:
-                case RuntimeTypeKind.FunctionPointer:
                     return type.Name;
+                case RuntimeTypeKind.FunctionPointer:
+                    var signature = new StringBuilder(SignatureName(type.FunctionPointerReturnType!, type.FunctionPointerReturnByRef)).Append('(');
+                    for (int i = 0; i < type.FunctionPointerParameterTypes.Length; i++)
+                        signature.Append(i == 0 ? "" : ", ").Append(SignatureName(type.FunctionPointerParameterTypes[i], type.FunctionPointerParameterByRef[i]));
+                    return signature.Append(')').ToString();
             }
+
+            string SignatureName(RuntimeType part, bool byRef) => Format(part, fullName) + (byRef ? "&" : "");
 
             RuntimeType definition = type.GenericTypeDefinition ?? type;
             string qualified = definition.Namespace.Length == 0 ? definition.Name : definition.Namespace + "." + definition.Name;
+            if (type.IsGenericTypeDefinition && !fullName)
+                return qualified + "[" + string.Join(',', type.GenericParameterNames) + "]";
             if (type.GenericTypeDefinition is null || type.GenericTypeArguments.Length == 0)
                 return qualified;
 
@@ -5383,7 +5599,7 @@ namespace Cnidaria.Cs
         {
             if (type.Kind == RuntimeTypeKind.TypeParam)
                 return true;
-            if (type.ElementType is { } element && ContainsGenericParameters(element))
+            if (type.ElementType is RuntimeType element && ContainsGenericParameters(element))
                 return true;
             foreach (RuntimeType argument in type.GenericTypeArguments)
             {
@@ -5447,7 +5663,13 @@ namespace Cnidaria.Cs
         public int GenericParameterOrdinal { get; internal set; } = -1;
         public RuntimeType? GenericTypeDefinition { get; internal set; }
         public RuntimeType[] GenericTypeArguments { get; internal set; } = Array.Empty<RuntimeType>();
+        /// <summary>The type parameters a generic definition declares, those of its enclosing types included</summary>
+        internal string[] GenericParameterNames { get; set; } = Array.Empty<string>();
+        internal bool IsGenericTypeDefinition => GenericParameterNames.Length != 0;
         internal bool ConstructedMembersInitialized { get; set; }
+        internal bool IsBoxed { get; set; }
+        /// <summary>Whether objects of the type can exist, which a value type has only when something boxes it</summary>
+        internal bool HasObjects => Kind is not (RuntimeTypeKind.Struct or RuntimeTypeKind.Enum) || IsBoxed;
         // Layout
         public int SizeOf { get; internal set; }
         public int AlignOf { get; internal set; }

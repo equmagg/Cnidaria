@@ -465,7 +465,7 @@ namespace Cnidaria.Cs
                             result.UnionWith(liveIn[successor]);
                     }
                     result.ExceptWith(defs[b]);
-                    result.UnionWith(uses[b]);
+                    result.AddRange(uses[b]);
                     foreach (int handler in exceptionSuccessors[b])
                         result.UnionWith(liveIn[handler]);
                     if (!result.SetEquals(liveIn[b]))

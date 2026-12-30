@@ -67,7 +67,7 @@ internal static partial class RecordBinder
             DeclareMembers(compilation, record, diagnostics);
         foreach (var type in compilation.DeclaredSymbolsByTree.Values.SelectMany(m => m.Values).OfType<NamedTypeSymbol>().Distinct())
         {
-            if (type.TypeKind == TypeKind.Class && !type.IsRecord && type.BaseType is NamedTypeSymbol { IsRecord: true })
+            if (type.TypeKind == TypeKind.Class && !type.IsRecord && type.BaseType is NamedTypeSymbol named && named.IsRecord)
                 diagnostics.Add(new Diagnostic("CS8865", DiagnosticSeverity.Error, "Only records may inherit from records.", type.Locations.FirstOrDefault()));
         }
     }
@@ -78,7 +78,7 @@ internal static partial class RecordBinder
             return;
         record.MembersDeclared = true;
         var type = record.Type;
-        if (type.BaseType is NamedTypeSymbol { OriginalDefinition: SourceNamedTypeSymbol { RecordInfo: RecordTypeInfo baseInfo } })
+        if (type.BaseType is NamedTypeSymbol named && named.OriginalDefinition is SourceNamedTypeSymbol sourceNamed && sourceNamed.RecordInfo is RecordTypeInfo baseInfo)
             DeclareMembers(compilation, baseInfo, diagnostics);
         var baseRecord = type.BaseType as NamedTypeSymbol;
         if (type.IsReferenceType && baseRecord is not null && baseRecord.SpecialType != SpecialType.System_Object && !baseRecord.IsRecord)
@@ -90,14 +90,14 @@ internal static partial class RecordBinder
         if (record.PrimaryConstructor is null && record.Syntax.BaseList?.Types.Any(t => t is PrimaryConstructorBaseTypeSyntax) == true)
             Error(record, diagnostics, "CS8861", "A record base argument list requires a primary constructor.");
         if (type.IsValueType && !type.GetMembers().OfType<MethodSymbol>().Any(m => m.IsConstructor && !m.IsStatic) &&
-            type.GetMembers().Any(m => m is FieldSymbol { IsStatic: false } or PropertySymbol { IsStatic: false } &&
-                m.DeclaringSyntaxReferences.Any(r => r.Node is VariableDeclaratorSyntax { Initializer: not null } or PropertyDeclarationSyntax { Initializer: not null })))
+            type.GetMembers().Any(m => (m is FieldSymbol fieldSymbol && !fieldSymbol.IsStatic || m is PropertySymbol propertySymbol && !propertySymbol.IsStatic) &&
+                m.DeclaringSyntaxReferences.Any(r => r.Node is VariableDeclaratorSyntax variableDeclarator && variableDeclarator.Initializer is not null || r.Node is PropertyDeclarationSyntax propertyDeclaration && propertyDeclaration.Initializer is not null)))
             Error(record, diagnostics, "CS8983", "A record struct with field initializers must declare a constructor.");
         foreach (var member in type.GetMembers())
         {
             if (member.Name == "Clone")
                 Error(record, diagnostics, "CS8859", "Members named 'Clone' are disallowed in records.");
-            if (member is FieldSymbol { IsStatic: false, Type: PointerTypeSymbol or FunctionPointerTypeSymbol or ByRefTypeSymbol })
+            if (member is FieldSymbol fieldSymbol && !fieldSymbol.IsStatic && fieldSymbol.Type is PointerTypeSymbol or FunctionPointerTypeSymbol or ByRefTypeSymbol)
                 Error(record, diagnostics, "CS8908", "A record instance field cannot have a pointer or by-reference type.");
         }
 
@@ -134,7 +134,7 @@ internal static partial class RecordBinder
                 if (parameterType is PointerTypeSymbol or FunctionPointerTypeSymbol || parameterType.IsRefLikeType)
                     Error(record, diagnostics, "CS8908", "A record positional member cannot have a pointer or ref-like type.");
                 var existing = FindMember(type, parameter.Name);
-                if (existing is PropertySymbol { IsStatic: false, HasGet: true } property && SameType(property.Type, parameterType) &&
+                if (existing is PropertySymbol property && !property.IsStatic && property.HasGet && SameType(property.Type, parameterType) &&
                     (ReferenceEquals(property.ContainingSymbol, type) || property.GetMethod?.DeclaredAccessibility == Accessibility.Public))
                 {
                     if (property.GetMethod?.IsAbstract != true)
@@ -143,7 +143,7 @@ internal static partial class RecordBinder
                         continue;
                     }
                 }
-                else if (existing is FieldSymbol { IsStatic: false } field && SameType(field.Type, parameterType) &&
+                else if (existing is FieldSymbol field && !field.IsStatic && SameType(field.Type, parameterType) &&
                          (ReferenceEquals(field.ContainingSymbol, type) || field.DeclaredAccessibility == Accessibility.Public))
                 {
                     record.PositionalMembers.Add(field);
@@ -269,7 +269,7 @@ internal static partial class RecordBinder
             Error(record, diagnostics, "CS8874", "PrintMembers has an invalid signature, accessibility, or virtual modifier.");
 
         var toString = FindMethod(type, "ToString", declaredOnly: true);
-        if (toString is null && FindMethod(baseRecord, "ToString") is not { IsSealed: true })
+        if (toString is null && FindMethod(baseRecord, "ToString")?.IsSealed != true)
             AddMethod(record, "ToString", stringType, RecordMemberKind.ToString);
         else if (toString is not null && (!toString.IsOverride || toString.IsStatic || !SameType(toString.ReturnType, stringType)))
             Error(record, diagnostics, "CS8869", "A record ToString method must override object.ToString.");
@@ -297,7 +297,7 @@ internal static partial class RecordBinder
     {
         bool isConstructor = kind == RecordMemberKind.CopyConstructor;
         bool isStatic = kind is RecordMemberKind.Equality or RecordMemberKind.Inequality;
-        bool hasRecordBase = record.Type.BaseType is NamedTypeSymbol { IsRecord: true };
+        bool hasRecordBase = record.Type.BaseType is NamedTypeSymbol named && named.IsRecord;
         var accessibility = kind switch
         {
             RecordMemberKind.CopyConstructor => record.Type.IsSealed ? Accessibility.Private : Accessibility.Protected,
@@ -376,19 +376,19 @@ internal static partial class RecordBinder
             .Distinct().Select(t => t.RecordInfo).OfType<RecordTypeInfo>();
 
     internal static bool IsCopyConstructor(MethodSymbol method)
-        => method.IsConstructor && !method.IsStatic && method.ContainingSymbol is NamedTypeSymbol { IsRecord: true, IsReferenceType: true } type &&
+        => method.IsConstructor && !method.IsStatic && method.ContainingSymbol is NamedTypeSymbol type && type.IsRecord && type.IsReferenceType &&
            method.Parameters.Length == 1 && SameType(method.Parameters[0].Type, type);
 
     internal static void ValidateConstructor(ConstructorDeclarationSyntax syntax, MethodSymbol method, BoundStatement? initializer,
         SyntaxTree tree, DiagnosticBag diagnostics)
     {
-        if (method.IsStatic || method.ContainingSymbol is not SourceNamedTypeSymbol { RecordInfo: RecordTypeInfo record } type)
+        if (method.IsStatic || method.ContainingSymbol is not SourceNamedTypeSymbol type || type.RecordInfo is not RecordTypeInfo record)
             return;
         if (IsCopyConstructor(method))
         {
             bool valid = type.BaseType?.SpecialType == SpecialType.System_Object
-                ? syntax.Initializer is null || initializer is BoundExpressionStatement { Expression: BoundCallExpression { Method.IsConstructor: true, Method.Parameters.Length: 0, Method.ContainingSymbol: TypeSymbol { SpecialType: SpecialType.System_Object } } }
-                : initializer is BoundExpressionStatement { Expression: BoundCallExpression call } && IsCopyConstructor(call.Method) &&
+                ? syntax.Initializer is null || initializer is BoundExpressionStatement expression && expression.Expression is BoundCallExpression boundCall && boundCall.Method.IsConstructor && boundCall.Method.Parameters.Length == 0 && boundCall.Method.ContainingSymbol is TypeSymbol typeSymbol && typeSymbol.SpecialType == SpecialType.System_Object
+                : initializer is BoundExpressionStatement boundExpression && boundExpression.Expression is BoundCallExpression call && IsCopyConstructor(call.Method) &&
                     call.ReceiverOpt is BoundBaseExpression;
             if (!valid)
                 diagnostics.Add(new Diagnostic("CS8868", DiagnosticSeverity.Error,

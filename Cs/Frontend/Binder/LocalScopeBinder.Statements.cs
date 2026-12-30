@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Linq;
 
 namespace Cnidaria.Cs
 {
@@ -81,7 +82,7 @@ namespace Cnidaria.Cs
                 if (!ValidateSystemThreadingLockType((NamedTypeSymbol)expression.Type, node.Expression, context, diagnostics))
                     hasErrors = true;
 
-                if (context.ContainingSymbol is MethodSymbol { IsAsync: true })
+                if (context.ContainingSymbol is MethodSymbol methodSymbol && methodSymbol.IsAsync)
                 {
                     diagnostics.Add(new Diagnostic(
                         "CN_LOCK004",
@@ -750,6 +751,9 @@ namespace Cnidaria.Cs
                 return MakeBoolLiteral(label, ctx, value: true);
             }
 
+            if (label is CaseSwitchLabelSyntax typedCase && ComparesConstantsByType(governingType))
+                return BindIsPatternCore(label, tmpExpr, new ConstantPatternSyntax(typedCase.Value), ctx, diagnostics);
+
             if (label is CaseSwitchLabelSyntax cs)
             {
                 var value = BindExpression(cs.Value, ctx, diagnostics);
@@ -773,7 +777,7 @@ namespace Cnidaria.Cs
                 BoundExpression match;
                 switch (cps.Pattern)
                 {
-                    case TypePatternSyntax typePattern:
+                    case TypePatternSyntax typePattern when !ComparesConstantsByType(governingType):
                         {
                             if (TryBindSwitchTypePatternAsConstant(
                                 typePattern,
@@ -805,7 +809,7 @@ namespace Cnidaria.Cs
                             match = BindIsPatternCore(label, tmpExpr, cps.Pattern, ctx, diagnostics);
                             break;
                         }
-                    case ConstantPatternSyntax cp:
+                    case ConstantPatternSyntax cp when !ComparesConstantsByType(governingType):
                         {
                             var value = BindExpression(cp.Expression, ctx, diagnostics);
                             value = ApplyConversion(cp.Expression, value, governingType, diagnosticNode, ctx, diagnostics, requireImplicit: true);
@@ -866,7 +870,7 @@ namespace Cnidaria.Cs
             BoundExpression match;
             switch (arm.Pattern)
             {
-                case TypePatternSyntax typePattern:
+                case TypePatternSyntax typePattern when !ComparesConstantsByType(governingType):
                     {
                         if (TryBindSwitchTypePatternAsConstant(
                             typePattern,
@@ -897,7 +901,7 @@ namespace Cnidaria.Cs
                         match = BindIsPatternCore(arm, tmpExpr, arm.Pattern, ctx, diagnostics);
                         break;
                     }
-                case ConstantPatternSyntax cp:
+                case ConstantPatternSyntax cp when !ComparesConstantsByType(governingType):
                     {
                         var value = BindExpression(cp.Expression, ctx, diagnostics);
                         value = ApplyConversion(cp.Expression, value, governingType, arm, ctx, diagnostics, requireImplicit: true);
@@ -1151,6 +1155,21 @@ namespace Cnidaria.Cs
 
             return BindSwitchExpressionWithType(unbound, resultType, ctx, diagnostics);
         }
+        private BoundStatement MakeUnmatchedSwitchThrow(SwitchExpressionSyntax node, LocalSymbol governing, BindingContext ctx, DiagnosticBag diagnostics)
+        {
+            NamedTypeSymbol exceptionType = GetWellKnownType(ctx.Compilation, "System", "Runtime", "CompilerServices", "SwitchExpressionException", 0)
+                ?? throw new InvalidOperationException("Required type 'System.Runtime.CompilerServices.SwitchExpressionException' was not found.");
+            NamedTypeSymbol objectType = ctx.Compilation.GetSpecialType(SpecialType.System_Object);
+            var value = new BoundLocalExpression(node.GoverningExpression, governing);
+            bool passesValue = ClassifyConversion(value, objectType, ctx).IsImplicit;
+            MethodSymbol constructor = LookupConstructors(exceptionType).First(c => passesValue
+                ? c.Parameters.Length == 1 && c.Parameters[0].Type.SpecialType == SpecialType.System_Object
+                : c.Parameters.Length == 0);
+            ImmutableArray<BoundExpression> arguments = passesValue
+                ? ImmutableArray.Create(ApplyConversion(node.GoverningExpression, value, objectType, node, WithRecorder(ctx, NullBindingRecorder.Instance), diagnostics, requireImplicit: true))
+                : ImmutableArray<BoundExpression>.Empty;
+            return new BoundThrowStatement(node, new BoundObjectCreationExpression(node, exceptionType, constructor, arguments));
+        }
         private BoundExpression BindSwitchExpressionWithType(BoundUnboundSwitchExpression unbound, TypeSymbol resultType, BindingContext ctx, DiagnosticBag diagnostics)
         {
             var node = (SwitchExpressionSyntax)unbound.Syntax;
@@ -1183,7 +1202,8 @@ namespace Cnidaria.Cs
                 sideEffects.Add(new BoundConditionalGotoStatement(arm, cond, armLabels[i], jumpIfTrue: true));
             }
 
-            sideEffects.Add(new BoundGotoStatement(node, endLabel)); // No matching arm leaves the default result
+            if (!unbound.Conditions.Any(c => TryGetBoolConstant(c, out bool matches) && matches))
+                sideEffects.Add(MakeUnmatchedSwitchThrow(node, unbound.Governing, ctx, diagnostics));
 
             for (int i = 0; i < armCount; i++)
             {
@@ -1192,7 +1212,7 @@ namespace Cnidaria.Cs
                 var armValue = unbound.Arms[i];
                 if (arm.Expression is not ThrowExpressionSyntax && !armValue.HasErrors)
                 {
-                    armValue = ApplyConversion(arm.Expression, armValue, resultType, arm, ctx, diagnostics, requireImplicit: true);
+                    armValue = CreateFlowScopeBinderForTrue(unbound.Conditions[i], withinExpression: true).ApplyConversion(arm.Expression, armValue, resultType, arm, ctx, diagnostics, requireImplicit: true);
                 }
                 else if (armValue is BoundBadExpression bad)
                 {

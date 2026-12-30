@@ -250,8 +250,6 @@ namespace Cnidaria.Cs
                     return l.Rank == r.Rank && l.IsSZArray == r.IsSZArray && CanUnify(l.ElementType, r.ElementType, bound);
                 case (PointerTypeSymbol l, PointerTypeSymbol r):
                     return CanUnify(l.PointedAtType, r.PointedAtType, bound);
-                case (TupleTypeSymbol l, TupleTypeSymbol r):
-                    return CanUnifyAll(l.ElementTypes, r.ElementTypes, bound);
                 case (NamedTypeSymbol l, NamedTypeSymbol r):
                     return ReferenceEquals(l.OriginalDefinition, r.OriginalDefinition) && CanUnifyAll(l.TypeArguments, r.TypeArguments, bound);
                 default:
@@ -284,8 +282,6 @@ namespace Cnidaria.Cs
                     return MentionsParameter(array.ElementType, parameter, bound);
                 case PointerTypeSymbol pointer:
                     return MentionsParameter(pointer.PointedAtType, parameter, bound);
-                case TupleTypeSymbol tuple:
-                    return tuple.ElementTypes.Any(element => MentionsParameter(element, parameter, bound));
                 case NamedTypeSymbol named:
                     return named.TypeArguments.Any(argument => MentionsParameter(argument, parameter, bound));
                 default:
@@ -421,7 +417,7 @@ namespace Cnidaria.Cs
                 foreach (var kv in declMap)
                 {
                     if (kv.Key is not TypeDeclarationSyntax syntax ||
-                        kv.Value is not SourceNamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false } type ||
+                        kv.Value is not SourceNamedTypeSymbol type || type.TypeKind != TypeKind.Class || type.IsAbstract ||
                         !seenTypes.Add(type))
                     {
                         continue;
@@ -431,7 +427,7 @@ namespace Cnidaria.Cs
                     {
                         foreach (var member in t.GetMembers())
                         {
-                            if (member is not MethodSymbol { IsStatic: false } method)
+                            if (member is not MethodSymbol method || method.IsStatic)
                                 continue;
                             if (method.IsAbstract && !ReferenceEquals(t, type) && !IsOverriddenBy(overrides, method))
                             {
@@ -465,8 +461,8 @@ namespace Cnidaria.Cs
         }
         private static void BindAccessorOverride(SyntaxTree tree, SyntaxNode syntax, MethodSymbol? accessor, DiagnosticBag diagnostics)
         {
-            if (accessor is not SourceMethodSymbol { IsOverride: true } m ||
-                m.ContainingSymbol is not NamedTypeSymbol { BaseType: NamedTypeSymbol baseType })
+            if (accessor is not SourceMethodSymbol m || !m.IsOverride ||
+                m.ContainingSymbol is not NamedTypeSymbol named || named.BaseType is not NamedTypeSymbol baseType)
             {
                 return;
             }

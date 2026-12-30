@@ -376,7 +376,7 @@ internal static class Trimmer
                         MarkGlobal(declaration);
                     }
                     else if (_options.RootSymbols.Contains(declaration.Symbol.Name) ||
-                        (_options.PreserveExternallyVisibleSymbols && declaration.Symbol is not TypedSymbol { IsMergeable: true } && !_fileScopeLinkage.IsInternal(declaration.Symbol)))
+                        (_options.PreserveExternallyVisibleSymbols && (declaration.Symbol is not TypedSymbol typed || !typed.IsMergeable) && !_fileScopeLinkage.IsInternal(declaration.Symbol)))
                     {
                         MarkGlobalsByName(declaration.Symbol.Name);
                     }
@@ -528,7 +528,7 @@ internal static class Trimmer
             {
                 MarkSymbol(symbol);
                 if (_markExternal is not null && !_fileScopeLinkage.IsInternal(symbol) &&
-                    (symbol is FunctionSymbol or VariableSymbol { StorageClass: StorageClass.Extern } ||
+                    (symbol is FunctionSymbol || symbol is VariableSymbol variable && variable.StorageClass == StorageClass.Extern ||
                      _globalsBySymbol.ContainsKey(symbol)))
                     _markExternal(symbol.Name);
             }
@@ -586,7 +586,7 @@ internal static class Trimmer
                 return;
             }
 
-            if (symbol is VariableSymbol { StorageClass: StorageClass.Extern })
+            if (symbol is VariableSymbol variable && variable.StorageClass == StorageClass.Extern)
                 MarkGlobalsByName(symbol.Name);
         }
 
@@ -831,7 +831,7 @@ internal static class SymbolCollector
     {
         switch (value)
         {
-            case GimpleName { Variable.Symbol: not null } name:
+            case GimpleName name when name.Variable.Symbol is not null:
                 symbols.Add(name.Variable.Symbol);
                 break;
 

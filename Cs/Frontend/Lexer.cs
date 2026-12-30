@@ -153,6 +153,9 @@ namespace Cnidaria.Cs
 
         ///<summary>Initial conditional compilation symbols</summary>
         public HashSet<string> PreprocessorSymbols { get; } = new HashSet<string>(StringComparer.Ordinal);
+
+        ///<summary>Accepts verbatim identifiers that start with '&lt;&gt;', which user code cannot spell</summary>
+        internal bool AllowGeneratedNames { get; init; }
     }
     // Keyword, operator and precedence tables
 
@@ -609,7 +612,7 @@ namespace Cnidaria.Cs
         {
             while (true)
             {
-                var t = Lex();
+                var t = NextToken();
                 yield return t;
                 if (t.Kind == SyntaxKind.EndOfFileToken)
                     yield break;
@@ -617,7 +620,7 @@ namespace Cnidaria.Cs
         }
 
         ///<summary>Returns the next token in the current lexical mode</summary>
-        public SyntaxToken Lex()
+        public SyntaxToken NextToken()
         {
             if (_mode == LexMode.InterpolatedText)
                 return LexInterpolatedTextToken();
@@ -1462,6 +1465,8 @@ namespace Cnidaria.Cs
 
             StringBuilder? sb = null;
             int valueStart = _pos;
+            if (isVerbatim && _options.AllowGeneratedNames && Match("<>"))
+                _pos += 2;
 
             // Decode the first identifier character
             if (!TryConsumeIdentifierPart(ref sb, valueStart, first: true))
@@ -2007,6 +2012,13 @@ namespace Cnidaria.Cs
             if (IsAtEnd() || IsNewLineChar(Current()))
             {
                 Diagnostics.Add(new SyntaxDiagnostic(start, "Unterminated character literal."));
+                return new SyntaxToken(SyntaxKind.BadToken, new TextSpan(start, _pos - start), null, null, leadingTrivia, Array.Empty<SyntaxTrivia>());
+            }
+
+            if (Current() == '\'')
+            {
+                _pos++;
+                Diagnostics.Add(new SyntaxDiagnostic(start, "Empty character literal."));
                 return new SyntaxToken(SyntaxKind.BadToken, new TextSpan(start, _pos - start), null, null, leadingTrivia, Array.Empty<SyntaxTrivia>());
             }
 
@@ -2817,17 +2829,12 @@ namespace Cnidaria.Cs
                 }
                 if (c == '/' && Peek(1) == '*')
                 {
-                    TriviaKind kind = (Peek(2) == '*') ? TriviaKind.MultiLineDocCommentTrivia : TriviaKind.MultiLineCommentTrivia;
-                    _pos += 2;
-                    while (!IsAtEnd())
-                    {
-                        if (Current() == '*' && Peek(1) == '/')
-                        {
-                            _pos += 2;
-                            break;
-                        }
-                        _pos++;
-                    }
+                    TriviaKind kind = (Peek(2) == '*' && Peek(3) != '/') ? TriviaKind.MultiLineDocCommentTrivia : TriviaKind.MultiLineCommentTrivia;
+                    int end = _text.IndexOf("*/", start + 2, StringComparison.Ordinal);
+                    if (end < 0)
+                        Diagnostics.Add(new SyntaxDiagnostic(start, "Unterminated comment."));
+
+                    _pos = end < 0 ? _text.Length : end + 2;
                     list.Add(new SyntaxTrivia(kind, new TextSpan(start, _pos - start)));
                     _atStartOfLine = false;
                     continue;
@@ -2954,6 +2961,11 @@ namespace Cnidaria.Cs
                         error = "Invalid float literal.";
                         return false;
                     }
+                    if (float.IsInfinity(f))
+                    {
+                        error = "Floating-point literal is too large.";
+                        return false;
+                    }
                     value = f;
                     valueText = f.ToString("R", CultureInfo.InvariantCulture);
                     return true;
@@ -2963,6 +2975,11 @@ namespace Cnidaria.Cs
                 if (!double.TryParse(cleaned, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
                 {
                     error = "Invalid double literal.";
+                    return false;
+                }
+                if (double.IsInfinity(d))
+                {
+                    error = "Floating-point literal is too large.";
                     return false;
                 }
                 value = d;
@@ -3927,7 +3944,7 @@ namespace Cnidaria.Cs
             while (_tokens.Count <= i)
             {
                 _snapshots.Add(_lexer.CaptureSnapshot());
-                _tokens.Add(_lexer.Lex());
+                _tokens.Add(_lexer.NextToken());
             }
         }
         public void EnterInterpolationFormat()

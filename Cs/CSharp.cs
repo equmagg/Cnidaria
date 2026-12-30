@@ -607,7 +607,7 @@ public static class CSharp
             return false;
 
         if ((callConv & 0x10) != 0) // GENERIC
-            _ = sig.ReadCompressedUInt();
+            return false;
 
         _ = sig.ReadCompressedUInt(); // parameter count
         return TryReadVoidReturnType(ref sig);
@@ -1378,6 +1378,7 @@ public static class CSharp
         string moduleName = "app",
         IReadOnlyList<string>? neededLibraries = null,
         IReadOnlyList<RegisterBytecodeLibrary>? bytecodeLibraries = null,
+        ImmutableArray<EcmaMetadata> references = default,
         CancellationToken cancellationToken = default)
     {
         if (target is null) throw new ArgumentNullException(nameof(target));
@@ -1394,7 +1395,8 @@ public static class CSharp
             if (HasErrors(diagnostics)) return (null, diagnostics);
             var trees = ParseSyntaxTrees(sources, target, diagnostics, cancellationToken);
             if (HasErrors(diagnostics)) return (null, diagnostics);
-            var refs = new MetadataReferenceSet(new[] { standard, extended.meta });
+            ImmutableArray<EcmaMetadata> allReferences = [standard, extended.meta, .. references.IsDefault ? [] : references];
+            var refs = new MetadataReferenceSet(allReferences);
             var compilation = CompilationFactory.Create(trees, refs, new CompilationOptions(target, cancellationToken), out var declarations);
             AddDiagnostics(diagnostics, declarations);
             if (HasErrors(diagnostics)) return (null, diagnostics);
@@ -1411,63 +1413,74 @@ public static class CSharp
             var module = EcmaImageWriter.Write(metadata);
             if (library) return (module, diagnostics);
 
-            var appMetadata = new EcmaMetadata(module);
-            var stdModule = new RuntimeModule(standard.ModuleName, standard);
-            var extendedModule = new RuntimeModule(extended.meta.ModuleName, extended.meta);
-            var appModule = new RuntimeModule(appMetadata.ModuleName, appMetadata);
-            var modules = new Dictionary<string, RuntimeModule>(StringComparer.Ordinal)
-            {
-                [stdModule.Name] = stdModule,
-                [extendedModule.Name] = extendedModule,
-                [appModule.Name] = appModule
-            };
-            if (modules.Count != 3) throw new InvalidOperationException("Duplicate runtime module name.");
-            var rts = new RuntimeTypeSystem(modules, target);
-            var program = GenTreeBuilder.BuildReachableProgram(modules, rts, appModule,
-                target.IsRegisterBytecode ? FindRunnableRegisterRoots(appMetadata) : [appModule.Md.FindEntryPointMethodDef()], cancellationToken);
-            if (BackendPipeline.TryCompileProgram(program, target, out var output, cancellationToken))
-            {
-                byte[] executable;
-                if (output is CodeImage register)
-                {
-                    if (neededLibraries is not null && neededLibraries.Count > 0) throw new NotSupportedException("RBC linking requires bytecode libraries, not ELF dependencies.");
-                    CodeImage linked = RegisterBytecodeLinker.Link(register, bytecodeLibraries ?? Array.Empty<RegisterBytecodeLibrary>());
-                    return (SerializeRegisterRunnableApplication(module, linked.ToExecutableBytes()), diagnostics);
-                }
-                if (neededLibraries is { Count: > 0 } && target.OperatingSystem == OperatingSystemKind.Windows)
-                {
-                    executable = output.ToExecutableBytes();
-                }
-                else if (neededLibraries is { Count: > 0 })
-                {
-                    if (target.OperatingSystem != OperatingSystemKind.Linux)
-                        throw new NotSupportedException("NativeReference executable linking not supported by the target.");
-                    executable = output switch
-                    {
-                        Cnidaria.X86.X86Program x86 => x86.ToLinuxDynamicExecutableBytes(
-                            new[] { Cnidaria.X86.X86ElfWriter.DefaultStandardLibrarySoName }.Concat(neededLibraries)),
-                        Cnidaria.RiscV.RiscVProgram rv => rv.ToLinuxDynamicExecutableBytes(
-                            new[] { Cnidaria.RiscV.RiscVElfWriter.DefaultStandardLibrarySoName }.Concat(neededLibraries)),
-                        Cnidaria.Arm.ArmProgram arm => arm.ToLinuxDynamicExecutableBytes(
-                            new[] { Cnidaria.Arm.ArmElfWriter.DefaultStandardLibrarySoName }.Concat(neededLibraries)),
-                        _ => throw new NotSupportedException("NativeReference linking is not supported by this backend.")
-                    };
-                }
-                else
-                    executable = target.IsRegisterBytecode
-                        ? SerializeRegisterRunnableApplication(module, output.ToExecutableBytes())
-                        : output.ToExecutableBytes();
-                return (executable, diagnostics);
-            }
-            diagnostics.Add(new Diagnostic("TARGET", DiagnosticSeverity.Error,
-                $"Managed code generation for {target.Architecture} is not implemented.", default));
-            return (null, diagnostics);
+            return (CompileModule(module, allReferences, target, neededLibraries, bytecodeLibraries, diagnostics, cancellationToken), diagnostics);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             diagnostics.Add(new Diagnostic("INTERNAL", DiagnosticSeverity.Error, ex.ToString(), default));
             return (null, diagnostics);
         }
+    }
+
+    /// <summary>Compiles the program in a module and the modules it refers to into an executable</summary>
+    internal static byte[]? CompileModule(
+        byte[] module,
+        ImmutableArray<EcmaMetadata> references,
+        TargetInfo target,
+        IReadOnlyList<string>? neededLibraries,
+        IReadOnlyList<RegisterBytecodeLibrary>? bytecodeLibraries,
+        List<IDiagnostic> diagnostics,
+        CancellationToken cancellationToken)
+    {
+        var appMetadata = new EcmaMetadata(module);
+        var appModule = new RuntimeModule(appMetadata.ModuleName, appMetadata);
+        // Type ids follow the order of the modules, so it must be the one Interpret loads them in
+        var modules = new Dictionary<string, RuntimeModule>(StringComparer.Ordinal);
+        foreach (RuntimeModule loaded in references.Select(static r => new RuntimeModule(r.ModuleName, r)).Append(appModule))
+        {
+            if (!modules.TryAdd(loaded.Name, loaded))
+                throw new InvalidOperationException("Duplicate runtime module name.");
+        }
+        var rts = new RuntimeTypeSystem(modules, target);
+        var program = GenTreeBuilder.BuildReachableProgram(modules, rts, appModule,
+            target.IsRegisterBytecode ? FindRunnableRegisterRoots(appMetadata) : [appModule.Md.FindEntryPointMethodDef()], cancellationToken);
+        if (BackendPipeline.TryCompileProgram(program, target, out var output, cancellationToken))
+        {
+            byte[] executable;
+            if (output is CodeImage register)
+            {
+                if (neededLibraries is not null && neededLibraries.Count > 0) throw new NotSupportedException("RBC linking requires bytecode libraries, not ELF dependencies.");
+                CodeImage linked = RegisterBytecodeLinker.Link(register, bytecodeLibraries ?? Array.Empty<RegisterBytecodeLibrary>());
+                return SerializeRegisterRunnableApplication(module, linked.ToExecutableBytes());
+            }
+            if (neededLibraries?.Count > 0 && target.OperatingSystem == OperatingSystemKind.Windows)
+            {
+                executable = output.ToExecutableBytes();
+            }
+            else if (neededLibraries?.Count > 0)
+            {
+                if (target.OperatingSystem != OperatingSystemKind.Linux)
+                    throw new NotSupportedException("NativeReference executable linking not supported by the target.");
+                executable = output switch
+                {
+                    Cnidaria.X86.X86Program x86 => x86.ToLinuxDynamicExecutableBytes(
+                        new[] { Cnidaria.X86.X86ElfWriter.DefaultStandardLibrarySoName }.Concat(neededLibraries)),
+                    Cnidaria.RiscV.RiscVProgram rv => rv.ToLinuxDynamicExecutableBytes(
+                        new[] { Cnidaria.RiscV.RiscVElfWriter.DefaultStandardLibrarySoName }.Concat(neededLibraries)),
+                    Cnidaria.Arm.ArmProgram arm => arm.ToLinuxDynamicExecutableBytes(
+                        new[] { Cnidaria.Arm.ArmElfWriter.DefaultStandardLibrarySoName }.Concat(neededLibraries)),
+                    _ => throw new NotSupportedException("NativeReference linking is not supported by this backend.")
+                };
+            }
+            else
+                executable = target.IsRegisterBytecode
+                    ? SerializeRegisterRunnableApplication(module, output.ToExecutableBytes())
+                    : output.ToExecutableBytes();
+            return executable;
+        }
+        diagnostics.Add(new Diagnostic("TARGET", DiagnosticSeverity.Error,
+            $"Managed code generation for {target.Architecture} is not implemented.", default));
+        return null;
     }
 
     public static (byte[]? image, List<IDiagnostic> diagnostics) CompileExternalLibraryToBytes(

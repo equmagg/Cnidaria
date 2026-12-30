@@ -1443,7 +1443,7 @@ namespace Cnidaria.Cs
                     newIn.Clear();
                     newIn.UnionWith(newOut);
                     newIn.ExceptWith(blockDefs[blockId]);
-                    newIn.UnionWith(blockUses[blockId]);
+                    newIn.AddRange(blockUses[blockId]);
 
                     if (!SetEquals(liveOut[blockId], newOut))
                     {

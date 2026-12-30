@@ -421,6 +421,9 @@ namespace Cnidaria.Cs
         private readonly Dictionary<TupleTypeKey, TupleTypeSymbol> _tupleTypes = new();
         private readonly Dictionary<TypeSymbol, ByRefTypeSymbol> _byRefTypes = new();
         private readonly Dictionary<SubstitutedNamedTypeKey, SubstitutedNamedTypeSymbol> _namedTypeInstantiations = new();
+        private readonly NamedTypeSymbol?[] _valueTupleDefinitions = new NamedTypeSymbol?[TupleTypeSymbol.RestIndex + 2];
+        private readonly bool _hasTupleElementNames;
+        private NamespaceSymbol _globalNamespace;
         private NamedTypeSymbol? _arrayIEnumerable;
         private NamedTypeSymbol? _arrayICollection;
         private NamedTypeSymbol? _arrayIList;
@@ -433,9 +436,11 @@ namespace Cnidaria.Cs
         private bool _arrayInterfacesBound;
         public NamespaceSymbol CoreGlobalNamespace { get; }
 
-        public TypeManager(ICoreLibraryProvider? provider = null)
+        public TypeManager(ICoreLibraryProvider? provider = null, bool hasTupleElementNames = true)
         {
+            _hasTupleElementNames = hasTupleElementNames;
             CoreGlobalNamespace = BuildCoreLibrary(out _specialTypes);
+            _globalNamespace = CoreGlobalNamespace;
             var builder = new CoreLibraryBuilder(this, (SyntheticNamespaceSymbol)CoreGlobalNamespace);
             provider?.Populate(builder);
         }
@@ -481,24 +486,47 @@ namespace Cnidaria.Cs
             if (_namedTypeInstantiations.TryGetValue(key, out var existing))
                 return existing;
 
-            var map = ImmutableDictionary<TypeParameterSymbol, TypeSymbol>.Empty;
-
-            if (containingTypeOpt is SubstitutedNamedTypeSymbol parent)
-                map = parent.SubstitutionMap;
-
-            if (!typeArguments.IsDefaultOrEmpty && definition.Arity != 0)
+            ImmutableArray<TypeSymbol> elementTypes = IsValueTupleDefinition(definition) ? TupleTypeSymbol.GetElementTypes(typeArguments) : default;
+            SubstitutedNamedTypeSymbol created;
+            if (!elementTypes.IsDefault)
             {
-                var b = map.ToBuilder();
-                var tps = definition.TypeParameters;
-                for (int i = 0; i < tps.Length; i++)
-                    b[tps[i]] = typeArguments[i];
-                map = b.ToImmutable();
+                created = GetTupleType(elementTypes, default);
+            }
+            else
+            {
+                var map = containingTypeOpt is SubstitutedNamedTypeSymbol parent
+                    ? parent.SubstitutionMap
+                    : ImmutableDictionary<TypeParameterSymbol, TypeSymbol>.Empty;
+                created = new SubstitutedNamedTypeSymbol(
+                    this, definition, containingTypeOpt, typeArguments, AddTypeArguments(map, definition, typeArguments));
             }
 
-            var created = new SubstitutedNamedTypeSymbol(this, definition, containingTypeOpt, typeArguments, map);
             _namedTypeInstantiations[key] = created;
             return created;
         }
+        private static ImmutableDictionary<TypeParameterSymbol, TypeSymbol> AddTypeArguments(
+            ImmutableDictionary<TypeParameterSymbol, TypeSymbol> map, NamedTypeSymbol definition, ImmutableArray<TypeSymbol> typeArguments)
+        {
+            if (typeArguments.IsDefaultOrEmpty)
+                return map;
+
+            var b = map.ToBuilder();
+            var tps = definition.TypeParameters;
+            for (int i = 0; i < tps.Length; i++)
+                b[tps[i]] = typeArguments[i];
+            return b.ToImmutable();
+        }
+        private NamedTypeSymbol? FindValueTupleDefinition(int arity)
+        {
+            if (_valueTupleDefinitions[arity] is NamedTypeSymbol known)
+                return known;
+
+            NamespaceSymbol? system = FindNamespace(_globalNamespace, "System");
+            return _valueTupleDefinitions[arity] = system?.GetTypeMembers("ValueTuple", arity).FirstOrDefault();
+        }
+        private bool IsValueTupleDefinition(NamedTypeSymbol type)
+            => type.Name == "ValueTuple" && type.Arity > 0 && type.Arity < _valueTupleDefinitions.Length &&
+               ReferenceEquals(type, FindValueTupleDefinition(type.Arity));
         public NamedTypeSymbol GetSpecialType(SpecialType st)
         {
             var i = (int)st;
@@ -532,17 +560,20 @@ namespace Cnidaria.Cs
         }
         public TupleTypeSymbol GetTupleType(ImmutableArray<TypeSymbol> elementTypes, ImmutableArray<string?> elementNames)
         {
-            if (elementTypes.IsDefault)
-                elementTypes = ImmutableArray<TypeSymbol>.Empty;
-
-            if (elementNames.IsDefault || elementNames.Length != elementTypes.Length)
+            if (!_hasTupleElementNames || elementNames.IsDefault || elementNames.Length != elementTypes.Length)
                 elementNames = ImmutableArray.CreateRange(elementTypes, _ => (string?)null);
 
             var key = new TupleTypeKey(elementTypes, elementNames);
             if (!_tupleTypes.TryGetValue(key, out var tt))
             {
-                var valueType = GetSpecialType(SpecialType.System_ValueType);
-                _tupleTypes[key] = tt = new TupleTypeSymbol(elementTypes, elementNames, valueType);
+                const int restIndex = TupleTypeSymbol.RestIndex;
+                ImmutableArray<TypeSymbol> typeArguments = elementTypes.Length <= restIndex
+                    ? elementTypes
+                    : elementTypes[..restIndex].Add(GetTupleType(elementTypes[restIndex..], default));
+                NamedTypeSymbol definition = FindValueTupleDefinition(typeArguments.Length)
+                    ?? throw new InvalidOperationException($"Tuples require 'System.ValueTuple' with arity {typeArguments.Length}.");
+                var map = AddTypeArguments(ImmutableDictionary<TypeParameterSymbol, TypeSymbol>.Empty, definition, typeArguments);
+                _tupleTypes[key] = tt = new TupleTypeSymbol(this, definition, typeArguments, map, elementTypes, elementNames);
             }
             return tt;
         }
@@ -711,6 +742,7 @@ namespace Cnidaria.Cs
         }
         internal void BindWellKnownArrayInterfaces(NamespaceSymbol globalNamespace)
         {
+            _globalNamespace = globalNamespace;
             _arrayIEnumerable = FindType(globalNamespace, "System.Collections", "IEnumerable", 0);
             _arrayICollection = FindType(globalNamespace, "System.Collections", "ICollection", 0);
             _arrayIList = FindType(globalNamespace, "System.Collections", "IList", 0);
@@ -860,6 +892,8 @@ namespace Cnidaria.Cs
             options ??= new CompilationOptions();
             var bag = new DiagnosticBag();
             var types = new TypeManager(coreLib);
+            if (AnonymousTypeBuilder.CreateTree(trees, out ImmutableDictionary<string, string> anonymousTypeNames) is SyntaxTree anonymousTypes)
+                trees = trees.Add(anonymousTypes);
 
             var decl = new DeclarationBuilder(bag, types, isCoreLibrary: false);
             var declResult = decl.Build(trees);
@@ -871,7 +905,10 @@ namespace Cnidaria.Cs
                 entryPoint: decl.SynthesizedEntryPoint,
                 declaredSymbolsByTree: declResult.DeclaredSymbolsByTree,
                 types: types,
-                options: options);
+                options: options)
+            {
+                AnonymousTypeNames = anonymousTypeNames,
+            };
 
             GenericConstraintBinder.BindAll(compilation, trees, bag);
             MemberSignatureBinder.BindAll(compilation, trees, bag);
@@ -894,6 +931,8 @@ namespace Cnidaria.Cs
                 tree.NoWarn = ImmutableArray.Create("CS8500");
             var bag = new DiagnosticBag();
             var types = new TypeManager(provider: null);
+            if (AnonymousTypeBuilder.CreateTree(trees, out ImmutableDictionary<string, string> anonymousTypeNames) is SyntaxTree anonymousTypes)
+                trees = trees.Add(anonymousTypes);
             var decl = new DeclarationBuilder(bag, types, isCoreLibrary: true);
             var declResult = decl.Build(trees);
 
@@ -903,7 +942,10 @@ namespace Cnidaria.Cs
                 entryPoint: decl.SynthesizedEntryPoint,
                 declResult.DeclaredSymbolsByTree,
                 types,
-                options);
+                options)
+            {
+                AnonymousTypeNames = anonymousTypeNames,
+            };
 
             GenericConstraintBinder.BindAll(compilation, trees, bag);
             MemberSignatureBinder.BindAll(compilation, trees, bag);
@@ -931,6 +973,7 @@ namespace Cnidaria.Cs
         public CompilationOptions Options { get; }
         public TargetInfo Target => Options.Target;
         internal bool DeclarationsBound { get; set; }
+        internal ImmutableDictionary<string, string> AnonymousTypeNames { get; init; } = ImmutableDictionary<string, string>.Empty;
         internal Dictionary<MethodSymbol, List<MethodGroupWrapper>> MethodGroupWrappers { get; } = new(ReferenceEqualityComparer<MethodSymbol>.Instance);
         internal TypeManager TypeManager => _types;
         internal IReadOnlyDictionary<SyntaxTree, IReadOnlyDictionary<SyntaxNode, Symbol>> DeclaredSymbolsByTree { get; }
@@ -1716,16 +1759,16 @@ namespace Cnidaria.Cs
         {
             switch (member)
             {
-                case SourceFieldSymbol { IsConst: false } sourceField when sourceField.IsStatic == staticMembers &&
+                case SourceFieldSymbol sourceField when !sourceField.IsConst && sourceField.IsStatic == staticMembers &&
                     !sourceField.DeclaringSyntaxReferences.IsDefaultOrEmpty &&
-                    sourceField.DeclaringSyntaxReferences[0].Node is VariableDeclaratorSyntax { Initializer: EqualsValueClauseSyntax fieldInitializer } declarator:
+                    sourceField.DeclaringSyntaxReferences[0].Node is VariableDeclaratorSyntax declarator && declarator.Initializer is EqualsValueClauseSyntax fieldInitializer:
                     field = sourceField;
                     declaration = declarator;
                     initializer = fieldInitializer;
                     return true;
-                case SourcePropertySymbol { BackingFieldOpt: FieldSymbol backingField } property when property.IsStatic == staticMembers &&
+                case SourcePropertySymbol property when property.BackingFieldOpt is FieldSymbol backingField && property.IsStatic == staticMembers &&
                     !property.DeclaringSyntaxReferences.IsDefaultOrEmpty &&
-                    property.DeclaringSyntaxReferences[0].Node is PropertyDeclarationSyntax { Initializer: EqualsValueClauseSyntax propertyInitializer } propertyDeclaration:
+                    property.DeclaringSyntaxReferences[0].Node is PropertyDeclarationSyntax propertyDeclaration && propertyDeclaration.Initializer is EqualsValueClauseSyntax propertyInitializer:
                     field = backingField;
                     declaration = propertyDeclaration;
                     initializer = propertyInitializer;
@@ -3013,9 +3056,16 @@ namespace Cnidaria.Cs
                 return null;
 
             var current = new List<Symbol>(capacity: 8);
-            if (aliases.TryGetValue(parts[0].Name, out var alias))
+            int startIndex = 0;
+            if (parts[0].Syntax is AliasQualifiedNameSyntax qualified && qualified.Alias.Identifier.Kind == SyntaxKind.GlobalKeyword)
+            {
+                current.Add(compilation.GlobalNamespace);
+                startIndex = 1;
+            }
+            else if (aliases.TryGetValue(parts[0].Name, out var alias))
             {
                 current.Add(alias.Target);
+                startIndex = 1;
             }
             else
             {
@@ -3024,7 +3074,7 @@ namespace Cnidaria.Cs
                     current.Add(importedContainers[i]);
             }
 
-            for (int i = 0; i < parts.Count; i++)
+            for (int i = startIndex; i < parts.Count; i++)
             {
                 var part = parts[i];
                 var next = new List<Symbol>();
@@ -3062,7 +3112,7 @@ namespace Cnidaria.Cs
                 return current[0];
 
             diagnostics.Add(new Diagnostic("CN_USING003", DiagnosticSeverity.Error,
-                $"Using target '{name}' is ambiguous.",
+                $"Using target '{string.Join(".", parts.Select(static p => p.Name))}' is ambiguous.",
                 new Location(tree, name.Span)));
 
             return null;
@@ -3155,6 +3205,11 @@ namespace Cnidaria.Cs
                     case QualifiedNameSyntax q:
                         Collect(q.Left, dst);
                         Collect(q.Right, dst);
+                        return;
+
+                    case AliasQualifiedNameSyntax a:
+                        dst.Add(new NamePart(a.Alias.Identifier.ValueText ?? "", 0, a));
+                        Collect(a.Name, dst);
                         return;
 
                     default:

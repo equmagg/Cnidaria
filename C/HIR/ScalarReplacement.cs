@@ -95,7 +95,7 @@ public static class ScalarReplacement
         {
             Root = root;
             Layout = layout;
-            NeedsMemory = root is GimpleSymbolValue { Symbol: ParameterSymbol };
+            NeedsMemory = root is GimpleSymbolValue symbol && symbol.Symbol is ParameterSymbol;
         }
     }
 
@@ -284,7 +284,7 @@ public static class ScalarReplacement
                 ImmutableArray<GimpleStatement>.Builder statements = ImmutableArray.CreateBuilder<GimpleStatement>();
                 if (ReferenceEquals(block.Label, _function.EntryLabel))
                     foreach (var candidate in _candidates.Values)
-                        if (candidate.Selected && candidate.Root is GimpleSymbolValue { Symbol: ParameterSymbol })
+                        if (candidate.Selected && candidate.Root is GimpleSymbolValue symbol && symbol.Symbol is ParameterSymbol)
                             Synchronize(new Access(candidate, candidate.Layout, 0), statements, writeBack: false);
                 foreach (var statement in block.Statements) Rewrite(statement, statements);
                 GimpleLabel label = block.Label;
@@ -350,7 +350,7 @@ public static class ScalarReplacement
                     if (child is null || !Append(layout, null, child)) return null;
                 }
             }
-            else if (type.Type is TagType { Symbol.TagKind: TagKind.Struct } tag)
+            else if (type.Type is TagType tag && tag.Symbol.TagKind == TagKind.Struct)
             {
                 if (!tag.Symbol.IsComplete || tag.Symbol.Fields.Length == 0 || tag.Symbol.Fields.Length > _options.MaxFieldsPerAggregate) return null;
                 foreach (var field in tag.Symbol.Fields)
@@ -360,7 +360,7 @@ public static class ScalarReplacement
                     layout.HasBitFields |= field.IsBitField;
                 }
             }
-            else if (type.Type is TagType { Symbol.TagKind: TagKind.Union } union)
+            else if (type.Type is TagType union && union.Symbol.TagKind == TagKind.Union)
             {
                 if (!union.Symbol.IsComplete || union.Symbol.Fields.Length == 0 || union.Symbol.Fields.Length > _options.MaxFieldsPerAggregate ||
                     ++leaves > _options.MaxFieldsPerAggregate) return null;
@@ -442,7 +442,7 @@ public static class ScalarReplacement
                 if (pair.Value.Definition is not null) _singleDefinitions.Add(pair.Key);
                 _blockIndex = pair.Value.Block;
                 _statementIndex = pair.Value.Statement;
-                if (pair.Value.Definition is GimpleAssignStatement { IsCopy: true, Op1: GimpleAddressOfExpression address } assign &&
+                if (pair.Value.Definition is GimpleAssignStatement assign && assign.IsCopy && assign.Op1 is GimpleAddressOfExpression address &&
                     address.Target.Type.Type is ArrayType array && pair.Key.Type.Type is PointerType pointer &&
                     pointer.PointeeType.Equals(array.ElementType) && Resolve(address.Target) is Access access)
                     _arrayAddresses.Add(pair.Key, new ArrayAddress(assign, access, pair.Value.Block, pair.Value.Statement));
@@ -511,7 +511,7 @@ public static class ScalarReplacement
                 {
                     case GimpleMemberAccessExpression member:
                         if (!member.ThroughPointer && member.Field is FieldSymbol field &&
-                            member.Expression.Type.Type is TagType { Symbol.TagKind: TagKind.Union } union)
+                            member.Expression.Type.Type is TagType union && union.Symbol.TagKind == TagKind.Union)
                         {
                             unions.Add(union.Symbol);
                             uses[field] = uses.GetValueOrDefault(field) + weight;
@@ -574,14 +574,14 @@ public static class ScalarReplacement
         private void Analyze(GimpleStatement statement, int weight)
         {
             if (!Spend()) return;
-            if (statement is GimpleAssignStatement { Lhs: GimpleTemporaryValue temporary } definition &&
+            if (statement is GimpleAssignStatement definition && definition.Lhs is GimpleTemporaryValue temporary &&
                 _arrayAddresses.TryGetValue(temporary, out var address) && ReferenceEquals(address.Definition, definition)) return;
             var accesses = new StatementAccesses();
             switch (statement)
             {
                 case GimpleAssignStatement assign:
-                    var copy = assign is { IsCopy: true, IsConstructor: false, Op1: GimplePlace } && IsAggregate(assign.Lhs.Type);
-                    var view = assign is { IsCopy: true, IsConstructor: false };
+                    var copy = assign.IsCopy && !assign.IsConstructor && assign.Op1 is GimplePlace && IsAggregate(assign.Lhs.Type);
+                    var view = assign.IsCopy && !assign.IsConstructor;
                     Visit(assign.Lhs, assign.IsConstructor ? AccessKind.Zero : AccessKind.Write, accesses, weight, copy: copy, view: view);
                     foreach (var operand in assign.Operands) Visit(operand, AccessKind.Read, accesses, weight, copy: copy, view: view);
                     if (copy) ChargeCopy(assign, accesses, weight);
@@ -641,7 +641,7 @@ public static class ScalarReplacement
                 var candidate = access.Candidate;
                 if (kind == AccessKind.Reject || IsObservable(value.Type)) { candidate.Rejected = true; return; }
                 if (access.Layout.Views is not null && kind != AccessKind.Zero ||
-                    access.Layout.ViewOf is { } viewed && !view && !SameType(access.Layout.Type, viewed))
+                    access.Layout.ViewOf is QualifiedType viewed && !view && !SameType(access.Layout.Type, viewed))
                 {
                     candidate.Rejected = true;
                     return;
@@ -800,10 +800,10 @@ public static class ScalarReplacement
             if (!Spend(depth)) return null;
             Access? result = null;
             if (TryGetCandidate(value, out var candidate)) result = new Access(candidate, candidate.Layout, 0);
-            else if (value is GimpleMemberAccessExpression { ThroughPointer: false, Field: not null } member)
+            else if (value is GimpleMemberAccessExpression member && !member.ThroughPointer && member.Field is not null)
             {
                 var parent = Resolve(member.Expression, depth + 1);
-                if (parent?.Layout.Views is { } views)
+                if (parent?.Layout.Views is Dictionary<FieldSymbol, Layout> views)
                 {
                     if (views.TryGetValue(member.Field, out var memberView)) result = new Access(parent.Candidate, memberView, parent.FirstField);
                 }
@@ -867,13 +867,13 @@ public static class ScalarReplacement
         }
 
         private static bool CanDecomposeCopy(GimpleStatement statement, StatementAccesses accesses)
-            => statement is GimpleAssignStatement { IsCopy: true } && accesses.Reads.Count == 1 && accesses.Writes.Count == 1 &&
+            => statement is GimpleAssignStatement assign && assign.IsCopy && accesses.Reads.Count == 1 && accesses.Writes.Count == 1 &&
                accesses.Reads[0].Candidate.Selected && accesses.Writes[0].Candidate.Selected &&
                SameType(accesses.Reads[0].Layout.Type, accesses.Writes[0].Layout.Type);
 
         private void Rewrite(GimpleStatement statement, ImmutableArray<GimpleStatement>.Builder output)
         {
-            if (statement is GimpleAssignStatement { Lhs: GimpleTemporaryValue temporary } definition &&
+            if (statement is GimpleAssignStatement definition && definition.Lhs is GimpleTemporaryValue temporary &&
                 _arrayAddresses.TryGetValue(temporary, out var address) && ReferenceEquals(address.Definition, definition) &&
                 address.Access.Candidate.Selected) return;
             if (statement is GimpleDeclarationStatement declaration && declaration.Symbol is not null &&
@@ -901,7 +901,7 @@ public static class ScalarReplacement
                 }
                 foreach (var read in accesses.Reads) Synchronize(read, output, writeBack: true);
             }
-            if (statement is GimpleAssignStatement { IsCopy: true, IsConstructor: false } viewCopy && TryRewriteView(viewCopy, output)) return;
+            if (statement is GimpleAssignStatement viewCopy && viewCopy.IsCopy && !viewCopy.IsConstructor && TryRewriteView(viewCopy, output)) return;
             AppendRewritten(output, statement switch
             {
                 GimpleAssignStatement assign => assign.WithOperands((GimplePlace)Map(assign.Lhs), Map(assign.Operands)),
@@ -934,8 +934,8 @@ public static class ScalarReplacement
         {
             var write = accesses.Writes.Count == 1 ? accesses.Writes[0] : null;
             var read = accesses.Reads.Count == 1 ? accesses.Reads[0] : null;
-            var intoFields = write is { Candidate.Selected: true };
-            var fromFields = read is { Candidate.Selected: true };
+            var intoFields = write?.Candidate.Selected == true;
+            var fromFields = read?.Candidate.Selected == true;
             if (!intoFields && !fromFields) return false;
 
             var layout = (write ?? read)!.Layout;
@@ -965,13 +965,13 @@ public static class ScalarReplacement
         private static bool HasVariableIndex(GimpleValue value) => value switch
         {
             GimpleElementAccessExpression element => element.Index is not (null or GimpleConstantValue) || HasVariableIndex(element.Expression),
-            GimpleMemberAccessExpression { ThroughPointer: false } member => HasVariableIndex(member.Expression),
+            GimpleMemberAccessExpression member when !member.ThroughPointer => HasVariableIndex(member.Expression),
             _ => false,
         };
 
         private void AppendRewritten(ImmutableArray<GimpleStatement>.Builder output, GimpleStatement statement)
         {
-            if (statement is GimpleAssignStatement { IsCopy: true, Lhs: GimpleTemporaryValue destination, Op1: GimpleTemporaryValue source } &&
+            if (statement is GimpleAssignStatement assign && assign.IsCopy && assign.Lhs is GimpleTemporaryValue destination && assign.Op1 is GimpleTemporaryValue source &&
                 destination.Ordinal >= _firstReplacement && source.Ordinal < _firstReplacement &&
                 _singleDefinitions.Contains(source) && _temporaryUses.TryGetValue(source, out var uses) && uses == 1 &&
                 output.Count != 0 && output[^1] is GimpleAssignStatement previous && ReferenceEquals(previous.Lhs, source) &&
@@ -1003,7 +1003,7 @@ public static class ScalarReplacement
 
         private GimpleValue Map(GimpleValue value)
         {
-            if (_accesses.TryGetValue(value, out var access) && access is { IsScalar: true, Candidate.Selected: true })
+            if (_accesses.TryGetValue(value, out var access) && access?.IsScalar == true && access.Candidate.Selected)
                 return access.Candidate.Replacements[access.FirstField];
             return value switch
             {

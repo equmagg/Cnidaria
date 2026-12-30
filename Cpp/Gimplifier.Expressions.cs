@@ -849,6 +849,8 @@ internal sealed partial class Gimplifier
         FunctionSymbol? function = call.Function;
         if (function is null)
             return LowerPointerCall(call, target);
+        if (function.IsVectorIntrinsic)
+            return EmitCall(function, [.. call.Arguments.Select((argument, index) => Convert(LowerValue(argument), Translate(function.FunctionType.ParameterTypes[index])))]);
 
         C.GimplePlace? receiver = null;
         ImmutableArray<C.GimpleValue> arguments;
@@ -905,7 +907,7 @@ internal sealed partial class Gimplifier
         if (PassesByAddress(type.ReturnType.Type))
         {
             target ??= CreateObject(type.ReturnType);
-            emit(arguments.Insert(0, AddressOf(target, PointerTo(GetClass((ClassSymbol)type.ReturnType.Type).Type))));
+            emit(arguments.Insert(0, AddressOf(target, PointerTo(WithoutQualifiers(Translate(type.ReturnType))))));
             return target;
         }
 
@@ -938,7 +940,7 @@ internal sealed partial class Gimplifier
     {
         if (type.Type is ReferenceTypeSymbol)
             return AddressOf(LowerPlace(argument), Translate(type));
-        if (type.Type is not ClassSymbol)
+        if (type.Type is not (ClassSymbol or VectorTypeSymbol))
             return Convert(LowerValue(argument), Translate(type.Unqualified));
 
         C.GimplePlace copy = CreateObject(type, "argument");

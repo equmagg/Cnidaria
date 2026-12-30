@@ -1679,7 +1679,7 @@ namespace Cnidaria.Cs
             HashSet<GenTree> ignoredStatements)
         {
             if (!method.TryGetSsaLocalDescriptor(slot, out var local) ||
-                local.LocalDescriptor is not { IsStructField: true, ParentLclNum: >= 0 } descriptor)
+                local.LocalDescriptor is not GenLocalDescriptor descriptor || !descriptor.IsStructField || descriptor.ParentLclNum < 0)
             {
                 return false;
             }

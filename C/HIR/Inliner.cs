@@ -586,7 +586,7 @@ public static class Inliner
         {
             switch (value)
             {
-                case GimpleSymbolValue { Symbol: FunctionSymbol function }:
+                case GimpleSymbolValue gimpleSymbol when gimpleSymbol.Symbol is FunctionSymbol function:
                     symbol = function;
                     return true;
 
@@ -599,7 +599,7 @@ public static class Inliner
                     value = cast.Operand;
                     continue;
 
-                case GimpleAddressOfExpression { Target: GimpleSymbolValue { Symbol: FunctionSymbol function } }:
+                case GimpleAddressOfExpression addressOf when addressOf.Target is GimpleSymbolValue gimpleSymbol && gimpleSymbol.Symbol is FunctionSymbol function:
                     symbol = function;
                     return true;
 
@@ -659,7 +659,7 @@ public static class Inliner
                 NodeCost cost = StatementCost(statement, locals);
                 estimatedSize += cost.Size;
                 blockCost += cost.Cost;
-                if (statement is GimpleAsmStatement { IsGoto: true })
+                if (statement is GimpleAsmStatement asm && asm.IsGoto)
                     hasAsmGoto = true;
                 if (statement is GimpleIndirectGotoStatement)
                     hasIndirectGoto = true;
@@ -1056,7 +1056,7 @@ public static class Inliner
 
                 foreach (var statement in block.Statements)
                 {
-                    if (statement is not GimpleDeclarationStatement { Symbol: VariableSymbol variable })
+                    if (statement is not GimpleDeclarationStatement declaration || declaration.Symbol is not VariableSymbol variable)
                         continue;
                     if (variable.StorageClass is not (StorageClass.None or StorageClass.Auto or StorageClass.Register))
                         continue;

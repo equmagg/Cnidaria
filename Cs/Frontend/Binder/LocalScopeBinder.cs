@@ -475,6 +475,7 @@ namespace Cnidaria.Cs
         private readonly Dictionary<string, LocalSymbol> _locals = new(StringComparer.Ordinal);
         // A scope that makes pattern locals visible to one operand of an expression declares no expression variables itself.
         private bool _isExpressionFlowScope;
+        private bool _declaresIterationVariables;
         private bool _inCatchFilter;
         private bool _inLockBody;
         private bool _awaitUsingScope;
@@ -850,6 +851,9 @@ namespace Cnidaria.Cs
                     break;
                 case SwitchExpressionSyntax sw:
                     result = BindSwitchExpression(sw, context, diagnostics);
+                    break;
+                case AnonymousObjectCreationExpressionSyntax anonymous:
+                    result = BindAnonymousObjectCreation(anonymous, context, diagnostics);
                     break;
                 case WithExpressionSyntax with:
                     result = BindWithExpression(with, context, diagnostics);

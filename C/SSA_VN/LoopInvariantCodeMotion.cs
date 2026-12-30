@@ -436,7 +436,7 @@ internal static class LoopInvariantCodeMotion
     {
         minimum = 0;
         maximum = 0;
-        if (type.Type is not BuiltinType { BuiltinKind: not BuiltinTypeKind.Bool } || !GimpleTypes.IsIntegerLike(type))
+        if (type.Type is not BuiltinType builtin || builtin.BuiltinKind == BuiltinTypeKind.Bool || !GimpleTypes.IsIntegerLike(type))
             return false;
 
         var bits = target.SizeOf(type) * 8;
@@ -1162,7 +1162,7 @@ internal static class LoopInvariantCodeMotion
                                 }
                             }
                             live.ExceptWith(released);
-                            live.UnionWith(carried);
+                            live.AddRange(carried);
                             livePressure += RegisterPressure(carried) - RegisterPressure(released);
                             hoists++;
                             _changed = true;
@@ -1336,7 +1336,7 @@ internal static class LoopInvariantCodeMotion
             {
                 if (!_function.TryGetSingleUse(root.Definitions[0].Name, out var use) || use is null ||
                     !loop.Blocks.Contains(UseBlock(use)) ||
-                    use.Statement is not GimpleAssignStatement { Lhs: GimpleName name } ||
+                    use.Statement is not GimpleAssignStatement assign || assign.Lhs is not GimpleName name ||
                     !_instructions.TryGetValue(name, out var consumer))
                     break;
                 var extended = new List<GimpleStatementAnnotations>();
@@ -1564,19 +1564,13 @@ internal static class LoopInvariantCodeMotion
         }
 
         private static bool IsFixed(GimpleName name)
-            => name.Variable.Symbol is VariableSymbol { ExplicitRegisterName: not null };
+            => name.Variable.Symbol is VariableSymbol variable && variable.ExplicitRegisterName is not null;
 
         private static bool IsOrdered(QualifiedType type)
             => (type.Qualifiers & (TypeQualifiers.Volatile | TypeQualifiers.Atomic)) != 0;
 
         private static bool IsScalar(QualifiedType type)
-            => type.Type.Kind is TypeKind.Pointer or TypeKind.Enum || type.Type is BuiltinType
-            {
-                BuiltinKind: BuiltinTypeKind.Bool or BuiltinTypeKind.Char or BuiltinTypeKind.SignedChar or
-                    BuiltinTypeKind.UnsignedChar or BuiltinTypeKind.Short or BuiltinTypeKind.UnsignedShort or
-                    BuiltinTypeKind.Int or BuiltinTypeKind.UnsignedInt or BuiltinTypeKind.Long or
-                    BuiltinTypeKind.UnsignedLong or BuiltinTypeKind.LongLong or BuiltinTypeKind.UnsignedLongLong
-            };
+            => type.Type.Kind is TypeKind.Pointer or TypeKind.Enum || type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Bool or BuiltinTypeKind.Char or BuiltinTypeKind.SignedChar or BuiltinTypeKind.UnsignedChar or BuiltinTypeKind.Short or BuiltinTypeKind.UnsignedShort or BuiltinTypeKind.Int or BuiltinTypeKind.UnsignedInt or BuiltinTypeKind.Long or BuiltinTypeKind.UnsignedLong or BuiltinTypeKind.LongLong or BuiltinTypeKind.UnsignedLongLong;
 
         private GimpleFunctionAnnotations Rebuild()
         {

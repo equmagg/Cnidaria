@@ -175,7 +175,7 @@ internal sealed class Binder
     {
         NamedTypeSymbol named => named.Definition,
         PrimitiveTypeSymbol primitive => primitive,
-        IndirectTypeSymbol { Kind: TypeKind.Reference } reference => reference.IsMutable ? MutableReferenceHead : ReferenceHead,
+        IndirectTypeSymbol reference when reference.Kind == TypeKind.Reference => reference.IsMutable ? MutableReferenceHead : ReferenceHead,
         IndirectTypeSymbol pointer => pointer.IsMutable ? MutablePointerHead : PointerHead,
         TupleTypeSymbol tuple => tuple.Elements.Length,
         SequenceTypeSymbol sequence => sequence.Kind,
@@ -209,7 +209,7 @@ internal sealed class Binder
             Predicate predicate = queue.Dequeue();
             if (!seen.Add(predicate.ToString()!)) continue;
             result.Add(predicate);
-            if (predicate is not TraitPredicate { Trait: TraitReference reference }) continue;
+            if (predicate is not TraitPredicate traitPredicate || traitPredicate.Trait is not TraitReference reference) continue;
             Dictionary<TypeParameterSymbol, TypeSymbol> substitution = Substitution(reference);
             foreach (Predicate inherited in reference.Trait.Predicates)
                 if (IsSuper(inherited, reference.Trait)) queue.Enqueue(Types.Substitute(inherited, substitution));
@@ -220,8 +220,8 @@ internal sealed class Binder
     }
     private static bool IsSuper(Predicate predicate, TraitSymbol trait) => predicate switch
     {
-        TraitPredicate p => p.Trait.Self is ParameterTypeSymbol { Parameter: var self } && ReferenceEquals(self, trait.SelfParameter),
-        ProjectionPredicate p => p.Projection.SelfType is ParameterTypeSymbol { Parameter: var self } && ReferenceEquals(self, trait.SelfParameter),
+        TraitPredicate p => p.Trait.Self is ParameterTypeSymbol parameter && parameter.Parameter is var self && ReferenceEquals(self, trait.SelfParameter),
+        ProjectionPredicate p => p.Projection.SelfType is ParameterTypeSymbol parameter && parameter.Parameter is var self && ReferenceEquals(self, trait.SelfParameter),
         _ => false
     };
 
@@ -229,7 +229,7 @@ internal sealed class Binder
     {
         var candidates = new List<Candidate>();
         TypeSymbol self = goal.Self.Resolve();
-        ambiguous = self is InferenceTypeSymbol { Constraint: InferenceKind.Any };
+        ambiguous = self is InferenceTypeSymbol inference && inference.Constraint == InferenceKind.Any;
         if (ambiguous) return candidates;
         if (goal.Trait.IsAuto)
         {
@@ -241,7 +241,7 @@ internal sealed class Binder
         env = WithSelfBounds(env, self);
         foreach (Predicate predicate in env.Predicates)
         {
-            if (predicate is not TraitPredicate { Trait: TraitReference bound } || !ReferenceEquals(bound.Trait, goal.Trait)) continue;
+            if (predicate is not TraitPredicate traitPredicate || traitPredicate.Trait is not TraitReference bound || !ReferenceEquals(bound.Trait, goal.Trait)) continue;
             if (!Probe(() => Unify(goal, bound))) continue;
             if (candidates.OfType<EnvironmentCandidate>().Any(c => TypeSystem.Same(c.Bound.Self, bound.Self) && TypeSystem.SameList(c.Bound.Arguments, bound.Arguments))) continue;
             candidates.Add(new EnvironmentCandidate(bound));
@@ -337,7 +337,7 @@ internal sealed class Binder
         candidate = null;
         if (ReferenceEquals(goal.Trait, SizedTrait))
         {
-            if (IsSized(self) && self is not ParameterTypeSymbol { Parameter.IsMaybeSized: true }) candidate = new BuiltinCandidate([]);
+            if (IsSized(self) && (self is not ParameterTypeSymbol parameter || !parameter.Parameter.IsMaybeSized)) candidate = new BuiltinCandidate([]);
             return true;
         }
         if (IsFnFamily(goal.Trait))
@@ -351,8 +351,9 @@ internal sealed class Binder
         {
             case ClosureTypeSymbol closure: candidate = new BuiltinCandidate(Types.CaptureTypes(closure).Select(t => goal with { Self = t }).ToImmutableArray()); return true;
             case TupleTypeSymbol tuple: candidate = new BuiltinCandidate(tuple.Elements.Select(e => goal with { Self = e }).ToImmutableArray()); return true;
-            case SequenceTypeSymbol { Kind: TypeKind.Array } array: candidate = new BuiltinCandidate([goal with { Self = array.ElementType }]); return true;
-            case FunctionTypeSymbol or PrimitiveTypeSymbol { Kind: TypeKind.Never }: candidate = new BuiltinCandidate([]); return true;
+            case SequenceTypeSymbol array when array.Kind == TypeKind.Array: candidate = new BuiltinCandidate([goal with { Self = array.ElementType }]); return true;
+            case FunctionTypeSymbol:
+            case PrimitiveTypeSymbol primitive when primitive.Kind == TypeKind.Never: candidate = new BuiltinCandidate([]); return true;
         }
         return false;
     }
@@ -365,7 +366,7 @@ internal sealed class Binder
             case BuiltinCandidate builtin:
                 if (builtin.Inputs is not null && !Unify(goal.Arguments[0], builtin.Inputs)) return null;
                 return builtin.Nested.Select(r => (Predicate)new TraitPredicate(r)).ToList();
-            case ImplCandidate { Impl: var impl }:
+            case ImplCandidate implCandidate when implCandidate.Impl is var impl:
             {
                 Dictionary<TypeParameterSymbol, TypeSymbol> substitution = Instantiate(impl, fresh);
                 if (!Unify(goal, Types.Substitute(impl.Trait!, substitution))) return null;
@@ -412,7 +413,7 @@ internal sealed class Binder
         if (depth > ObligationDepthLimit) return Evaluation.Ambiguous;
         switch (predicate)
         {
-            case TraitPredicate { Trait: var goal }:
+            case TraitPredicate traitPredicate when traitPredicate.Trait is var goal:
             {
                 if (Contains(goal, t => t.IsError)) return Evaluation.Holds;
                 List<Candidate> candidates = AssembleCandidates(goal, env, out bool ambiguous);
@@ -453,7 +454,7 @@ internal sealed class Binder
         }
         switch (chosen)
         {
-            case ImplCandidate { Impl: var impl }:
+            case ImplCandidate implCandidate when implCandidate.Impl is var impl:
             {
                 Dictionary<TypeParameterSymbol, TypeSymbol> substitution = Instantiate(impl, fresh);
                 if (!Unify(goal, Types.Substitute(impl.Trait!, substitution))) return Types.Error;
@@ -516,7 +517,7 @@ internal sealed class Binder
         TypeSymbol Fill(TypeParameterSymbol _) => Fresh(obligation.Syntax);
         switch (obligation.Predicate)
         {
-            case TraitPredicate { Trait: var goal }:
+            case TraitPredicate traitPredicate when traitPredicate.Trait is var goal:
             {
                 if (Contains(goal, t => t.IsError)) { nested = []; return Evaluation.Holds; }
                 List<Candidate> candidates = AssembleCandidates(goal, obligation.Env, out bool ambiguous);
@@ -544,7 +545,7 @@ internal sealed class Binder
     }
     private void ReportUnsatisfied(Obligation obligation)
     {
-        if (obligation.Predicate is TraitPredicate { Trait: var goal })
+        if (obligation.Predicate is TraitPredicate traitPredicate && traitPredicate.Trait is var goal)
             Error(obligation.Tree, obligation.Syntax, $"The trait bound '{Zonk(goal)}' is not satisfied.", "RTRA0277");
         else if (obligation.Predicate is ProjectionPredicate projection)
             Error(obligation.Tree, obligation.Syntax, $"Type mismatch resolving '{Zonk(projection.Projection)} == {Zonk(projection.Type)}'.", "RTRA0271");
@@ -609,7 +610,7 @@ internal sealed class Binder
             case IndirectTypeSymbol indirect: return indirect.Kind == TypeKind.Pointer || !indirect.IsMutable;
             case FunctionTypeSymbol or InferenceTypeSymbol: return true;
             case TupleTypeSymbol tuple when CopyTrait is null: return tuple.Elements.All(e => IsCopy(e, env));
-            case SequenceTypeSymbol { Kind: TypeKind.Array } array when CopyTrait is null: return IsCopy(array.ElementType, env);
+            case SequenceTypeSymbol array when array.Kind == TypeKind.Array && CopyTrait is null: return IsCopy(array.ElementType, env);
         }
         return Holds(CopyTrait, type, env);
     }
@@ -1081,7 +1082,7 @@ internal sealed class Binder
                 case UseItemSyntax use: _uses.Add((use, module, tree)); break;
                 case ImplItemSyntax impl: _impls.Add((impl, module, tree)); break;
                 case MacroDefinitionItemSyntax definition: _macroScope = DefineMacro(definition, tree, _macroScope); break;
-                case MacroInvocationItemSyntax { Invocation: MacroExpressionSyntax invocation }:
+                case MacroInvocationItemSyntax macroInvocationItem when macroInvocationItem.Invocation is MacroExpressionSyntax invocation:
                 {
                     ImmutableArray<ItemSyntax> expanded = ExpandItems(invocation, _macroScope, tree, module);
                     ExpansionDepth++;
@@ -1133,7 +1134,7 @@ internal sealed class Binder
         foreach (ItemSyntax item in items)
         {
             if (!Enabled(item.Attributes, tree)) continue;
-            if (item is not MacroInvocationItemSyntax { Invocation: MacroExpressionSyntax invocation }) { yield return item; continue; }
+            if (item is not MacroInvocationItemSyntax macroInvocationItem || macroInvocationItem.Invocation is not MacroExpressionSyntax invocation) { yield return item; continue; }
             ImmutableArray<ItemSyntax> expanded = ExpandItems(invocation, macros, tree, module);
             ExpansionDepth++;
             foreach (ItemSyntax member in ExpandMembers(expanded, macros, module, tree)) yield return member;
@@ -1196,7 +1197,7 @@ internal sealed class Binder
     }
     private void AddUnique(BindingScope scope, string name, SymbolNamespace space, Symbol symbol, SyntaxNode syntax)
     {
-        if (scope.Named(name).Any(e => e.Namespace == space && e.Symbol is not ImportSymbol { IsGlob: true }))
+        if (scope.Named(name).Any(e => e.Namespace == space && (e.Symbol is not ImportSymbol import || !import.IsGlob)))
             Error(symbol.SyntaxTree ?? scope.Tree, syntax, $"'{name}' is already defined in the {space.ToString().ToLowerInvariant()} namespace.");
         scope.Add(name, space, symbol);
     }
@@ -1267,7 +1268,7 @@ internal sealed class Binder
     }
     private string? LangItem(AttributeSyntax attribute, SyntaxTree tree)
     {
-        if (attribute.Input is null && (attribute.Value?.Value as LiteralExpressionSyntax)?.Literal.Value is string { Length: > 0 } item) return item;
+        if (attribute.Input is null && (attribute.Value?.Value as LiteralExpressionSyntax)?.Literal.Value is string item && item.Length > 0) return item;
         Error(tree, attribute, "The lang attribute requires a string value.");
         return null;
     }
@@ -1347,7 +1348,7 @@ internal sealed class Binder
             groups.Add(new BoundGroup(clause, bounded, () => BindWhere(clause, scope, tree, predicates)));
         }
         BindInDependencyOrder(groups, () => publish(predicates.ToImmutableArray()));
-        if (traitSelf is not null && syntax is TraitItemSyntax { Bounds: TypeBoundListSyntax supertraits }) BindBounds(traitSelf, supertraits, scope, tree, predicates, null);
+        if (traitSelf is not null && syntax is TraitItemSyntax traitItem && traitItem.Bounds is TypeBoundListSyntax supertraits) BindBounds(traitSelf, supertraits, scope, tree, predicates, null);
         publish(predicates.ToImmutableArray());
         foreach (WherePredicateSyntax clause in clauses.Where(c => !Simple(c))) BindWhere(clause, scope, tree, predicates);
         ImmutableArray<Predicate> result = predicates.ToImmutableArray();
@@ -1383,7 +1384,7 @@ internal sealed class Binder
             return;
         }
         TypeSymbol type = BindType(clause.Type, scope, tree);
-        TypeParameterSymbol? parameter = type is ParameterTypeSymbol { Parameter: var declared } && ReferenceEquals(declared.ContainingSymbol, scope.Owner) ? declared : null;
+        TypeParameterSymbol? parameter = type is ParameterTypeSymbol parameterType && parameterType.Parameter is var declared && ReferenceEquals(declared.ContainingSymbol, scope.Owner) ? declared : null;
         if (clause.Bounds is TypeBoundListSyntax bounds) BindBounds(type, bounds, scope, tree, output, parameter);
     }
     private void BindLifetimeBounds(LifetimeSymbol longer, TypeBoundListSyntax bounds, BindingScope scope, SyntaxTree tree, List<Predicate> output)
@@ -1444,7 +1445,7 @@ internal sealed class Binder
         int supplied = 0;
         foreach (GenericArgumentSyntax argument in last.Arguments?.Arguments ?? [])
         {
-            if (argument.Binding is EqualsValueClauseSyntax { Value: TypeSyntax value } && argument.Value is PathTypeSyntax { Path: PathSyntax name } && name.Segments.Count() == 1)
+            if (argument.Binding is EqualsValueClauseSyntax equalsValueClause && equalsValueClause.Value is TypeSyntax value && argument.Value is PathTypeSyntax pathType && pathType.Path is PathSyntax name && name.Segments.Count() == 1)
                 bindings.Add((argument, Name(name.Segments.First().Identifier), value));
             else if (argument.Bounds is not null || argument.Binding is not null) Unsupported(tree, argument, "Associated type constraints");
             else if (argument.Value is SyntaxNode given)
@@ -1528,7 +1529,7 @@ internal sealed class Binder
                 if (use.Syntax.Visibility?.Restriction is not null) Unsupported(use.Tree, use.Syntax.Visibility, "Restricted visibility on imports");
                 bool prelude = use.Syntax.Attributes.Any(a => AttributeName(a) == "prelude_import");
                 if (prelude && (!syntax.IsGlob || !ReferenceEquals(use.Module, Crate))) { Error(use.Tree, use.Syntax, "A prelude import must be a glob import in the crate root."); continue; }
-                Flatten(syntax, use.Module, use.Tree, [], use.Syntax.Visibility is { Restriction: null }, prelude);
+                Flatten(syntax, use.Module, use.Tree, [], use.Syntax.Visibility is not null && use.Syntax.Visibility.Restriction is null, prelude);
             }
         }
         bool progress;
@@ -1551,7 +1552,7 @@ internal sealed class Binder
                 {
                     Symbol source = Unwrap(targets[0].Symbol);
                     if (ReferenceEquals(source, use.Module)) { Error(use.Tree, use.Syntax, "Cannot glob-import a module into itself."); pending.Remove(use); progress = true; continue; }
-                    BindingScope? members = source switch { ModuleSymbol m => m.Scope, AggregateSymbol { TypeKind: TypeKind.Enum } a => a.Scope, _ => null };
+                    BindingScope? members = source switch { ModuleSymbol m => m.Scope, AggregateSymbol a when a.TypeKind == TypeKind.Enum => a.Scope, _ => null };
                     if (members is null) { Error(use.Tree, use.Syntax, "Glob imports require a module or enum."); pending.Remove(use); progress = true; continue; }
                     foreach (ScopeEntry member in members.Entries.ToArray())
                     {
@@ -1583,7 +1584,7 @@ internal sealed class Binder
         Symbol original = Unwrap(target);
         BindingScope scope = prelude ? _stdPrelude : module.Scope;
         if (name == "_") return false;
-        if (glob && scope.Named(name).Any(e => e.Namespace == space && e.Symbol is ImportSymbol { IsGlob: true } i && ReferenceEquals(Unwrap(i), original))) return false;
+        if (glob && scope.Named(name).Any(e => e.Namespace == space && e.Symbol is ImportSymbol i && i.IsGlob && ReferenceEquals(Unwrap(i), original))) return false;
         if (!IsAccessible(target, module)) { Error(tree, syntax, $"'{target.Name}' is private."); return false; }
         if (isPublic && !original.IsPublic) Error(tree, syntax, $"Cannot publicly re-export private '{target.Name}'.");
         var import = new ImportSymbol(name, original, module, syntax, tree, space, glob) { IsPublic = isPublic, AccessibleWithin = isPublic ? null : module };
@@ -1618,7 +1619,7 @@ internal sealed class Binder
             if (name == "super" && current is ModuleSymbol parent) { current = parent.Parent; continue; }
             BindingScope? members = current switch { ModuleSymbol m => m.Scope, AggregateSymbol a => a.Scope, _ => null };
             ImmutableArray<Symbol> matches = members?.Named(name).Where(e => e.Namespace == (index == names.Length ? space : SymbolNamespace.Type)).Select(e => e.Symbol).ToImmutableArray() ?? [];
-            Symbol[] explicitMatches = matches.Where(s => s is not ImportSymbol { IsGlob: true }).ToArray();
+            Symbol[] explicitMatches = matches.Where(s => s is not ImportSymbol import || !import.IsGlob).ToArray();
             current = explicitMatches.Length == 1 ? explicitMatches[0] : matches.DistinctBy(Unwrap).Count() == 1 ? matches[0] : null;
         }
         return current is not null && IsAccessible(current, module) && !(space == SymbolNamespace.Value && Unwrap(current) is ModuleSymbol) ? current : null;
@@ -1680,7 +1681,7 @@ internal sealed class Binder
     private static ImmutableArray<Symbol> FindMember(BindingScope scope, string name, SymbolNamespace space)
     {
         var all = scope.Named(name).Where(e => e.Namespace == space).Select(e => e.Symbol).ToArray();
-        var explicitMatches = all.Where(s => s is not ImportSymbol { IsGlob: true }).ToArray();
+        var explicitMatches = all.Where(s => s is not ImportSymbol import || !import.IsGlob).ToArray();
         return (explicitMatches.Length == 0 ? all.DistinctBy(Unwrap) : explicitMatches).ToImmutableArray();
     }
     private static TypeSymbol? FindSelf(BindingScope scope)
@@ -1689,7 +1690,7 @@ internal sealed class Binder
         {
             switch (current.Owner)
             {
-                case FunctionSymbol { SelfType: TypeSymbol self }: return self;
+                case FunctionSymbol function when function.SelfType is TypeSymbol self: return self;
                 case ImplSymbol impl: return impl.SelfType;
                 case TraitSymbol trait: return trait.SelfParameter.Type;
                 case AggregateSymbol aggregate: return aggregate.Type;
@@ -1771,7 +1772,7 @@ internal sealed class Binder
                 trait.Predicates = BindPredicates((TraitItemSyntax)trait.Declaration!, trait.Scope, tree, trait.SelfParameter.Type, p => trait.Predicates = p);
                 foreach (AssociatedTypeSymbol item in trait.AssociatedTypes)
                 {
-                    if (item.Declaration is not TypeAliasItemSyntax { Bounds: TypeBoundListSyntax bounds }) continue;
+                    if (item.Declaration is not TypeAliasItemSyntax typeAliasItem || typeAliasItem.Bounds is not TypeBoundListSyntax bounds) continue;
                     var predicates = new List<Predicate>();
                     BindBounds(new ProjectionTypeSymbol(item, trait.SelfParameter.Type, trait.TypeParameters.Select(p => p.Type).ToImmutableArray()), bounds, trait.Scope, tree, predicates, null, item);
                     item.Bounds = predicates.ToImmutableArray();
@@ -1826,7 +1827,7 @@ internal sealed class Binder
                         if (parameter.Type is not null)
                         {
                             type = BindType(parameter.Type, function.Scope, tree);
-                            TypeSymbol receiverType = type is IndirectTypeSymbol { Kind: TypeKind.Reference } selfReference ? selfReference.ElementType : type;
+                            TypeSymbol receiverType = type is IndirectTypeSymbol selfReference && selfReference.Kind == TypeKind.Reference ? selfReference.ElementType : type;
                             if (function.SelfType is not null && !TypeSystem.Same(type, function.SelfType) && !TypeSystem.Same(receiverType, function.SelfType))
                                 Unsupported(tree, parameter, "Arbitrary self parameter types");
                         }
@@ -1843,7 +1844,7 @@ internal sealed class Binder
                 function.Parameters = parameters.ToImmutable();
                 function.ReturnType = syntax.ReturnType is null ? Types.Unit : NormalizeIn(BindSignatureType(syntax.ReturnType.Type, function, true), environment);
                 var inputLifetimes = function.Parameters.SelectMany(p => Lifetimes(p.Type)).Distinct().ToArray();
-                LifetimeSymbol? outputLifetime = function.Parameters.FirstOrDefault(p => p.IsSelf)?.Type is IndirectTypeSymbol { Kind: TypeKind.Reference } receiver
+                LifetimeSymbol? outputLifetime = function.Parameters.FirstOrDefault(p => p.IsSelf)?.Type is IndirectTypeSymbol receiver && receiver.Kind == TypeKind.Reference
                     ? receiver.Lifetime : inputLifetimes.Length == 1 ? inputLifetimes[0] : null;
                 if (Lifetimes(function.ReturnType).Any(l => l.IsElided))
                 {
@@ -1909,7 +1910,7 @@ internal sealed class Binder
         _implItems[impl] = (syntax, items);
         if (syntax.Trait is TypeSyntax traitSyntax)
         {
-            if (traitSyntax is not PathTypeSyntax { Path: PathSyntax path }) { Error(tree, traitSyntax, "Expected a trait path."); return; }
+            if (traitSyntax is not PathTypeSyntax pathType || pathType.Path is not PathSyntax path) { Error(tree, traitSyntax, "Expected a trait path."); return; }
             var projections = new List<Predicate>();
             impl.Trait = BindTraitReference(path, impl.SelfType, impl.Scope, tree, projections);
             if (projections.Count != 0) Error(tree, traitSyntax, "Associated type bindings are not allowed in impl headers.");
@@ -2179,7 +2180,7 @@ internal sealed class Binder
         if (IsLocal(reference.Trait)) return true;
         foreach (TypeSymbol type in reference.Arguments.Prepend(reference.Self))
         {
-            TypeSymbol inner = type.Resolve() is IndirectTypeSymbol { Kind: TypeKind.Reference } fundamental ? fundamental.ElementType.Resolve() : type.Resolve();
+            TypeSymbol inner = type.Resolve() is IndirectTypeSymbol fundamental && fundamental.Kind == TypeKind.Reference ? fundamental.ElementType.Resolve() : type.Resolve();
             if (inner is NamedTypeSymbol named && IsLocal(named.Definition)) return true;
             if (inner is ParameterTypeSymbol)
             {
@@ -2252,7 +2253,7 @@ internal sealed class Binder
         }
         finally { _typeDepth--; }
         RecordType(tree, syntax, type);
-        if (syntax is PathTypeSyntax { Path: PathSyntax typePath } && Data(tree).Symbols.TryGetValue(typePath, out SymbolInfo info)) Data(tree).Symbols[syntax] = info;
+        if (syntax is PathTypeSyntax pathType && pathType.Path is PathSyntax typePath && Data(tree).Symbols.TryGetValue(typePath, out SymbolInfo info)) Data(tree).Symbols[syntax] = info;
         CheckLater(() =>
         {
             TypeSymbol resolved = type.Resolve();
@@ -2632,11 +2633,11 @@ internal sealed class Binder
         BoundTupleExpression tuple => tuple.Elements.All(e => IsConstant(e, initializer)),
         BoundArrayExpression array => array.Elements.All(e => IsConstant(e, initializer)),
         BoundConstructionExpression construction => construction.Fields.All(f => IsConstant(f.Value, initializer)) && (construction.Base is null || IsConstant(construction.Base, initializer)),
-        BoundConversionExpression { Conversion: not (ConversionKind.NumericCast or ConversionKind.PointerCast) } conversion => IsConstant(conversion.Operand, initializer),
-        BoundUnaryExpression { Operator: SyntaxKind.AmpersandToken, IsRawBorrow: false, Type: IndirectTypeSymbol { IsMutable: false } } borrow =>
-            IsConstant(borrow.Operand, initializer) || initializer && borrow.Operand is BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Static } },
+        BoundConversionExpression conversion when conversion.Conversion is not (ConversionKind.NumericCast or ConversionKind.PointerCast) => IsConstant(conversion.Operand, initializer),
+        BoundUnaryExpression borrow when borrow.Operator == SyntaxKind.AmpersandToken && !borrow.IsRawBorrow && borrow.Type is IndirectTypeSymbol indirect && !indirect.IsMutable =>
+            IsConstant(borrow.Operand, initializer) || initializer && borrow.Operand is BoundVariableExpression variable && variable.Variable is GlobalSymbol globalSymbol && globalSymbol.Kind == SymbolKind.Static,
         BoundFieldExpression field => IsConstant(field.Receiver, initializer),
-        BoundIndexExpression { Index.ConstantValue.HasValue: true } element => initializer && IsConstant(element.Receiver, initializer),
+        BoundIndexExpression element when element.Index.ConstantValue.HasValue => initializer && IsConstant(element.Receiver, initializer),
         _ => false
     };
     // Constants calling const functions are evaluated where they are used, which only differs from compile-time evaluation when they panic
@@ -2656,10 +2657,10 @@ internal sealed class Binder
     // A constant reduces to the expression that built it, through other constants and the fields and elements of constants
     internal BoundExpression? Reduce(BoundExpression expression) => expression switch
     {
-        BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } constant } => Initializer(constant) is BoundExpression value ? Reduce(value) : null,
-        BoundConversionExpression { Conversion: ConversionKind.Identity } conversion => Reduce(conversion.Operand),
+        BoundVariableExpression variable when variable.Variable is GlobalSymbol constant && constant.Kind == SymbolKind.Constant => Initializer(constant) is BoundExpression value ? Reduce(value) : null,
+        BoundConversionExpression conversion when conversion.Conversion == ConversionKind.Identity => Reduce(conversion.Operand),
         BoundFieldExpression field => Reduce(field.Receiver) is BoundExpression receiver && Field(receiver, field.Name) is BoundExpression value ? Reduce(value) : null,
-        BoundIndexExpression { Index.ConstantValue.Value: BigInteger index } element => Reduce(element.Receiver) is BoundArrayExpression array && index >= 0 &&
+        BoundIndexExpression element when element.Index.ConstantValue.Value is BigInteger index => Reduce(element.Receiver) is BoundArrayExpression array && index >= 0 &&
             index < (array.RepeatCount is null ? array.Elements.Length : ((SequenceTypeSymbol)array.Type).Length ?? 0) ? Reduce(array.Elements[array.RepeatCount is null ? (int)index : 0]) : null,
         BoundIndexExpression => null,
         _ => expression
@@ -2667,8 +2668,8 @@ internal sealed class Binder
     internal BoundExpression? Field(BoundExpression aggregate, string name) => aggregate switch
     {
         BoundTupleExpression tuple => int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out int index) && index < tuple.Elements.Length ? tuple.Elements[index] : null,
-        BoundConstructionExpression construction when construction.Fields.FirstOrDefault(f => f.Field.Name == name) is { Value: BoundExpression given } => given,
-        BoundConstructionExpression { Base: BoundExpression baseValue } => Reduce(baseValue) is BoundExpression reduced ? Field(reduced, name) : null,
+        BoundConstructionExpression construction when construction.Fields.FirstOrDefault(f => f.Field.Name == name).Value is BoundExpression given => given,
+        BoundConstructionExpression construction when construction.Base is BoundExpression baseValue => Reduce(baseValue) is BoundExpression reduced ? Field(reduced, name) : null,
         _ => null
     };
     private void BindDiscriminants()
@@ -2811,7 +2812,7 @@ internal sealed class Binder
             return type switch
             {
                 TupleTypeSymbol tuple => tuple.Elements.All(t => Visit(t, active)),
-                SequenceTypeSymbol { Kind: TypeKind.Array } array => Visit(array.ElementType, active),
+                SequenceTypeSymbol array when array.Kind == TypeKind.Array => Visit(array.ElementType, active),
                 _ => true
             };
         }
@@ -2821,7 +2822,7 @@ internal sealed class Binder
 
     private static IEnumerable<LifetimeSymbol> Lifetimes(TypeSymbol type) => type.Resolve() switch
     {
-        IndirectTypeSymbol { Kind: TypeKind.Reference, Lifetime: LifetimeSymbol lifetime } r => Lifetimes(r.ElementType).Prepend(lifetime),
+        IndirectTypeSymbol r when r.Kind == TypeKind.Reference && r.Lifetime is LifetimeSymbol lifetime => Lifetimes(r.ElementType).Prepend(lifetime),
         TupleTypeSymbol t => t.Elements.SelectMany(Lifetimes),
         SequenceTypeSymbol s => Lifetimes(s.ElementType),
         NamedTypeSymbol n => n.LifetimeArguments.Concat(n.TypeArguments.SelectMany(Lifetimes)),
@@ -2829,7 +2830,7 @@ internal sealed class Binder
     };
     private static TypeSymbol ReplaceElidedLifetimes(TypeSymbol type, LifetimeSymbol lifetime) => type.Resolve() switch
     {
-        IndirectTypeSymbol r => new IndirectTypeSymbol(r.Kind, ReplaceElidedLifetimes(r.ElementType, lifetime), r.IsMutable, r.Lifetime is { IsElided: true } ? lifetime : r.Lifetime),
+        IndirectTypeSymbol r => new IndirectTypeSymbol(r.Kind, ReplaceElidedLifetimes(r.ElementType, lifetime), r.IsMutable, r.Lifetime?.IsElided == true ? lifetime : r.Lifetime),
         TupleTypeSymbol t => new TupleTypeSymbol(t.Elements.Select(e => ReplaceElidedLifetimes(e, lifetime)).ToImmutableArray()),
         SequenceTypeSymbol s => s.WithElement(ReplaceElidedLifetimes(s.ElementType, lifetime)),
         NamedTypeSymbol n => new NamedTypeSymbol(n.Definition, n.TypeArguments.Select(t => ReplaceElidedLifetimes(t, lifetime)).ToImmutableArray(),
@@ -2840,10 +2841,10 @@ internal sealed class Binder
     {
         type = type.Resolve();
         if (type.Kind is TypeKind.String or TypeKind.Slice or TypeKind.Dynamic) return false;
-        if (type is ParameterTypeSymbol { Parameter.IsMaybeSized: true })
-            return environment?.Predicates.Any(p => p is TraitPredicate { Trait: var bound } && ReferenceEquals(bound.Trait, SizedTrait) && TypeSystem.Same(bound.Self, type)) == true;
+        if (type is ParameterTypeSymbol parameter && parameter.Parameter.IsMaybeSized)
+            return environment?.Predicates.Any(p => p is TraitPredicate traitPredicate && traitPredicate.Trait is var bound && ReferenceEquals(bound.Trait, SizedTrait) && TypeSystem.Same(bound.Self, type)) == true;
         if (type is TupleTypeSymbol tuple) return tuple.Elements.All(t => IsSized(t, environment, active));
-        if (type is SequenceTypeSymbol { Kind: TypeKind.Array } array) return IsSized(array.ElementType, environment, active);
+        if (type is SequenceTypeSymbol array && array.Kind == TypeKind.Array) return IsSized(array.ElementType, environment, active);
         if (type is NamedTypeSymbol named)
         {
             active ??= new HashSet<AggregateSymbol>();
@@ -2859,9 +2860,9 @@ internal sealed class Binder
         foreach (Symbol symbol in _declarations)
         {
             if (symbol.SyntaxTree is not SyntaxTree tree || symbol.Declaration is not SyntaxNode syntax) continue;
-            bool unsizedTail = symbol is FieldSymbol { ContainingSymbol: AggregateSymbol { TypeKind: TypeKind.Struct } owner } tail && ReferenceEquals(owner.Fields.LastOrDefault(), tail);
+            bool unsizedTail = symbol is FieldSymbol tail && tail.ContainingSymbol is AggregateSymbol owner && owner.TypeKind == TypeKind.Struct && ReferenceEquals(owner.Fields.LastOrDefault(), tail);
             // Bodiless trait methods are never called by value, so only definitions need sized parameters
-            if (symbol is ParameterSymbol { ContainingSymbol: FunctionSymbol { Declaration.Body: null, Trait: not null } }) continue;
+            if (symbol is ParameterSymbol parameter && parameter.ContainingSymbol is FunctionSymbol functionSymbol && functionSymbol.Declaration.Body is null && functionSymbol.Trait is not null) continue;
             ParamEnv? environment = symbol.ContainingSymbol switch
             {
                 FunctionSymbol function => EnvironmentOf(function),
@@ -2987,7 +2988,7 @@ internal sealed class BodyBinder
     {
         Data.BoundNodes[syntax] = node;
         if (node is BoundExpression expression) _binder.RecordType(_tree, syntax, expression.Type);
-        if (node is BoundCallExpression { Target: BoundFunctionReference function }) _binder.RecordSymbol(_tree, syntax, function.Function);
+        if (node is BoundCallExpression call && call.Target is BoundFunctionReference function) _binder.RecordSymbol(_tree, syntax, function.Function);
         return node;
     }
 
@@ -3167,7 +3168,7 @@ internal sealed class BodyBinder
                 value = value switch { ulong u => new BigInteger(u), UInt128 u => BigInteger.Parse(u.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture), float or double => value, _ => null };
                 if (negative && value is BigInteger signed) value = -signed;
                 else if (negative) value = value switch { float f => -f, double d => -d, _ => value };
-                if (type.Kind == TypeKind.Float && value is BigInteger floating) value = type is PrimitiveTypeSymbol { BitWidth: 32 } ? (object)(float)floating : (double)floating;
+                if (type.Kind == TypeKind.Float && value is BigInteger floating) value = type is PrimitiveTypeSymbol primitive && primitive.BitWidth == 32 ? (object)(float)floating : (double)floating;
                 break;
             case SyntaxKind.FloatingLiteralToken:
                 type = suffix.Length == 0 ? _binder.Fresh(syntax, InferenceKind.Float)
@@ -3197,7 +3198,7 @@ internal sealed class BodyBinder
         _binder.CheckLater(() =>
         {
             EvaluateConstant(expression);
-            if (expression.Type is not PrimitiveTypeSymbol { Kind: TypeKind.Integer } type || expression.ConstantValue.Value is not BigInteger value) return;
+            if (expression.Type is not PrimitiveTypeSymbol type || type.Kind != TypeKind.Integer || expression.ConstantValue.Value is not BigInteger value) return;
             BigInteger min = type.IsSigned ? -(BigInteger.One << (type.BitWidth - 1)) : BigInteger.Zero;
             BigInteger max = (BigInteger.One << (type.BitWidth - (type.IsSigned ? 1 : 0))) - 1;
             if (value < min || value > max) { Error(expression.Syntax, $"Constant value '{value}' overflows '{type}'."); expression.OwnErrors = true; }
@@ -3208,7 +3209,7 @@ internal sealed class BodyBinder
     {
         Symbol? symbol;
         if (syntax.Path is PathSyntax relative && IsTypeRelative(relative, syntax.Span.Start)) return AssociatedValue(relative, syntax);
-        if (syntax.Path is { Qualification: null } path && path.Segments.ToArray() is [{ Arguments: null } segment] && segment.Identifier.Context != 0)
+        if (syntax.Path is PathSyntax path && path.Qualification is null && path.Segments.ToArray() is [PathSegmentSyntax segment] && segment.Arguments is null && segment.Identifier.Context != 0)
         {
             ImmutableArray<Symbol> local = _scope.Find(MacroExpander.Key(segment.Identifier), SymbolNamespace.Value, syntax.Span.Start);
             symbol = local.Length == 1 ? local[0] : _binder.ResolvePath(path, _scope, _tree, SymbolNamespace.Value, position: syntax.Span.Start, hygienic: true);
@@ -3242,14 +3243,14 @@ internal sealed class BodyBinder
                     if (global.Kind == SymbolKind.Static && global.IsMutable && !_unsafe) Error(syntax, "Access to a mutable static requires an unsafe block.");
                 }
                 var bound = new BoundVariableExpression(syntax, variable);
-                if (variable is GlobalSymbol { Kind: SymbolKind.Constant } constant) bound.ConstantValue = constant.ConstantValue;
+                if (variable is GlobalSymbol constant && constant.Kind == SymbolKind.Constant) bound.ConstantValue = constant.ConstantValue;
                 return bound;
             }
             case FunctionSymbol function: return FunctionReference(function, syntax, [], path?.Segments.LastOrDefault()?.Arguments);
             case TypeParameterSymbol parameter when parameter.ConstType is TypeSymbol type: return new BoundGenericConstantExpression(syntax, type, parameter.Type);
-            case AggregateSymbol { Shape: AggregateShape.Unit } aggregate:
+            case AggregateSymbol aggregate when aggregate.Shape == AggregateShape.Unit:
                 return new BoundConstructionExpression(syntax, Instantiate(aggregate, path, syntax), null, []);
-            case VariantSymbol { Shape: AggregateShape.Unit } variant:
+            case VariantSymbol variant when variant.Shape == AggregateShape.Unit:
                 return UnitVariant(syntax, Instantiate(variant.Enum, path, syntax), variant);
             default: return Bad(syntax, $"'{symbol.Name}' cannot be used as a value here.");
         }
@@ -3415,7 +3416,7 @@ internal sealed class BodyBinder
     }
     private BoundExpression RepeatArray(RepeatArrayExpressionSyntax syntax, TypeSymbol? expected)
     {
-        TypeSymbol? contextual = expected?.Resolve() is SequenceTypeSymbol { Kind: TypeKind.Array } array ? array.ElementType : null;
+        TypeSymbol? contextual = expected?.Resolve() is SequenceTypeSymbol array && array.Kind == TypeKind.Array ? array.ElementType : null;
         BoundExpression element = Expression(syntax.Element, contextual);
         BoundExpression count = Expression(syntax.Length, Types.Usize);
         TypeSymbol? length = _binder.Length(count);
@@ -3466,7 +3467,7 @@ internal sealed class BodyBinder
             return new BoundUnaryExpression(syntax, reference.ElementType, op, bound, reference.IsMutable ? ValueCategory.MutablePlace : ValueCategory.Place);
         }
         if (!IsBuiltinOperand(Structural(bound.Type)) && !bound.Type.IsError && op is SyntaxKind.MinusToken or SyntaxKind.BangToken &&
-            _binder.FindLangItem(op == SyntaxKind.MinusToken ? "neg" : "not") is TraitSymbol { TypeParameters.IsEmpty: true } trait &&
+            _binder.FindLangItem(op == SyntaxKind.MinusToken ? "neg" : "not") is TraitSymbol trait && trait.TypeParameters.IsEmpty &&
             trait.Methods.FirstOrDefault(m => m.Name == (op == SyntaxKind.MinusToken ? "neg" : "not")) is FunctionSymbol method)
         {
             BoundFunctionReference target = TraitMethodReference(method, bound.Type, [], null, syntax);
@@ -3494,12 +3495,12 @@ internal sealed class BodyBinder
             if (type.IsError) return;
             bool valid = expression.Operator switch
             {
-                SyntaxKind.MinusToken => type.Kind == TypeKind.Float || type is PrimitiveTypeSymbol { Kind: TypeKind.Integer, IsSigned: true },
+                SyntaxKind.MinusToken => type.Kind == TypeKind.Float || type is PrimitiveTypeSymbol primitive && primitive.Kind == TypeKind.Integer && primitive.IsSigned,
                 SyntaxKind.BangToken => type.Kind is TypeKind.Integer or TypeKind.Boolean,
                 _ => false
             };
             if (!valid) { Error(expression.Syntax, $"Unary operator is not defined for '{type}'."); expression.OwnErrors = true; }
-            if (expression.Operator == SyntaxKind.BangToken && type is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer && expression.Operand.ConstantValue.Value is BigInteger n)
+            if (expression.Operator == SyntaxKind.BangToken && type is PrimitiveTypeSymbol integer && integer.Kind == TypeKind.Integer && expression.Operand.ConstantValue.Value is BigInteger n)
                 expression.ConstantValue = ConstantValue.From(integer.IsSigned ? ~n : ((BigInteger.One << integer.BitWidth) - 1) ^ n);
         });
     }
@@ -3515,7 +3516,13 @@ internal sealed class BodyBinder
         return BinaryOperation(syntax, op, left, right);
     }
     // Scalars keep the builtin operators; everything else goes through the operator traits like rustc's lookup_op_method
-    private static bool IsBuiltinOperand(TypeSymbol type) => type.Resolve() is PrimitiveTypeSymbol { Kind: not TypeKind.String } or InferenceTypeSymbol or IndirectTypeSymbol { Kind: TypeKind.Pointer };
+    private static bool IsBuiltinOperand(TypeSymbol type) => type.Resolve() switch
+    {
+        PrimitiveTypeSymbol primitive => primitive.Kind != TypeKind.String,
+        IndirectTypeSymbol indirect => indirect.Kind == TypeKind.Pointer,
+        InferenceTypeSymbol => true,
+        _ => false
+    };
     private static (string Item, string Method)? OperatorTrait(SyntaxKind op) => op switch
     {
         SyntaxKind.PlusToken => ("add", "add"), SyntaxKind.MinusToken => ("sub", "sub"), SyntaxKind.StarToken => ("mul", "mul"),
@@ -3575,7 +3582,7 @@ internal sealed class BodyBinder
             if (op is SyntaxKind.SlashToken or SyntaxKind.PercentToken && right.ConstantValue.Value is BigInteger divisor)
             {
                 if (divisor.IsZero) { Error(syntax, "Division by zero in a constant expression."); result.OwnErrors = true; }
-                else if (divisor == -1 && type is PrimitiveTypeSymbol { IsSigned: true } signed && left.ConstantValue.Value is BigInteger dividend && dividend == -(BigInteger.One << (signed.BitWidth - 1)))
+                else if (divisor == -1 && type is PrimitiveTypeSymbol signed && signed.IsSigned && left.ConstantValue.Value is BigInteger dividend && dividend == -(BigInteger.One << (signed.BitWidth - 1)))
                 { Error(syntax, $"Constant division overflows '{type}'."); result.OwnErrors = true; }
             }
         });
@@ -3634,12 +3641,12 @@ internal sealed class BodyBinder
     {
         switch (expression)
         {
-            case BoundLiteralExpression literal when literal.Type is PrimitiveTypeSymbol { Name: "f32" } && literal.ConstantValue.Value is double d:
+            case BoundLiteralExpression literal when literal.Type is PrimitiveTypeSymbol primitive && primitive.Name == "f32" && literal.ConstantValue.Value is double d:
                 literal.ConstantValue = ConstantValue.From((float)d);
                 break;
             case BoundUnaryExpression unary:
                 EvaluateConstant(unary.Operand);
-                if (unary.Operator == SyntaxKind.BangToken && unary.Type is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer && unary.Operand.ConstantValue.Value is BigInteger bits)
+                if (unary.Operator == SyntaxKind.BangToken && unary.Type is PrimitiveTypeSymbol integer && integer.Kind == TypeKind.Integer && unary.Operand.ConstantValue.Value is BigInteger bits)
                     unary.ConstantValue = ConstantValue.From(integer.IsSigned ? ~bits : ((BigInteger.One << integer.BitWidth) - 1) ^ bits);
                 else if (unary.Operator == SyntaxKind.MinusToken && unary.Operand.ConstantValue.Value is float single)
                     unary.ConstantValue = ConstantValue.From(-single);
@@ -3647,16 +3654,16 @@ internal sealed class BodyBinder
             case BoundBinaryExpression binary:
                 EvaluateConstant(binary.Left); EvaluateConstant(binary.Right);
                 binary.ConstantValue = FoldBinary(binary.Operator, binary.Left.ConstantValue, binary.Right.ConstantValue, binary.Syntax);
-                if (binary.Operator is SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken && binary.Type is PrimitiveTypeSymbol { Kind: TypeKind.Integer } shifted && binary.ConstantValue.Value is BigInteger value)
+                if (binary.Operator is SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken && binary.Type is PrimitiveTypeSymbol shifted && shifted.Kind == TypeKind.Integer && binary.ConstantValue.Value is BigInteger value)
                     binary.ConstantValue = ConstantValue.From(Truncate(value, shifted));
                 break;
             case BoundConversionExpression conversion:
                 EvaluateConstant(conversion.Operand);
-                if (conversion.Conversion == ConversionKind.NumericCast && conversion.Type is PrimitiveTypeSymbol { Kind: TypeKind.Integer } destination && conversion.Operand.ConstantValue.Value is BigInteger source)
+                if (conversion.Conversion == ConversionKind.NumericCast && conversion.Type is PrimitiveTypeSymbol destination && destination.Kind == TypeKind.Integer && conversion.Operand.ConstantValue.Value is BigInteger source)
                     conversion.ConstantValue = ConstantValue.From(Truncate(source, destination));
                 else if (conversion.Conversion is ConversionKind.Identity or ConversionKind.Never) conversion.ConstantValue = conversion.Operand.ConstantValue;
                 break;
-            case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } global } variable:
+            case BoundVariableExpression variable when variable.Variable is GlobalSymbol global && global.Kind == SymbolKind.Constant:
                 variable.ConstantValue = global.ConstantValue;
                 break;
         }
@@ -3691,7 +3698,7 @@ internal sealed class BodyBinder
     }
     private void Assigned(SyntaxNode syntax, BoundExpression target)
     {
-        if (target is BoundVariableExpression { Variable: LocalSymbol or ParameterSymbol } variable)
+        if (target is BoundVariableExpression variable && variable.Variable is LocalSymbol or ParameterSymbol)
         {
             if (!variable.Variable.IsMutable && _assigned.Contains(variable.Variable))
                 Error(syntax, $"Cannot assign to immutable '{variable.Variable.Name}'.");
@@ -3720,15 +3727,15 @@ internal sealed class BodyBinder
         {
             TypeSymbol source = operand.Type;
             bool valid = TypeSystem.Same(source, type) || source.IsNumeric && type.IsNumeric || source.Kind is TypeKind.Boolean or TypeKind.Character && type.IsInteger ||
-                source is NamedTypeSymbol { Kind: TypeKind.Enum } fieldless && fieldless.Definition.Variants.All(v => v.Fields.IsEmpty) && type.IsInteger ||
-                source is PrimitiveTypeSymbol { Name: "u8" } && type.Kind == TypeKind.Character ||
+                source is NamedTypeSymbol fieldless && fieldless.Kind == TypeKind.Enum && fieldless.Definition.Variants.All(v => v.Fields.IsEmpty) && type.IsInteger ||
+                source is PrimitiveTypeSymbol primitive && primitive.Name == "u8" && type.Kind == TypeKind.Character ||
                 source is IndirectTypeSymbol pointer && pointer.Kind == TypeKind.Pointer && (type is IndirectTypeSymbol destinationPointer && destinationPointer.Kind == TypeKind.Pointer && (_binder.IsSized(destinationPointer.ElementType, _environment) || !_binder.IsSized(pointer.ElementType, _environment)) || type.IsInteger && _binder.IsSized(pointer.ElementType, _environment)) ||
-                source.IsInteger && type is IndirectTypeSymbol { Kind: TypeKind.Pointer } fromInteger && _binder.IsSized(fromInteger.ElementType) ||
-                source.Kind == TypeKind.Function && (type.IsInteger || type is IndirectTypeSymbol { Kind: TypeKind.Pointer } fromFunction && _binder.IsSized(fromFunction.ElementType)) ||
-                source is IndirectTypeSymbol { Kind: TypeKind.Reference } reference && type is IndirectTypeSymbol { Kind: TypeKind.Pointer } made && (reference.IsMutable || !made.IsMutable) && TypeSystem.Same(reference.ElementType, made.ElementType);
+                source.IsInteger && type is IndirectTypeSymbol fromInteger && fromInteger.Kind == TypeKind.Pointer && _binder.IsSized(fromInteger.ElementType) ||
+                source.Kind == TypeKind.Function && (type.IsInteger || type is IndirectTypeSymbol fromFunction && fromFunction.Kind == TypeKind.Pointer && _binder.IsSized(fromFunction.ElementType)) ||
+                source is IndirectTypeSymbol reference && reference.Kind == TypeKind.Reference && type is IndirectTypeSymbol made && made.Kind == TypeKind.Pointer && (reference.IsMutable || !made.IsMutable) && TypeSystem.Same(reference.ElementType, made.ElementType);
             if (!valid && !source.IsError && !type.IsError) { Error(syntax, $"Invalid cast from '{source}' to '{type}'."); cast.OwnErrors = true; }
         });
-        if (type is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer && operand.ConstantValue.Value is BigInteger n)
+        if (type is PrimitiveTypeSymbol integer && integer.Kind == TypeKind.Integer && operand.ConstantValue.Value is BigInteger n)
         {
             BigInteger modulus = BigInteger.One << integer.BitWidth;
             n = ((n % modulus) + modulus) % modulus;
@@ -3745,7 +3752,7 @@ internal sealed class BodyBinder
         if (syntax.Target is PathExpressionSyntax path)
         {
             Symbol? symbol = _binder.ResolvePath(path.Path, _scope, _tree, SymbolNamespace.Value, false, path.Span.Start);
-            if (symbol is AggregateSymbol { Shape: AggregateShape.Tuple } or VariantSymbol { Shape: AggregateShape.Tuple })
+            if (symbol is AggregateSymbol aggregate && aggregate.Shape == AggregateShape.Tuple || symbol is VariantSymbol variantSymbol && variantSymbol.Shape == AggregateShape.Tuple)
             {
                 _binder.ResolvePath(path.Path, _scope, _tree, SymbolNamespace.Value, position: path.Span.Start);
                 AggregateSymbol definition = symbol is VariantSymbol variant ? variant.Enum : (AggregateSymbol)symbol;
@@ -3827,7 +3834,7 @@ internal sealed class BodyBinder
         SyntaxNode receiverSyntax = member.Receiver ?? (SyntaxNode)member;
         string name = Binder.Name(member.Member);
         _binder.SelectWherePossible();
-        if (receiver.Type is InferenceTypeSymbol { Constraint: InferenceKind.Any })
+        if (receiver.Type is InferenceTypeSymbol inference && inference.Constraint == InferenceKind.Any)
             return Fail(member, $"Type annotations needed before calling method '{name}'.", "RTRA0282", [receiver]);
         if (receiver.Type.IsError) return Bad(member, children: [receiver]);
         var steps = new List<TypeSymbol> { receiver.Type };
@@ -3871,7 +3878,7 @@ internal sealed class BodyBinder
         if (pick.Adjustment == Adjustment.None && steps[pick.Step] is DynamicTypeSymbol unsized)
             return Fail(member, $"Cannot move a value of type '{unsized}' to call '{name}'.", "RTRA0161", [receiver]);
         // A reference picked by value is reborrowed rather than moved
-        if (pick.Adjustment == Adjustment.None && steps[pick.Step] is IndirectTypeSymbol { Kind: TypeKind.Reference } picked)
+        if (pick.Adjustment == Adjustment.None && steps[pick.Step] is IndirectTypeSymbol picked && picked.Kind == TypeKind.Reference)
             pick = pick with { Step = pick.Step + 1, Adjustment = picked.IsMutable ? Adjustment.Mutable : Adjustment.Shared };
         BoundExpression self = receiver;
         for (int i = 0; i < (pick.Step == unsize ? pick.Step - 1 : pick.Step); i++)
@@ -4111,7 +4118,7 @@ internal sealed class BodyBinder
         Symbol? symbol = _binder.ResolvePath(syntax.Path, _scope, _tree, SymbolNamespace.Type);
         NamedTypeSymbol? aliasType = symbol is TypeAliasSymbol ? _binder.BindPathType(syntax.Path, _scope, _tree, true) as NamedTypeSymbol : null;
         AggregateSymbol? definition = symbol switch { AggregateSymbol a => a, VariantSymbol v => v.Enum, _ => aliasType?.Definition };
-        if (symbol is null || definition is null || symbol is AggregateSymbol { TypeKind: TypeKind.Enum }) return Bad(syntax, "A struct expression requires a struct or enum variant.");
+        if (symbol is null || definition is null || symbol is AggregateSymbol aggregate && aggregate.TypeKind == TypeKind.Enum) return Bad(syntax, "A struct expression requires a struct or enum variant.");
         NamedTypeSymbol type = aliasType ?? Instantiate(definition, syntax.Path, syntax);
         if (expected is not null) _binder.Unify(type, expected);
         ImmutableArray<FieldSymbol> fields = symbol is VariantSymbol variant ? variant.Fields : definition.Fields;
@@ -4225,7 +4232,7 @@ internal sealed class BodyBinder
                 break;
             }
             case EmptyStatementSyntax: bound = new BoundExpressionStatement(statement, null); break;
-            case ItemStatementSyntax { Item: MacroDefinitionItemSyntax definition }:
+            case ItemStatementSyntax item when item.Item is MacroDefinitionItemSyntax definition:
                 _macros = _binder.DefineMacro(definition, _tree, _macros);
                 return;
             case ItemStatementSyntax item when item.Item is ItemSyntax declared && (_binder.BlockItems.Contains(declared) || !_binder.Enabled(declared.Attributes, _tree)):
@@ -4458,7 +4465,7 @@ internal sealed class BodyBinder
             value = CheckMutablePattern(pattern, value);
             return Record(let, new BoundPatternTestExpression(let, Types.Bool, pattern, value));
         }
-        if (syntax is BinaryExpressionSyntax { OperatorToken.Kind: SyntaxKind.AmpersandAmpersandToken } and)
+        if (syntax is BinaryExpressionSyntax and && and.OperatorToken.Kind == SyntaxKind.AmpersandAmpersandToken)
         {
             BoundExpression left = Condition(and.Left, out FlowState leftFalse);
             BoundExpression right = Condition(and.Right, out FlowState rightFalse);
@@ -4938,7 +4945,7 @@ internal sealed class BodyBinder
                 bool mutable = Binder.Has(identifier, SyntaxKind.MutKeyword);
                 Symbol? existing = ExistingValue(identifier);
                 if (NamedConstant(identifier) is Symbol constant) return ConstantPattern(constant, syntax, input);
-                if (existing is GlobalSymbol or VariantSymbol { Shape: AggregateShape.Unit } or AggregateSymbol { Shape: AggregateShape.Unit })
+                if (existing is GlobalSymbol || existing is VariantSymbol variant && variant.Shape == AggregateShape.Unit || existing is AggregateSymbol aggregate && aggregate.Shape == AggregateShape.Unit)
                     Error(syntax, $"Pattern binding cannot shadow '{name}'.");
                 if (mode != BindingMode.Value && (byRef || mutable)) Error(syntax, "Explicit ref or mut bindings require the default move binding mode in Rust 2024.");
                 BindingMode bindingMode = byRef ? mutable ? BindingMode.MutableReference : BindingMode.Reference : mode;
@@ -4998,12 +5005,12 @@ internal sealed class BodyBinder
                 bool mutable = Binder.Has(syntax, SyntaxKind.MutKeyword);
                 if (mode != BindingMode.Value) Error(syntax, "Reference patterns require the default move binding mode in Rust 2024.");
                 if (input is InferenceTypeSymbol) _binder.Unify(input, new IndirectTypeSymbol(TypeKind.Reference, _binder.Fresh(syntax), mutable));
-                if (input.Resolve() is not IndirectTypeSymbol { Kind: TypeKind.Reference } refType || refType.IsMutable != mutable)
+                if (input.Resolve() is not IndirectTypeSymbol refType || refType.Kind != TypeKind.Reference || refType.IsMutable != mutable)
                 { Error(syntax, "Reference pattern has an incompatible reference type."); return new BoundPattern(syntax, input, BoundPatternKind.Error); }
                 TypeSymbol element = refType.ElementType;
                 if (Binder.Has(syntax, SyntaxKind.AmpersandAmpersandToken))
                 {
-                    if (element.Resolve() is IndirectTypeSymbol { Kind: TypeKind.Reference, IsMutable: false } inner) element = inner.ElementType;
+                    if (element.Resolve() is IndirectTypeSymbol inner && inner.Kind == TypeKind.Reference && !inner.IsMutable) element = inner.ElementType;
                     else Error(syntax, "Double-reference pattern requires two references.");
                 }
                 BoundPattern pattern = Pattern(referencePattern.Pattern, element, syntax, visibleFrom, names);
@@ -5054,7 +5061,7 @@ internal sealed class BodyBinder
             }
             case SlicePatternSyntax slice:
             {
-                if (input is not SequenceTypeSymbol { Kind: TypeKind.Array or TypeKind.Slice } sequence)
+                if (input is not SequenceTypeSymbol sequence || sequence.Kind is not (TypeKind.Array or TypeKind.Slice))
                 { Error(syntax, $"Slice pattern cannot match '{input}'."); return new BoundPattern(syntax, input, BoundPatternKind.Error); }
                 if (sequence.Count?.Resolve() is ParameterTypeSymbol)
                 { Error(syntax, "Cannot pattern-match on an array without a fixed length.", "RTRA0730"); return new BoundPattern(syntax, input, BoundPatternKind.Error); }
@@ -5143,7 +5150,7 @@ internal sealed class BodyBinder
     }
     private BoundPattern ConstantPattern(Symbol symbol, SyntaxNode syntax, TypeSymbol input, PathSyntax? path = null)
     {
-        if (symbol is GlobalSymbol { Kind: SymbolKind.Constant } constant)
+        if (symbol is GlobalSymbol constant && constant.Kind == SymbolKind.Constant)
         {
             BoundExpression? initializer = _binder.Initializer(constant);
             BoundExpression value = Coerce(Value(constant, syntax), input, syntax);
@@ -5151,7 +5158,7 @@ internal sealed class BodyBinder
             if (!value.ConstantValue.HasValue && !value.HasErrors && initializer is not null) return Destructure(initializer, input, syntax);
             return new BoundPattern(syntax, input, BoundPatternKind.Literal, matched: constant, value: value);
         }
-        AggregateSymbol? aggregate = symbol switch { AggregateSymbol { Shape: AggregateShape.Unit } a => a, VariantSymbol { Shape: AggregateShape.Unit } v => v.Enum, _ => null };
+        AggregateSymbol? aggregate = symbol switch { AggregateSymbol a when a.Shape == AggregateShape.Unit => a, VariantSymbol v when v.Shape == AggregateShape.Unit => v.Enum, _ => null };
         if (aggregate is null) { Error(syntax, "Expected a constant or unit constructor."); return new BoundPattern(syntax, input, BoundPatternKind.Error); }
         NamedTypeSymbol type = Instantiate(aggregate, path, syntax);
         if (!_binder.Unify(input, type)) Error(syntax, $"Pattern type '{type}' does not match '{input}'.");
@@ -5163,19 +5170,19 @@ internal sealed class BodyBinder
     {
         switch (value)
         {
-            case BoundExpression { ConstantValue.HasValue: true }: return new BoundPattern(syntax, input, BoundPatternKind.Literal, value: value);
-            case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } constant } when _binder.Initializer(constant) is BoundExpression initializer:
+            case BoundExpression bound when bound.ConstantValue.HasValue: return new BoundPattern(syntax, input, BoundPatternKind.Literal, value: value);
+            case BoundVariableExpression variable when variable.Variable is GlobalSymbol constant && constant.Kind == SymbolKind.Constant && _binder.Initializer(constant) is BoundExpression initializer:
                 return Destructure(initializer, input, syntax);
-            case BoundConversionExpression { Conversion: ConversionKind.Identity } conversion: return Destructure(conversion.Operand, input, syntax);
+            case BoundConversionExpression conversion when conversion.Conversion == ConversionKind.Identity: return Destructure(conversion.Operand, input, syntax);
             case BoundTupleExpression tuple:
                 ImmutableArray<BoundPattern> elements = tuple.Elements.Select(e => Destructure(e, e.Type, syntax)).ToImmutableArray();
                 return new BoundPattern(syntax, input, BoundPatternKind.Tuple, elements, irrefutable: elements.All(p => p.IsIrrefutable));
-            case BoundConstructionExpression { Base: null } construction:
+            case BoundConstructionExpression construction when construction.Base is null:
                 ImmutableArray<BoundPattern> fields = construction.Fields.Select(f => Destructure(f.Value, f.Value.Type, syntax)).ToImmutableArray();
                 AggregateSymbol definition = ((NamedTypeSymbol)construction.Type).Definition;
                 return new BoundPattern(syntax, input, BoundPatternKind.Aggregate, fields, matched: (Symbol?)construction.Variant ?? definition, fields: construction.Fields.Select(f => f.Field).ToImmutableArray(),
                     irrefutable: (definition.TypeKind == TypeKind.Struct || definition.Variants.Length == 1) && fields.All(p => p.IsIrrefutable));
-            case BoundUnaryExpression { Operator: SyntaxKind.AmpersandToken } borrow:
+            case BoundUnaryExpression borrow when borrow.Operator == SyntaxKind.AmpersandToken:
                 BoundPattern referenced = Destructure(borrow.Operand, borrow.Operand.Type, syntax);
                 return new BoundPattern(syntax, input, BoundPatternKind.Reference, [referenced], irrefutable: referenced.IsIrrefutable);
             default:
@@ -5189,7 +5196,7 @@ internal sealed class BodyBinder
         Symbol? symbol = _binder.ResolvePath(path, _scope, _tree, elements is null ? SymbolNamespace.Type : SymbolNamespace.Value);
         NamedTypeSymbol? aliasType = symbol is TypeAliasSymbol ? _binder.BindPathType(path, _scope, _tree, true) as NamedTypeSymbol : null;
         AggregateSymbol? aggregate = symbol switch { AggregateSymbol a => a, VariantSymbol v => v.Enum, _ => aliasType?.Definition };
-        if (symbol is null || aggregate is null || symbol is AggregateSymbol { TypeKind: TypeKind.Enum })
+        if (symbol is null || aggregate is null || symbol is AggregateSymbol aggregateSymbol && aggregateSymbol.TypeKind == TypeKind.Enum)
         { Error(syntax, "Pattern requires a struct or enum variant."); return new BoundPattern(syntax, input, BoundPatternKind.Error); }
         AggregateShape shape = symbol is VariantSymbol shapedVariant ? shapedVariant.Shape : aggregate.Shape;
         if (elements is not null && shape != AggregateShape.Tuple) Error(syntax, "Tuple-struct pattern requires a tuple constructor.");
@@ -5276,7 +5283,7 @@ internal sealed class BodyBinder
     private static IEnumerable<BoundPattern?[]> Expand(BoundPattern?[] row)
     {
         BoundPattern? head = row[0];
-        while (head is BoundPattern { PatternKind: BoundPatternKind.Binding } binding) head = binding.Subpatterns.FirstOrDefault();
+        while (head is BoundPattern binding && binding.PatternKind == BoundPatternKind.Binding) head = binding.Subpatterns.FirstOrDefault();
         if (head?.PatternKind is BoundPatternKind.Wildcard or BoundPatternKind.Rest or BoundPatternKind.Error) head = null;
         if (head?.PatternKind != BoundPatternKind.Or) return [[head, .. row[1..]]];
         return head.Subpatterns.SelectMany(alternative => Expand([alternative, .. row[1..]]));
@@ -5290,15 +5297,15 @@ internal sealed class BodyBinder
         int ends = slices.Select(Rest).Where(r => r >= 0).DefaultIfEmpty(0).Max() + slices.Where(h => Rest(h) >= 0).Select(h => h.Subpatterns.Length - 1 - Rest(h)).DefaultIfEmpty(0).Max();
         return type switch
         {
-            { Kind: TypeKind.Boolean } => [(true, []), (false, [])],
-            { Kind: TypeKind.Never } => [],
-            NamedTypeSymbol { Kind: TypeKind.Enum } named => named.Definition.Variants.Select(v => ((object)v, v.Fields.Select(f => Types.FieldType(f, named)).ToArray())).ToList(),
-            NamedTypeSymbol { Kind: TypeKind.Struct } named => [(SingleConstructor, named.Definition.Fields.Select(f => Types.FieldType(f, named)).ToArray())],
+            TypeSymbol typeSymbol when typeSymbol.Kind == TypeKind.Boolean => [(true, []), (false, [])],
+            TypeSymbol typeSymbol when typeSymbol.Kind == TypeKind.Never => [],
+            NamedTypeSymbol named when named.Kind == TypeKind.Enum => named.Definition.Variants.Select(v => ((object)v, v.Fields.Select(f => Types.FieldType(f, named)).ToArray())).ToList(),
+            NamedTypeSymbol named when named.Kind == TypeKind.Struct => [(SingleConstructor, named.Definition.Fields.Select(f => Types.FieldType(f, named)).ToArray())],
             TupleTypeSymbol tuple => [(SingleConstructor, tuple.Elements.ToArray())],
-            IndirectTypeSymbol { Kind: TypeKind.Reference } reference => [(SingleConstructor, [reference.ElementType])],
-            SequenceTypeSymbol { Kind: TypeKind.Array, Length: ulong length } array =>
+            IndirectTypeSymbol reference when reference.Kind == TypeKind.Reference => [(SingleConstructor, [reference.ElementType])],
+            SequenceTypeSymbol array when array.Kind == TypeKind.Array && array.Length is ulong length =>
                 [(SingleConstructor, Enumerable.Repeat(array.ElementType, (int)Math.Min(length, (ulong)Math.Max(longest, ends))).ToArray())],
-            SequenceTypeSymbol { Kind: TypeKind.Slice } slice => Enumerable.Range(0, Math.Max(longest + 1, ends) + 1).Select(n => ((object)n, Enumerable.Repeat(slice.ElementType, n).ToArray())).ToList(),
+            SequenceTypeSymbol slice when slice.Kind == TypeKind.Slice => Enumerable.Range(0, Math.Max(longest + 1, ends) + 1).Select(n => ((object)n, Enumerable.Repeat(slice.ElementType, n).ToArray())).ToList(),
             _ => null
         };
     }
@@ -5309,7 +5316,7 @@ internal sealed class BodyBinder
         if (constructor is int length) return head.PatternKind == BoundPatternKind.Slice && (Rest(head) >= 0 ? head.Subpatterns.Length - 1 <= length : head.Subpatterns.Length == length);
         object? key = head.MatchedSymbol as VariantSymbol ?? head.Value?.ConstantValue.Value switch
         {
-            BigInteger discriminant when type is NamedTypeSymbol { Kind: TypeKind.Enum } named => named.Definition.Variants.FirstOrDefault(v => v.Discriminant == discriminant),
+            BigInteger discriminant when type is NamedTypeSymbol named && named.Kind == TypeKind.Enum => named.Definition.Variants.FirstOrDefault(v => v.Discriminant == discriminant),
             var value => value
         };
         return constructor.Equals(key);

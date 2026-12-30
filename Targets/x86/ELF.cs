@@ -296,7 +296,7 @@ public static class X86ElfWriter
         {
             foreach (var operand in Operands(instruction))
             {
-                if (operand.Symbol is { Length: > 0 } symbol)
+                if (operand.Symbol is string symbol && symbol.Length > 0)
                     yield return symbol;
             }
         }

@@ -222,7 +222,7 @@ namespace Cnidaria.Cs
             {
                 if (node.Kind is GenTreeKind.StoreLocal or GenTreeKind.StoreArg or GenTreeKind.StoreTemp)
                 {
-                    if (node.LocalDescriptor is not { HasMemoryAlias: false } descriptor)
+                    if (node.LocalDescriptor is not GenLocalDescriptor descriptor || descriptor.HasMemoryAlias)
                         return false;
 
                     return !isInsideTry ||

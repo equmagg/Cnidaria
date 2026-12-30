@@ -22,7 +22,7 @@ namespace Cnidaria.Cs
         }
         private static int ElementSize(TypeSymbol type)
         {
-            if (type is NamedTypeSymbol { TypeKind: TypeKind.Enum } enumType)
+            if (type is NamedTypeSymbol enumType && enumType.TypeKind == TypeKind.Enum)
                 type = enumType.EnumUnderlyingType ?? type;
             return type.SpecialType switch
             {
@@ -247,7 +247,7 @@ namespace Cnidaria.Cs
             private static bool IsVoid(TypeSymbol type) => type.SpecialType == SpecialType.System_Void;
 
             private static TypeSymbol UnderlyingType(TypeSymbol type)
-                => type is NamedTypeSymbol { TypeKind: TypeKind.Enum } enumType
+                => type is NamedTypeSymbol enumType && enumType.TypeKind == TypeKind.Enum
                     ? enumType.EnumUnderlyingType ?? type
                     : type;
 
@@ -543,6 +543,7 @@ namespace Cnidaria.Cs
                             EmitExpression(closureSlot.Closure, EmitMode.Value);
                             _il.EmitI4(closureSlot.SlotIndex);
                             _il.Emit(ILOpCode.Ldelem_Ref, 2, 1);
+                            _il.EmitToken(ILOpCode.Castclass, _tokens.GetTypeToken(closureSlot.Type), 1, 1);
                         }
                         return;
                     case BoundClosureAccessExpression closureAccess:
@@ -550,8 +551,7 @@ namespace Cnidaria.Cs
                         {
                             EmitExpression(closureAccess.Cell, EmitMode.Value);
                             _il.EmitI4(0);
-                            _il.Emit(ILOpCode.Ldelem_Ref, 2, 1);
-                            EmitUnboxClosureValue(closureAccess.Type);
+                            EmitLoadElement(closureAccess.Type);
                         }
                         return;
                     case BoundObjectCreationExpression obj:
@@ -634,7 +634,7 @@ namespace Cnidaria.Cs
                         return;
                     case BoundTypeOfExpression typeOf:
                         if (mode == EmitMode.Value)
-                            EmitTypeObject(typeOf.OperandType);
+                            EmitTypeObject(typeOf);
                         return;
                     default:
                         throw new NotSupportedException($"Expression '{e.GetType().Name}' is not supported by the IL emitter.");
@@ -956,7 +956,7 @@ namespace Cnidaria.Cs
                         _il.Emit(ILOpCode.Conv_I8, 1, 1);
                     return;
                 }
-                if (bin.Type is NamedTypeSymbol { TypeKind: TypeKind.Delegate } delegateType &&
+                if (bin.Type is NamedTypeSymbol delegateType && delegateType.TypeKind == TypeKind.Delegate &&
                     op is BoundBinaryOperatorKind.Add or BoundBinaryOperatorKind.Subtract)
                 {
                     _il.EmitToken(ILOpCode.Call, _tokens.GetWellKnownMethodToken(
@@ -1102,7 +1102,7 @@ namespace Cnidaria.Cs
                     case BoundArrayElementAccessExpression aea:
                         EmitArrayElementStore(aea, assignment, mode);
                         return;
-                    case BoundMemberAccessExpression { Member: FieldSymbol fs } leftField:
+                    case BoundMemberAccessExpression leftField when leftField.Member is FieldSymbol fs:
                         EmitFieldStore(fs, leftField, assignment, mode);
                         return;
                     case BoundClosureAccessExpression closureAccess:
@@ -1110,8 +1110,7 @@ namespace Cnidaria.Cs
                         _il.EmitI4(0);
                         EmitExpression(assignment.Right, EmitMode.Value);
                         int closureSpill = EmitKeepValue(assignment.Type, mode);
-                        EmitBoxClosureValue(closureAccess.Type);
-                        _il.Emit(ILOpCode.Stelem_Ref, 3, 0);
+                        EmitStoreElement(closureAccess.Type);
                         EmitReloadValue(closureSpill);
                         return;
                     case BoundLocalExpression leftLocal:
@@ -1462,7 +1461,7 @@ namespace Cnidaria.Cs
                 var members = delegateType.GetMembers();
                 for (int i = 0; i < members.Length; i++)
                 {
-                    if (members[i] is MethodSymbol { IsConstructor: true, IsStatic: false } ctor && ctor.Parameters.Length == 2)
+                    if (members[i] is MethodSymbol ctor && ctor.IsConstructor && !ctor.IsStatic && ctor.Parameters.Length == 2)
                         return ctor;
                 }
                 throw new InvalidOperationException($"Delegate type '{delegateType.Name}' has no (object, native int) constructor.");
@@ -1470,13 +1469,13 @@ namespace Cnidaria.Cs
 
             private void EmitClosureCellCreation(BoundClosureCellCreationExpression cell, EmitMode mode)
             {
+                TypeSymbol valueType = ((ArrayTypeSymbol)cell.Type).ElementType;
                 _il.EmitI4(1);
-                _il.EmitToken(ILOpCode.Newarr, _tokens.GetTypeToken(((ArrayTypeSymbol)cell.Type).ElementType), 1, 1);
+                _il.EmitToken(ILOpCode.Newarr, _tokens.GetTypeToken(valueType), 1, 1);
                 _il.Emit(ILOpCode.Dup, 1, 2);
                 _il.EmitI4(0);
                 EmitExpression(cell.InitialValue, EmitMode.Value);
-                EmitBoxClosureValue(cell.ValueType);
-                _il.Emit(ILOpCode.Stelem_Ref, 3, 0);
+                EmitStoreElement(valueType);
                 if (mode == EmitMode.Discard)
                     _il.Emit(ILOpCode.Pop, 1, 0);
             }
@@ -1494,20 +1493,6 @@ namespace Cnidaria.Cs
                 if (mode == EmitMode.Discard)
                     _il.Emit(ILOpCode.Pop, 1, 0);
             }
-            private void EmitBoxClosureValue(TypeSymbol valueType)
-            {
-                if (valueType.IsValueType || valueType is TypeParameterSymbol)
-                    _il.EmitToken(ILOpCode.Box, _tokens.GetTypeToken(valueType), 1, 1);
-            }
-            private void EmitUnboxClosureValue(TypeSymbol valueType)
-            {
-                if (valueType.SpecialType == SpecialType.System_Object)
-                    return;
-                if (valueType.IsValueType || valueType is TypeParameterSymbol)
-                    _il.EmitToken(ILOpCode.Unbox_Any, _tokens.GetTypeToken(valueType), 1, 1);
-                else
-                    _il.EmitToken(ILOpCode.Castclass, _tokens.GetTypeToken(valueType), 1, 1);
-            }
 
             private static bool IsInNamespace(NamedTypeSymbol type, params string[] nsParts)
             {
@@ -1523,7 +1508,7 @@ namespace Cnidaria.Cs
             private static bool IsDelegateInvokeCall(BoundCallExpression call)
                 => !call.Method.IsStatic &&
                    call.Method.Name == "Invoke" &&
-                   call.Method.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Delegate };
+                   call.Method.ContainingSymbol is NamedTypeSymbol named && named.TypeKind == TypeKind.Delegate;
 
             private void EmitCall(BoundCallExpression call, EmitMode mode)
             {
@@ -1559,7 +1544,7 @@ namespace Cnidaria.Cs
                         var recv = call.ReceiverOpt;
                         // A reference-type method on a value or type parameter is called through constrained. on its address, not on a box.
                         if (methodDeclaredOnRefType &&
-                            recv is BoundConversionExpression { Conversion.Kind: ConversionKind.Boxing } boxing &&
+                            recv is BoundConversionExpression boxing && boxing.Conversion.Kind == ConversionKind.Boxing &&
                             (boxing.Operand.Type is TypeParameterSymbol || boxing.Operand.Type.IsValueType))
                         {
                             recv = boxing.Operand;
@@ -1582,7 +1567,7 @@ namespace Cnidaria.Cs
                 }
 
                 // An extension property accessor takes the property's receiver as its first argument
-                bool receiverIsArgument = method.IsStatic && call.ReceiverOpt is not null && method.ExtensionMember is { IsStatic: false };
+                bool receiverIsArgument = method.IsStatic && call.ReceiverOpt is not null && method.ExtensionMember?.IsStatic == false;
                 if (receiverIsArgument)
                 {
                     if (method.Parameters[0].Type is ByRefTypeSymbol)
@@ -1600,7 +1585,7 @@ namespace Cnidaria.Cs
                 bool isBaseReceiver = call.ReceiverOpt is BoundBaseExpression;
                 bool requiresVirtualDispatch =
                     !method.IsStatic &&
-                    (method.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Interface } ||
+                    (method.ContainingSymbol is NamedTypeSymbol named && named.TypeKind == TypeKind.Interface ||
                      method.IsVirtual || method.IsAbstract || method.IsOverride || IsDelegateInvokeCall(call));
 
                 if (method.IsStatic && call.ConstrainedToTypeOpt is TypeSymbol staticConstraint)
@@ -1673,13 +1658,21 @@ namespace Cnidaria.Cs
                     _il.EmitI4(value ? 1 : 0);
                     return true;
                 }
-                EmitTypeObject(typeOf.OperandType);
+                EmitTypeObject(typeOf);
                 _il.EmitToken(ILOpCode.Callvirt, _tokens.GetWellKnownMethodToken(predicate), 1, 1);
                 return true;
             }
-            private void EmitTypeObject(TypeSymbol type)
+            private void EmitTypeObject(BoundTypeOfExpression typeOf)
             {
-                _il.EmitToken(ILOpCode.Ldtoken, _tokens.GetTypeToken(type), 0, 1);
+                if (typeOf.IsUnboundGeneric && typeOf.OperandType is NamedTypeSymbol type)
+                    EmitTypeObject(_tokens.GetTypeDefinitionToken(type.OriginalDefinition));
+                else
+                    EmitTypeObject(typeOf.OperandType);
+            }
+            private void EmitTypeObject(TypeSymbol type) => EmitTypeObject(_tokens.GetTypeToken(type));
+            private void EmitTypeObject(int typeToken)
+            {
+                _il.EmitToken(ILOpCode.Ldtoken, typeToken, 0, 1);
                 _il.EmitToken(ILOpCode.Call, _tokens.GetWellKnownMethodToken(WellKnownMethod.TypeGetTypeFromHandle), 1, 1);
             }
             private static bool TryGetTypePredicate(MethodSymbol method, out WellKnownMethod predicate)
@@ -1728,7 +1721,7 @@ namespace Cnidaria.Cs
                 }
                 value = predicate == WellKnownMethod.TypeIsPrimitive
                     ? IsPrimitiveValue(type.SpecialType)
-                    : type is NamedTypeSymbol { TypeKind: TypeKind.Enum };
+                    : type is NamedTypeSymbol named && named.TypeKind == TypeKind.Enum;
                 return true;
             }
             private bool TryEmitTypeEquality(BoundBinaryExpression bin, EmitMode mode)
@@ -1741,20 +1734,20 @@ namespace Cnidaria.Cs
                 {
                     if (mode == EmitMode.Discard)
                         return true;
-                    if (AreSameRuntimeTypeIdentity(leftTypeOf.OperandType, rightTypeOf.OperandType))
+                    if (leftTypeOf.IsUnboundGeneric == rightTypeOf.IsUnboundGeneric &&
+                        AreSameRuntimeTypeIdentity(leftTypeOf.OperandType, rightTypeOf.OperandType))
                     {
                         _il.EmitI4(negate ? 0 : 1);
                         return true;
                     }
                     if (CannotHaveSameRuntimeTypeIdentity(leftTypeOf.OperandType, rightTypeOf.OperandType) ||
-                        (!ContainsTypeParameter(leftTypeOf.OperandType) && !ContainsTypeParameter(rightTypeOf.OperandType) &&
-                        leftTypeOf.OperandType is not TupleTypeSymbol && rightTypeOf.OperandType is not TupleTypeSymbol))
+                        (!ContainsTypeParameter(leftTypeOf.OperandType) && !ContainsTypeParameter(rightTypeOf.OperandType)))
                     {
                         _il.EmitI4(negate ? 1 : 0);
                         return true;
                     }
-                    EmitTypeObject(leftTypeOf.OperandType);
-                    EmitTypeObject(rightTypeOf.OperandType);
+                    EmitTypeObject(leftTypeOf);
+                    EmitTypeObject(rightTypeOf);
                     _il.Emit(ILOpCode.Ceq, 2, 1);
                     if (negate)
                         EmitBooleanNot();
@@ -1762,18 +1755,19 @@ namespace Cnidaria.Cs
                 }
                 if (TryGetObjectGetTypeCall(bin.Left, out var leftGetType) && bin.Right is BoundTypeOfExpression rightType)
                 {
-                    EmitObjectGetTypeEquality(leftGetType, rightType.OperandType, negate, mode);
+                    EmitObjectGetTypeEquality(leftGetType, rightType, negate, mode);
                     return true;
                 }
                 if (bin.Left is BoundTypeOfExpression leftType && TryGetObjectGetTypeCall(bin.Right, out var rightGetType))
                 {
-                    EmitObjectGetTypeEquality(rightGetType, leftType.OperandType, negate, mode);
+                    EmitObjectGetTypeEquality(rightGetType, leftType, negate, mode);
                     return true;
                 }
                 return false;
             }
-            private void EmitObjectGetTypeEquality(BoundCallExpression getTypeCall, TypeSymbol targetType, bool negate, EmitMode mode)
+            private void EmitObjectGetTypeEquality(BoundCallExpression getTypeCall, BoundTypeOfExpression target, bool negate, EmitMode mode)
             {
+                TypeSymbol targetType = target.OperandType;
                 TypeSymbol receiverType = getTypeCall.ReceiverOpt?.Type
                     ?? ThisType
                     ?? throw new InvalidOperationException("Cannot resolve implicit GetType receiver type.");
@@ -1783,8 +1777,8 @@ namespace Cnidaria.Cs
                         EmitExpression(getTypeCall.ReceiverOpt, EmitMode.Discard);
                     if (mode == EmitMode.Discard)
                         return;
-                    bool equal = AreSameRuntimeTypeIdentity(receiverType, targetType);
-                    if (!equal && (ContainsTypeParameter(receiverType) || ContainsTypeParameter(targetType)))
+                    bool equal = !target.IsUnboundGeneric && AreSameRuntimeTypeIdentity(receiverType, targetType);
+                    if (!equal && !target.IsUnboundGeneric && (ContainsTypeParameter(receiverType) || ContainsTypeParameter(targetType)))
                     {
                         EmitTypeObject(receiverType);
                         EmitTypeObject(targetType);
@@ -1812,7 +1806,7 @@ namespace Cnidaria.Cs
                 if (receiverType.IsValueType)
                     _il.EmitToken(ILOpCode.Box, _tokens.GetTypeToken(receiverType), 1, 1);
                 _il.EmitToken(ILOpCode.Callvirt, _tokens.GetWellKnownMethodToken(WellKnownMethod.ObjectGetType), 1, 1);
-                EmitTypeObject(targetType);
+                EmitTypeObject(target);
                 _il.Emit(ILOpCode.Ceq, 2, 1);
                 if (negate)
                     EmitBooleanNot();
@@ -1858,13 +1852,6 @@ namespace Cnidaria.Cs
                         for (int i = 0; i < functionPointer.Parameters.Length; i++)
                         {
                             if (ContainsTypeParameter(functionPointer.Parameters[i].Type))
-                                return true;
-                        }
-                        return false;
-                    case TupleTypeSymbol tuple:
-                        for (int i = 0; i < tuple.ElementTypes.Length; i++)
-                        {
-                            if (ContainsTypeParameter(tuple.ElementTypes[i]))
                                 return true;
                         }
                         return false;
@@ -1961,15 +1948,6 @@ namespace Cnidaria.Cs
                             }
                         }
                         return true;
-                    case (TupleTypeSymbol a, TupleTypeSymbol b):
-                        if (a.ElementTypes.Length != b.ElementTypes.Length)
-                            return false;
-                        for (int i = 0; i < a.ElementTypes.Length; i++)
-                        {
-                            if (!AreSameRuntimeTypeIdentity(a.ElementTypes[i], b.ElementTypes[i]))
-                                return false;
-                        }
-                        return true;
                     case (NamedTypeSymbol a, NamedTypeSymbol b):
                         if (!ReferenceEquals(a.OriginalDefinition, b.OriginalDefinition))
                             return false;
@@ -2025,16 +2003,16 @@ namespace Cnidaria.Cs
                         break;
 
                     case "ReadUnaligned" when ps.Length == 1 &&
-                        (ps[0].Type is ByRefTypeSymbol { ElementType.SpecialType: SpecialType.System_UInt8 } ||
-                         ps[0].Type is PointerTypeSymbol { PointedAtType.SpecialType: SpecialType.System_Void }):
+                        (ps[0].Type is ByRefTypeSymbol byRef && byRef.ElementType.SpecialType == SpecialType.System_UInt8 ||
+                         ps[0].Type is PointerTypeSymbol pointer && pointer.PointedAtType.SpecialType == SpecialType.System_Void):
                         EmitExpression(args[0], EmitMode.Value);
                         _il.EmitPrefix(ILOpCode.Unaligned, 1);
                         _il.EmitToken(ILOpCode.Ldobj, _tokens.GetTypeToken(call.Type), 1, 1);
                         break;
 
                     case "WriteUnaligned" when ps.Length == 2 &&
-                        (ps[0].Type is ByRefTypeSymbol { ElementType.SpecialType: SpecialType.System_UInt8 } ||
-                         ps[0].Type is PointerTypeSymbol { PointedAtType.SpecialType: SpecialType.System_Void }) &&
+                        (ps[0].Type is ByRefTypeSymbol byRef && byRef.ElementType.SpecialType == SpecialType.System_UInt8 ||
+                         ps[0].Type is PointerTypeSymbol pointer && pointer.PointedAtType.SpecialType == SpecialType.System_Void) &&
                         call.Method.TypeArguments.Length == 1:
                         EmitExpression(args[0], EmitMode.Value);
                         EmitExpression(args[1], EmitMode.Value);
@@ -2046,7 +2024,7 @@ namespace Cnidaria.Cs
                         return TryEmitCopyBlock(call);
 
                     case "Add" when ps.Length == 2 &&
-                        (ps[0].Type is ByRefTypeSymbol || ps[0].Type is PointerTypeSymbol { PointedAtType.SpecialType: SpecialType.System_Void }) &&
+                        (ps[0].Type is ByRefTypeSymbol || ps[0].Type is PointerTypeSymbol pointer && pointer.PointedAtType.SpecialType == SpecialType.System_Void) &&
                         ps[1].Type.SpecialType is SpecialType.System_Int32 or SpecialType.System_IntPtr or SpecialType.System_UIntPtr:
                         {
                             TypeSymbol elementType = ps[0].Type is ByRefTypeSymbol br ? br.ElementType : ((PointerTypeSymbol)ps[0].Type).PointedAtType;
@@ -2108,7 +2086,7 @@ namespace Cnidaria.Cs
                         break;
 
                     case "SkipInit" when ps.Length == 1 && ps[0].Type is ByRefTypeSymbol:
-                        if (args[0] is not BoundRefExpression { Operand: BoundLocalExpression or BoundParameterExpression })
+                        if (args[0] is not BoundRefExpression boundRef || boundRef.Operand is not (BoundLocalExpression or BoundParameterExpression))
                         {
                             EmitExpression(args[0], EmitMode.Value);
                             _il.Emit(ILOpCode.Pop, 1, 0);
@@ -2127,11 +2105,11 @@ namespace Cnidaria.Cs
             {
                 var ps = call.Method.Parameters;
                 bool pointerOverload =
-                    ps[0].Type is PointerTypeSymbol { PointedAtType.SpecialType: SpecialType.System_Void } &&
-                    ps[1].Type is PointerTypeSymbol { PointedAtType.SpecialType: SpecialType.System_Void };
+                    ps[0].Type is PointerTypeSymbol pointer && pointer.PointedAtType.SpecialType == SpecialType.System_Void &&
+                    ps[1].Type is PointerTypeSymbol pointerType && pointerType.PointedAtType.SpecialType == SpecialType.System_Void;
                 bool byRefOverload =
-                    ps[0].Type is ByRefTypeSymbol { ElementType.SpecialType: SpecialType.System_UInt8 } &&
-                    ps[1].Type is ByRefTypeSymbol { ElementType.SpecialType: SpecialType.System_UInt8 };
+                    ps[0].Type is ByRefTypeSymbol byRef && byRef.ElementType.SpecialType == SpecialType.System_UInt8 &&
+                    ps[1].Type is ByRefTypeSymbol byRefType && byRefType.ElementType.SpecialType == SpecialType.System_UInt8;
                 if (!pointerOverload && !byRefOverload)
                     return false;
 
@@ -2457,7 +2435,7 @@ namespace Cnidaria.Cs
                         SpecialType.System_IntPtr or SpecialType.System_UIntPtr => sourceUnsigned ? ILOpCode.Conv_U : ILOpCode.Conv_I,
                         _ => throw new NotSupportedException($"Numeric conversion to '{targetType.Name}' is not supported."),
                     };
-                    if (op is { } conversion)
+                    if (op is ILOpCode conversion)
                         _il.Emit(conversion, 1, 1);
                     return;
                 }
@@ -2595,6 +2573,16 @@ namespace Cnidaria.Cs
                     case BoundParameterExpression par:
                         _il.EmitArg(par.Parameter.Type is ByRefTypeSymbol ? ILOpCode.Ldarg : ILOpCode.Ldarga, GetArgIndex(par.Parameter));
                         return;
+                    case BoundClosureSlotExpression closureSlot:
+                        EmitExpression(closureSlot.Closure, EmitMode.Value);
+                        _il.EmitI4(closureSlot.SlotIndex);
+                        _il.EmitToken(ILOpCode.Ldelema, _tokens.GetTypeToken(((ArrayTypeSymbol)closureSlot.Closure.Type).ElementType), 2, 1);
+                        return;
+                    case BoundClosureAccessExpression closureAccess:
+                        EmitExpression(closureAccess.Cell, EmitMode.Value);
+                        _il.EmitI4(0);
+                        _il.EmitToken(ILOpCode.Ldelema, _tokens.GetTypeToken(closureAccess.Type), 2, 1);
+                        return;
                     case BoundThisExpression:
                     case BoundBaseExpression:
                         _il.EmitArg(ILOpCode.Ldarg, 0);
@@ -2612,7 +2600,7 @@ namespace Cnidaria.Cs
                     case BoundIndexerAccessExpression ia when ia.Indexer.GetMethod?.ReturnType is ByRefTypeSymbol:
                         EmitIndexerAddress(ia);
                         return;
-                    case BoundMemberAccessExpression { Member: FieldSymbol fs } ma when fs.Type is not ByRefTypeSymbol:
+                    case BoundMemberAccessExpression ma when ma.Member is FieldSymbol fs && fs.Type is not ByRefTypeSymbol:
                         {
                             int tok = _tokens.GetFieldToken(fs);
                             if (fs.IsStatic)
@@ -2629,7 +2617,7 @@ namespace Cnidaria.Cs
                             _il.EmitToken(ILOpCode.Ldflda, tok, 1, 1);
                             return;
                         }
-                    case BoundMemberAccessExpression { Member: FieldSymbol fs } ma when fs.Type is ByRefTypeSymbol:
+                    case BoundMemberAccessExpression ma when ma.Member is FieldSymbol fs && fs.Type is ByRefTypeSymbol:
                         {
                             int tok = _tokens.GetFieldToken(fs);
                             if (fs.IsStatic)

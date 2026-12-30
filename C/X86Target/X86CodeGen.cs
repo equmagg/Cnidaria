@@ -160,7 +160,7 @@ public sealed partial class X86CodeGenerator
 
         // A superset of IsFoldableLoad, which also wants the one use and no spill
         public bool MayFoldLoad(LirInstruction? previous, LirInstruction instruction)
-            => previous is { Kind: LirInstructionKind.Load, Result: not null, Address: not null } &&
+            => previous?.Kind == LirInstructionKind.Load && previous.Result is not null && previous.Address is not null &&
                (instruction.Kind == LirInstructionKind.MultiplyAdd && instruction.Operands.Any(operand => ReadsRegister(operand, previous.Result)) ||
                 instruction.Kind is LirInstructionKind.Binary or LirInstructionKind.Branch && instruction.Operands.Length == 2 &&
                    (ReadsRegister(instruction.Operands[0], previous.Result) || ReadsRegister(instruction.Operands[1], previous.Result)) ||
@@ -251,6 +251,8 @@ public sealed partial class X86CodeGenerator
                 case LirInstructionKind.Convert:
                 case LirInstructionKind.Cast:
                     return result is null || operands.Length == 0 ? needs : needs | ConvertNeeds(instruction);
+                case LirInstructionKind.AddressOf when instruction.IsScaledSum:
+                    return needs | AddressNeeds(instruction.Address!, RegisterSize(result!.Type));
                 case LirInstructionKind.AddressOf:
                 case LirInstructionKind.Load:
                     return instruction.Address is null ? ScratchClass.All : needs | AddressNeeds(instruction.Address);
@@ -403,7 +405,7 @@ public sealed partial class X86CodeGenerator
                 {
                     var needs = IntoRegister(left) | IntoRegister(right);
                     var scale = IsPointerLike(left.Type) && IsIntegerLike(right.Type) ? PointerScale(left.Type) : 1;
-                    if (instruction.Operator is "+" or "-" && scale != 1 && !IsLeaShape(instruction.Operator, left, right, size, scale))
+                    if (instruction.Operator is "+" or "-" && (scale != 1 || IsNarrowRegister(right, size)) && !IsLeaShape(instruction.Operator, left, right, size, scale))
                         needs |= ScratchClass.General;
                     if (instruction.Operator == "-" && IsPointerLike(left.Type) && IsPointerLike(right.Type) && !IsPowerOfTwo(PointerScale(left.Type)))
                         needs |= ScratchClass.General;
@@ -447,8 +449,14 @@ public sealed partial class X86CodeGenerator
             return op == "+" && scale is 1 or 2 or 4 or 8 && IsExactRegister(right, size);
         }
 
+        internal static bool IsZeroBase(LirAddress address)
+            => address.BaseOperand?.Kind == LirOperandKind.Immediate && address.BaseOperand.Immediate is 0;
+
         private bool IsExactRegister(LirOperand operand, int size)
             => operand.Kind == LirOperandKind.Register && operand.Register is not null && RegisterSize(operand.Register.Type) == size;
+
+        private bool IsNarrowRegister(LirOperand operand, int size)
+            => operand.Kind == LirOperandKind.Register && operand.Register is not null && RegisterSize(operand.Register.Type) < size;
 
         private static bool IsPowerOfTwo(int value)
             => (value & (value - 1)) == 0;
@@ -498,12 +506,15 @@ public sealed partial class X86CodeGenerator
                 var unsigned = !IsSigned(source.Type) || IsPointerLike(source.Type);
                 return unsigned && (RegisterSize(source.Type) >= 8 || !_is64Bit) ? ScratchClass.All : ScratchClass.General;
             }
-            if (result.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } || (!IsSigned(result.Type) || IsPointerLike(result.Type)) && size >= 4)
+            if (result.Type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool || (!IsSigned(result.Type) || IsPointerLike(result.Type)) && size >= 4)
                 return ScratchClass.All;
             return source.Kind == LirOperandKind.Register ? ScratchClass.None : ScratchClass.Floating | Literal(source);
         }
 
         private ScratchClass AddressNeeds(LirAddress address)
+            => AddressNeeds(address, _target.PointerSize);
+
+        private ScratchClass AddressNeeds(LirAddress address, int registerSize)
         {
             long displacement = 0;
             var indexed = false;
@@ -513,7 +524,7 @@ public sealed partial class X86CodeGenerator
                 if (root.BaseAddress is null)
                     return ScratchClass.General;
                 displacement += root.Displacement;
-                if (root.Kind == LirAddressKind.Element && root.Index is { } index)
+                if (root.Kind == LirAddressKind.Element && root.Index is LirOperand index)
                 {
                     if (index.Kind == LirOperandKind.Immediate && index.Immediate is not string)
                     {
@@ -522,7 +533,7 @@ public sealed partial class X86CodeGenerator
                     else
                     {
                         if (indexed || root.Scale is not (1 or 2 or 4 or 8) || index.Kind != LirOperandKind.Register || index.Register is null ||
-                            RegisterSize(index.Register.Type) != _target.PointerSize)
+                            RegisterSize(index.Register.Type) != registerSize)
                             return ScratchClass.General;
                         indexed = true;
                     }
@@ -534,7 +545,7 @@ public sealed partial class X86CodeGenerator
             {
                 LirAddressKind.StackSlot => root.StackSlot is not null,
                 LirAddressKind.Symbol => root.Symbol is not null && !indexed && _is64Bit && !_indirectExternalData,
-                LirAddressKind.Indirect => root.BaseOperand is { Kind: LirOperandKind.Register, Register: not null },
+                LirAddressKind.Indirect => root.BaseOperand?.Kind == LirOperandKind.Register && root.BaseOperand.Register is not null || indexed && IsZeroBase(root),
                 _ => false,
             };
             return formed && FitsInt32(displacement) ? ScratchClass.None : ScratchClass.General;
@@ -1306,7 +1317,7 @@ public sealed partial class X86CodeGenerator
                 var size = GetGlobalStorageSize(definition.Type);
                 var alignment = Math.Max(_target.AlignOf(definition.Type), (definition.Symbol as VariableSymbol)?.Alignment ?? 1);
                 var binding = internalLinkage ? X86ObjectSymbolBinding.Local : X86ObjectSymbolBinding.Global;
-                if (strongDefinition is null)
+                if (strongDefinition is null || strongDefinition.Initializer!.IsZero && !IsReadOnlyGlobal(definition))
                 {
                     var offset = _bss.Allocate(size, alignment);
                     _bss.DefineSymbol(
@@ -1315,7 +1326,7 @@ public sealed partial class X86CodeGenerator
                         size,
                         binding,
                         _symbols,
-                        isTentative: !internalLinkage);
+                        isTentative: strongDefinition is null && !internalLinkage);
                     continue;
                 }
 
@@ -1330,7 +1341,7 @@ public sealed partial class X86CodeGenerator
     }
 
     private int GetGlobalStorageSize(QualifiedType type)
-        => type.Type is ArrayType { Length: null } incompleteArray
+        => type.Type is ArrayType incompleteArray && incompleteArray.Length is null
             ? Math.Max(1, _target.SizeOf(incompleteArray.ElementType))
             : Math.Max(1, _target.SizeOf(type));
 
@@ -1844,10 +1855,10 @@ public sealed partial class X86CodeGenerator
         => (type.Type.Kind is TypeKind.Builtin or TypeKind.Enum) && !IsFloatType(type) && !IsVoid(type);
 
     private static bool IsVoid(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
     private static bool IsBoolType(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool;
 
     private static bool IsPointerLike(QualifiedType type)
         => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;
@@ -1859,7 +1870,7 @@ public sealed partial class X86CodeGenerator
         => IsFloat32(type) || IsFloat64(type);
 
     private static bool IsFloat32(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Float;
 
     private static bool IsFloat64(QualifiedType type)
         => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;
@@ -4160,7 +4171,7 @@ public sealed partial class X86CodeGenerator
             }
 
             LoadWideIntegerOperand(source, X86Register.Rax, X86Register.Rdx, instruction);
-            if (instruction.Result.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+            if (instruction.Result.Type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
             {
                 Emit(X86Instruction.Binary(X86InstrKind.Or, Reg(X86Register.Rax, 4), Reg(X86Register.Rdx, 4)));
                 Emit(X86Instruction.Binary(X86InstrKind.Test, Reg(X86Register.Rax, 4), Reg(X86Register.Rax, 4)));
@@ -4881,7 +4892,7 @@ public sealed partial class X86CodeGenerator
         {
             if (size is not (4 or 8) || instruction.Operator is not ("+" or "-" or "*" or "<<"))
                 return false;
-            if (!TryGetLeaRegister(left, size, out var baseRegister) || baseRegister == destination)
+            if (!TryGetLeaRegister(left, size, out var baseRegister) || baseRegister == destination && instruction.Operator != "*")
                 return false;
 
             if (instruction.Operator == "<<")
@@ -4946,11 +4957,9 @@ public sealed partial class X86CodeGenerator
                 return false;
             if (_foldableLoads.ContainsKey(operand.Register!) || _foldedAddresses.ContainsKey(operand.Register!))
                 return false;
-            if (GetRegisterReadOperand(operand.Register!, X86Register.Invalid, size) is not
-                { Kind: X86OperandKind.Register } allocated)
-            {
+            X86Operand allocated = GetRegisterReadOperand(operand.Register!, X86Register.Invalid, size);
+            if (allocated.Kind != X86OperandKind.Register)
                 return false;
-            }
 
             register = allocated.Register;
             return register != X86Register.Rsp && register != X86Register.Rip;
@@ -5002,7 +5011,7 @@ public sealed partial class X86CodeGenerator
         {
             if (scale == 1)
             {
-                Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(dst, size), LoadOperandForIntegerOperation(right, Scratch1, instruction, size)));
+                Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(dst, size), LoadUnscaledIndex(right, instruction, size)));
                 return;
             }
 
@@ -5020,7 +5029,7 @@ public sealed partial class X86CodeGenerator
         {
             if (scale == 1)
             {
-                Emit(X86Instruction.Binary(X86InstrKind.Sub, Reg(dst, size), LoadOperandForIntegerOperation(right, Scratch1, instruction, size)));
+                Emit(X86Instruction.Binary(X86InstrKind.Sub, Reg(dst, size), LoadUnscaledIndex(right, instruction, size)));
                 return;
             }
 
@@ -5032,6 +5041,17 @@ public sealed partial class X86CodeGenerator
 
             LoadScaledIndex(right, scale, instruction, size);
             Emit(X86Instruction.Binary(X86InstrKind.Sub, Reg(dst, size), Reg(Scratch1, size)));
+        }
+
+        private X86Operand LoadUnscaledIndex(LirOperand index, LirInstruction instruction, int size)
+        {
+            if (index.Kind != LirOperandKind.Register || index.Register is null || RegisterSize(index.Register.Type) >= size)
+                return LoadOperandForIntegerOperation(index, Scratch1, instruction, size);
+            X86Operand narrow = GetRegisterReadOperand(index.Register, X86Register.Invalid, RegisterSize(index.Register.Type));
+            if (IsAlreadyWidened(narrow, index.Type, size))
+                return Reg(narrow.Register, size);
+            LoadOperandInto(index, Scratch1, instruction, size);
+            return Reg(Scratch1, size);
         }
 
         private void LoadScaledIndex(LirOperand index, int scale, LirInstruction instruction, int size)
@@ -5790,7 +5810,7 @@ public sealed partial class X86CodeGenerator
 
         private void EmitFloatingToInteger(X86Register source, QualifiedType sourceType, X86Register destination, QualifiedType destinationType, LirInstruction instruction)
         {
-            if (destinationType.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+            if (destinationType.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
             {
                 EmitFloatingTruthValue(source, sourceType, destination);
                 return;
@@ -6073,7 +6093,14 @@ public sealed partial class X86CodeGenerator
             if (instruction.Result is null || instruction.Address is null)
                 throw Unsupported(instruction, "AddressOf instruction expects result and address.");
             var dst = GetWritableRegister(instruction.Result, Scratch0);
-            if (TryBuildAddressOperand(instruction.Address, _wordSize, Scratch1, Scratch0, instruction, out var folded))
+            if (instruction.IsScaledSum)
+            {
+                int size = RegisterSize(instruction.Result.Type);
+                if (!TryBuildAddressOperand(instruction.Address, size, Scratch1, Scratch0, instruction, out X86Operand sum, registerSize: size))
+                    throw Unsupported(instruction, "A scaled sum does not fit an address.");
+                Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(dst, size), sum));
+            }
+            else if (TryBuildAddressOperand(instruction.Address, _wordSize, Scratch1, Scratch0, instruction, out var folded))
                 Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(dst, _wordSize), folded));
             else
                 MaterializeAddress(instruction.Address, dst, instruction);
@@ -7855,7 +7882,7 @@ public sealed partial class X86CodeGenerator
 
         private X86Register MaterializeVirtualRegisterStorageAddress(LirVirtualRegister register, X86Register scratch)
         {
-            if (register.HomeSlot is { } home)
+            if (register.HomeSlot is LirStackSlot home)
             {
                 Emit(X86Instruction.Binary(X86InstrKind.Lea, Reg(scratch, _wordSize), Mem(FrameBase, _allocation.Frame.StackSlotOffsets[home], _wordSize)));
                 return scratch;
@@ -7876,9 +7903,12 @@ public sealed partial class X86CodeGenerator
             X86Register primaryScratch,
             X86Register secondaryScratch,
             LirInstruction instruction,
-            out X86Operand operand)
+            out X86Operand operand,
+            int registerSize = 0)
         {
             operand = default;
+            if (registerSize == 0)
+                registerSize = _wordSize;
 
             var chain = new List<LirAddress>();
             var root = address;
@@ -7928,10 +7958,13 @@ public sealed partial class X86CodeGenerator
                     if (root.BaseOperand is null)
                         return false;
                     displacement = 0;
-                    if (root.BaseOperand.Kind == LirOperandKind.Register &&
+                    if (ScratchNeeds.IsZeroBase(root) && ChainNeedsIndexRegister(chain))
+                    {
+                        baseRegister = X86Register.Invalid;
+                    }
+                    else if (root.BaseOperand.Kind == LirOperandKind.Register &&
                         root.BaseOperand.Register is not null &&
-                        GetRegisterReadOperand(root.BaseOperand.Register, X86Register.Invalid, _wordSize) is
-                            { Kind: X86OperandKind.Register } allocatedBase)
+                        GetRegisterReadOperand(root.BaseOperand.Register, X86Register.Invalid, _wordSize) is X86Operand allocatedBase && allocatedBase.Kind == X86OperandKind.Register)
                     {
                         baseRegister = allocatedBase.Register;
                     }
@@ -7968,9 +8001,8 @@ public sealed partial class X86CodeGenerator
 
                 // An index that is already a pointer-sized register needs no temporary of its own
                 if (index.Kind == LirOperandKind.Register && index.Register is not null &&
-                    RegisterSize(index.Register.Type) == _wordSize &&
-                    GetRegisterReadOperand(index.Register, X86Register.Invalid, _wordSize) is
-                        { Kind: X86OperandKind.Register } allocatedIndex)
+                    RegisterSize(index.Register.Type) == registerSize &&
+                    GetRegisterReadOperand(index.Register, X86Register.Invalid, _wordSize) is X86Operand allocatedIndex && allocatedIndex.Kind == X86OperandKind.Register)
                 {
                     indexRegister = allocatedIndex.Register;
                     scale = node.Scale;
@@ -8095,8 +8127,7 @@ public sealed partial class X86CodeGenerator
             if (left.Kind == LirOperandKind.Register &&
                 left.Register is not null &&
                 RegisterSize(left.Type) == size &&
-                GetRegisterReadOperand(left.Register, X86Register.Invalid, size) is
-                    { Kind: X86OperandKind.Register } inPlace)
+                GetRegisterReadOperand(left.Register, X86Register.Invalid, size) is X86Operand inPlace && inPlace.Kind == X86OperandKind.Register)
             {
                 return inPlace;
             }
@@ -8171,11 +8202,7 @@ public sealed partial class X86CodeGenerator
             var source = LoadOperandForRead(operand, destination, instruction, readSize);
             if ((source.Kind == X86OperandKind.Register || source.Kind == X86OperandKind.Memory) && source.Size < size)
             {
-                // The value may already sit in a register with its high bits as the widening would leave them
-                if (source.Kind == X86OperandKind.Register && IsIntegerLike(operand.Type) &&
-                    (IsSignedIntegerType(operand.Type)
-                        ? _owner.IsSignExtended(source.Register, source.Size * 8, size)
-                        : IsAlreadyZeroExtended(source.Register, source.Size)))
+                if (IsAlreadyWidened(source, operand.Type, size))
                 {
                     MoveRegister(destination, source.Register, IsSignedIntegerType(operand.Type) && size == 8 ? 8 : 4);
                     return;
@@ -8196,6 +8223,11 @@ public sealed partial class X86CodeGenerator
             }
             MoveIntoRegister(destination, source, size);
         }
+
+        // The value may already sit in a register with its high bits as the widening would leave them
+        private bool IsAlreadyWidened(X86Operand source, QualifiedType type, int size)
+            => source.Kind == X86OperandKind.Register && IsIntegerLike(type) &&
+               (IsSignedIntegerType(type) ? _owner.IsSignExtended(source.Register, source.Size * 8, size) : IsAlreadyZeroExtended(source.Register, source.Size));
 
         private X86Operand GetRegisterReadOperand(LirVirtualRegister register, X86Register scratch, int size)
         {

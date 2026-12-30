@@ -418,7 +418,7 @@ namespace Cnidaria.Python
                 var name = parameter.GetSlot(1) as GreenToken;
                 var hasDefault = parameter.GetSlot(4) is GreenToken;
 
-                if (name is { IsMissing: false } &&
+                if (name?.IsMissing == false &&
                     !string.IsNullOrEmpty(name.Text) &&
                     !names.Add(name.Text))
                 {
@@ -433,7 +433,7 @@ namespace Cnidaria.Python
                     parameter = WithDiagnostic(
                         parameter,
                         SyntaxDiagnosticCode.InvalidParameter,
-                        name is { IsMissing: false }
+                        name?.IsMissing == false
                             ? $"non-default type parameter '{name.Text}' follows default type parameter"
                             : "non-default type parameter follows default type parameter");
                 }
@@ -595,7 +595,7 @@ namespace Cnidaria.Python
             if (kind is SyntaxKind.AnnotatedAssignmentStatement or
                 SyntaxKind.AugmentedAssignmentStatement)
             {
-                if (children[0] is { } target &&
+                if (children[0] is GreenNode target &&
                     !IsAssignmentTarget(target, allowSequence: false, allowStarredRoot: false))
                 {
                     children[0] = WithDiagnostic(
@@ -613,7 +613,7 @@ namespace Cnidaria.Python
 
             for (var i = 0; i + 2 < children.Length; i += 2)
             {
-                if (children[i] is not { } target ||
+                if (children[i] is not GreenNode target ||
                     IsAssignmentTarget(target, allowSequence: true, allowStarredRoot: false))
                 {
                     continue;
@@ -3135,7 +3135,7 @@ namespace Cnidaria.Python
                 {
                     case SyntaxKind.KeywordArgument:
                         sawKeywordArgument = true;
-                        if (argument.GetSlot(0) is GreenToken { IsMissing: false } keywordName &&
+                        if (argument.GetSlot(0) is GreenToken keywordName && !keywordName.IsMissing &&
                             !keywordNames.Add(keywordName.Text))
                         {
                             argument = WithDiagnostic(
@@ -3610,7 +3610,7 @@ namespace Cnidaria.Python
             HashSet<string> names)
         {
             if (item.Kind != SyntaxKind.Parameter ||
-                item.GetSlot(1) is not GreenToken { IsMissing: false } name ||
+                item.GetSlot(1) is not GreenToken name || name.IsMissing ||
                 string.IsNullOrEmpty(name.Text) ||
                 names.Add(name.Text))
             {
@@ -3666,21 +3666,15 @@ namespace Cnidaria.Python
 
             if (expression.Kind == SyntaxKind.UnaryExpression)
             {
-                return expression.GetSlot(0) is GreenToken
-                {
-                    Kind: SyntaxKind.MinusToken
-                } &&
-                    expression.GetSlot(1) is { } operand &&
+                return expression.GetSlot(0) is GreenToken greenToken && greenToken.Kind == SyntaxKind.MinusToken &&
+                    expression.GetSlot(1) is GreenNode operand &&
                     IsNumberLiteral(operand, requireImaginary: null);
             }
 
             if (expression.Kind != SyntaxKind.BinaryExpression ||
-                expression.GetSlot(0) is not { } left ||
-                expression.GetSlot(1) is not GreenToken
-                {
-                    Kind: SyntaxKind.PlusToken or SyntaxKind.MinusToken
-                } ||
-                expression.GetSlot(2) is not { } right)
+                expression.GetSlot(0) is not GreenNode left ||
+                expression.GetSlot(1) is not GreenToken greenToken2 || greenToken2.Kind is not (SyntaxKind.PlusToken or SyntaxKind.MinusToken) ||
+                expression.GetSlot(2) is not GreenNode right)
             {
                 return false;
             }
@@ -3695,11 +3689,8 @@ namespace Cnidaria.Python
                 return true;
 
             return expression.Kind == SyntaxKind.UnaryExpression &&
-                expression.GetSlot(0) is GreenToken
-                {
-                    Kind: SyntaxKind.MinusToken
-                } &&
-                expression.GetSlot(1) is { } operand &&
+                expression.GetSlot(0) is GreenToken greenToken && greenToken.Kind == SyntaxKind.MinusToken &&
+                expression.GetSlot(1) is GreenNode operand &&
                 IsNumberLiteral(operand, requireImaginary: false);
         }
 
@@ -3708,10 +3699,7 @@ namespace Cnidaria.Python
             bool? requireImaginary)
         {
             if (expression.Kind != SyntaxKind.LiteralExpression ||
-                expression.GetSlot(0) is not GreenToken
-                {
-                    Kind: SyntaxKind.NumberToken
-                } token)
+                expression.GetSlot(0) is not GreenToken token || token.Kind != SyntaxKind.NumberToken)
             {
                 return false;
             }
@@ -3788,7 +3776,7 @@ namespace Cnidaria.Python
 
                 case SyntaxKind.StarredExpression:
                     return allowStarredRoot &&
-                        node.GetSlot(1) is { } starredTarget &&
+                        node.GetSlot(1) is GreenNode starredTarget &&
                         IsAssignmentTarget(
                             starredTarget,
                             allowSequence: true,

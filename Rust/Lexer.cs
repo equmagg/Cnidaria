@@ -84,8 +84,8 @@ public readonly struct SyntaxToken
     {
         get
         {
-            int start = LeadingTrivia is not { Length: > 0 } ? Span.Start : LeadingTrivia[0].Span.Start;
-            int end = TrailingTrivia is not { Length: > 0 } ? Span.End : TrailingTrivia[TrailingTrivia.Length - 1].Span.End;
+            int start = LeadingTrivia.Length <= 0 ? Span.Start : LeadingTrivia[0].Span.Start;
+            int end = TrailingTrivia.Length <= 0 ? Span.End : TrailingTrivia[TrailingTrivia.Length - 1].Span.End;
             return new TextSpan(start, end - start);
         }
     }

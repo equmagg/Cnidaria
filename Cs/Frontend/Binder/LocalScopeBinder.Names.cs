@@ -49,11 +49,16 @@ namespace Cnidaria.Cs
                 bool isExplicitName = a.NameColon != null;
                 string? name = isExplicitName
                     ? a.NameColon!.Name.Identifier.ValueText
-                    : TryInferTupleElementName(a.Expression);
+                    : AnonymousTypeBuilder.InferMemberName(a.Expression);
 
                 if (!string.IsNullOrEmpty(name) && isExplicitName)
                 {
-                    if (!explicitNames.Add(name!))
+                    if (!TypeBinder.CheckTupleElementName(name, i, a.NameColon!.Span, context, diagnostics))
+                    {
+                        name = null;
+                        hasErrors = true;
+                    }
+                    else if (!explicitNames.Add(name))
                     {
                         diagnostics.Add(new Diagnostic(
                             "CN_TUPNAME000",
@@ -85,19 +90,53 @@ namespace Cnidaria.Cs
                 if (nameIsExplicit[i] || string.IsNullOrEmpty(name))
                     continue;
 
-                if (explicitNames.Contains(name!) || inferredNameCounts[name!] != 1)
+                if (explicitNames.Contains(name!) || inferredNameCounts[name!] != 1 || TupleTypeSymbol.GetReservedPosition(name!) >= 0)
                     names[i] = null;
             }
             var elementNames = ImmutableArray.CreateRange(names);
             var tupleType = context.Compilation.CreateTupleType(types.ToImmutable(), elementNames);
             return new BoundTupleExpression(te, tupleType, elements.ToImmutable(), elementNames, hasErrors);
-            static string? TryInferTupleElementName(ExpressionSyntax expr) => expr switch
-            {
-                IdentifierNameSyntax id => id.Identifier.ValueText,
-                MemberAccessExpressionSyntax ma => GetSimpleName(ma.Name),
-                _ => null
-            };
+        }
 
+        private BoundExpression BindAnonymousObjectCreation(AnonymousObjectCreationExpressionSyntax node, BindingContext context, DiagnosticBag diagnostics)
+        {
+            ImmutableArray<string> names = AnonymousTypeBuilder.GetMemberNames(node);
+            var values = ImmutableArray.CreateBuilder<BoundExpression>(names.Length);
+            var types = ImmutableArray.CreateBuilder<TypeSymbol>(names.Length);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            bool hasErrors = false;
+            for (int i = 0; i < names.Length; i++)
+            {
+                AnonymousObjectMemberDeclaratorSyntax member = node.Initializers[i];
+                BoundExpression value = BindExpression(member.Expression, context, diagnostics);
+                values.Add(value);
+                types.Add(value.Type);
+                hasErrors |= value.HasErrors;
+                if (names[i].Length == 0)
+                    Report("CS0746", "Invalid anonymous type member declarator. Anonymous type members must be declared with a member assignment, simple name or member access.");
+                else if (!seen.Add(names[i]))
+                    Report("CS0833", $"An anonymous type cannot have multiple properties with the same name '{names[i]}'.");
+                if (!value.HasErrors &&
+                    (!HasNaturalType(value) || value.Type.IsRefLikeType || value.Type is PointerTypeSymbol or FunctionPointerTypeSymbol ||
+                     value.Type is TupleTypeSymbol tuple && TupleHasUninferableElements(tuple)))
+                {
+                    Report("CS0828", $"Cannot assign a value of type '{value.Type.Name}' to an anonymous type property.");
+                }
+
+                void Report(string code, string message)
+                {
+                    diagnostics.Add(new Diagnostic(code, DiagnosticSeverity.Error, message, new Location(context.SemanticModel.SyntaxTree, member.Span)));
+                    hasErrors = true;
+                }
+            }
+            if (hasErrors)
+                return new BoundBadExpression(node);
+
+            string typeName = context.Compilation.AnonymousTypeNames[AnonymousTypeBuilder.GetKey(names)];
+            NamedTypeSymbol type = context.Compilation.SourceGlobalNamespace.GetTypeMembers(typeName, names.Length)[0];
+            if (names.Length != 0)
+                type = context.Compilation.ConstructNamedType(type, types.MoveToImmutable());
+            return new BoundObjectCreationExpression(node, type, LookupConstructors(type)[0], values.MoveToImmutable());
         }
         private static bool TupleHasUninferableElements(TupleTypeSymbol tupleType)
         {
@@ -128,7 +167,7 @@ namespace Cnidaria.Cs
                 return new LValue(target, target);
 
             if (node is MemberAccessExpressionSyntax ma &&
-                target is BoundMemberAccessExpression { Member: PropertySymbol })
+                target is BoundMemberAccessExpression memberAccess && memberAccess.Member is PropertySymbol)
             {
                 var read = BindMemberAccess(ma, BindValueKind.RValue, context, diagnostics);
                 return new LValue(target, read);
@@ -1618,7 +1657,7 @@ namespace Cnidaria.Cs
             if (!requireReadable || target.HasErrors)
                 return new LValue(target, target);
 
-            if (target is BoundMemberAccessExpression { Member: PropertySymbol })
+            if (target is BoundMemberAccessExpression memberAccess && memberAccess.Member is PropertySymbol)
             {
                 var read = BindConditionalWhenNotNull(syntax, receiver, BindValueKind.RValue, context, diagnostics);
                 return new LValue(target, read);

@@ -385,16 +385,8 @@ namespace Cnidaria.Cs
 
             _liveInstantiatedTypeVersion++;
             _virtualTargetCache.Clear();
-            // ValueType.Equals and GetHashCode box the fields of a struct
             if (type.IsValueType)
-            {
-                _rts.EnsureConstructedMembers(type);
-                foreach (RuntimeField field in type.InstanceFields)
-                {
-                    if (field.FieldType.IsValueType)
-                        MarkLiveInstantiatedType(field.FieldType);
-                }
-            }
+                type.IsBoxed = true;
             return true;
         }
 
@@ -1765,8 +1757,6 @@ namespace Cnidaria.Cs
                         frame.HasInstruction(pc + 2, ILOpCode.Ldloc))
                     {
                         var t = ResolveTypeIn(frame, frame.Body.Instructions[pc + 1].Token);
-                        if (t.IsValueType)
-                            MarkInstantiatedType(t);
                         Push(stack, Node(GenTreeKind.DefaultValue, npc, ILOpCode.Initobj, type: t, stackKind: StackKindOf(t), runtimeType: t));
                         return 3;
                     }
@@ -2041,7 +2031,7 @@ namespace Cnidaria.Cs
             if (ins.Op is ILOpCode.Ldelem or ILOpCode.Stelem)
                 return ResolveTypeIn(frame, ins.Token);
 
-            RuntimeType? declared = array.Type is { Kind: RuntimeTypeKind.Array } arrayType ? arrayType.ElementType : null;
+            RuntimeType? declared = array.Type is RuntimeType arrayType && arrayType.Kind == RuntimeTypeKind.Array ? arrayType.ElementType : null;
             RuntimeType opcodeType = ins.Op switch
             {
                 ILOpCode.Ldelem_I1 or ILOpCode.Stelem_I1 => _rts.FindPrimitive(RuntimePrimitiveKind.Int8),
@@ -2073,7 +2063,7 @@ namespace Cnidaria.Cs
 
         private RuntimeType? IndirectionType(ILOpCode op, GenTree address)
         {
-            RuntimeType? pointee = address.Type is { Kind: RuntimeTypeKind.ByRef or RuntimeTypeKind.Pointer } addressType ? addressType.ElementType : null;
+            RuntimeType? pointee = address.Type is RuntimeType addressType && addressType.Kind is RuntimeTypeKind.ByRef or RuntimeTypeKind.Pointer ? addressType.ElementType : null;
             RuntimeType opcodeType = op switch
             {
                 ILOpCode.Ldind_I1 or ILOpCode.Stind_I1 => _rts.FindPrimitive(RuntimePrimitiveKind.Int8),
@@ -2121,8 +2111,6 @@ namespace Cnidaria.Cs
         private void EmitInitobj(List<StackValue> stack, List<GenTree> statements, int pc, RuntimeType type)
         {
             var address = Pop(stack, pc, ILOpCode.Initobj);
-            if (type.IsValueType)
-                MarkInstantiatedType(type);
             var init = Node(GenTreeKind.DefaultValue, pc, ILOpCode.Initobj, type: type, stackKind: StackKindOf(type), runtimeType: type);
             GenTree target = address.Node;
             GenTreeKind? store = target.Kind switch
@@ -2303,8 +2291,8 @@ namespace Cnidaria.Cs
             }
 
             if (op == ILOpCode.Div &&
-                left.Node is { Kind: GenTreeKind.PointerDiff, Int32: 1 } difference &&
-                right.Node is { Kind: GenTreeKind.ConstI4 } size && size.Int32 > 0)
+                left.Node is GenTree difference && difference.Kind == GenTreeKind.PointerDiff && difference.Int32 == 1 &&
+                right.Node is GenTree size && size.Kind == GenTreeKind.ConstI4 && size.Int32 > 0)
             {
                 PushImportedValue(stack, statements, Node(GenTreeKind.PointerDiff, pc, op, stackKind: GenStackKind.NativeInt,
                     operands: difference.Operands, int32: size.Int32));
@@ -2346,8 +2334,8 @@ namespace Cnidaria.Cs
         // "conv.i idx; ldc size; mul" is how IL scales a pointer offset; the tree keeps the index and the scale apart.
         private static (GenTree Index, int ElementSize) DecomposeScaledIndex(GenTree offset)
         {
-            if (offset is { Kind: GenTreeKind.Binary, Operator: GenTreeOperator.Mul } multiply &&
-                multiply.Operands[1] is { Kind: GenTreeKind.ConstI4 } scale &&
+            if (offset is GenTree multiply && multiply.Kind == GenTreeKind.Binary && multiply.Operator == GenTreeOperator.Mul &&
+                multiply.Operands[1] is GenTree scale && scale.Kind == GenTreeKind.ConstI4 &&
                 scale.Int32 > 0)
             {
                 return (multiply.Operands[0], scale.Int32);
@@ -2435,13 +2423,13 @@ namespace Cnidaria.Cs
             var size = Pop(stack, pc, ILOpCode.Localloc).Node;
             GenTree count = size;
             int elementSize = 1;
-            if (count is { Kind: GenTreeKind.Binary, Operator: GenTreeOperator.MulOvfUn } multiply &&
-                multiply.Operands[1] is { Kind: GenTreeKind.ConstI4 } scale && scale.Int32 > 0)
+            if (count is GenTree multiply && multiply.Kind == GenTreeKind.Binary && multiply.Operator == GenTreeOperator.MulOvfUn &&
+                multiply.Operands[1] is GenTree scale && scale.Kind == GenTreeKind.ConstI4 && scale.Int32 > 0)
             {
                 count = multiply.Operands[0];
                 elementSize = scale.Int32;
             }
-            if (count is { Kind: GenTreeKind.Conv, ConvKind: NumericConvKind.NativeUInt } widen)
+            if (count is GenTree widen && widen.Kind == GenTreeKind.Conv && widen.ConvKind == NumericConvKind.NativeUInt)
                 count = widen.Operands[0];
 
             if (count.Kind == GenTreeKind.ConstI4)
@@ -3022,7 +3010,7 @@ namespace Cnidaria.Cs
             {
                 var receiver = Pop(stack, npc, op);
                 var receiverType = receiver.Type ?? _rts.SystemObject;
-                if (receiver.Node is { Kind: GenTreeKind.Box, RuntimeType: RuntimeType boxedType } box)
+                if (receiver.Node is GenTree box && box.Kind == GenTreeKind.Box && box.RuntimeType is RuntimeType boxedType)
                 {
                     receiverType = boxedType;
                     receiver = new StackValue(box.Operands[0], boxedType, StackKindOf(boxedType));
@@ -3111,7 +3099,16 @@ namespace Cnidaria.Cs
             if (!isVirtual && method.IsStatic && method.MethodGenericArguments.Length == 1 && method.Name == "Of" &&
                 method.DeclaringType.Namespace == "Internal.Runtime" && method.DeclaringType.Name == "MethodTable")
             {
+                // RhBox makes objects from a MethodTable alone
+                MarkInstantiatedType(method.MethodGenericArguments[0]);
                 Push(stack, Node(GenTreeKind.TypeHandle, npc, op, stackKind: GenStackKind.NativeInt, runtimeType: method.MethodGenericArguments[0]));
+                return 1;
+            }
+
+            if (!isVirtual && method.IsStatic && method.Name == "get_SupportsRelativePointers" &&
+                method.DeclaringType.Namespace == "Internal.Runtime" && method.DeclaringType.Name == "MethodTable")
+            {
+                Push(stack, ConstI4(npc, op, _rts.Target.IsRegisterBytecode ? 0 : 1));
                 return 1;
             }
 
@@ -3444,10 +3441,10 @@ namespace Cnidaria.Cs
                 args = MaterializeTypeInitializationOperands(statements, pc, op, args);
                 AppendTypeInitialization(stack, statements, pc, op, t);
             }
-            MarkInstantiatedType(t);
-
             if (t.IsValueType)
                 return EmitValueTypeNewObject(frame, stack, statements, pc, op, token, args, ctor, t, coldCallSite, successorPcs, continuationPc);
+
+            MarkInstantiatedType(t);
 
             if (ReferenceEquals(t, _rts.SystemString))
                 return EmitStringConstruction(frame, stack, statements, pc, op, args, _rts.GetStringFactory(ctor), coldCallSite, successorPcs, continuationPc);
@@ -6996,7 +6993,7 @@ namespace Cnidaria.Cs
         private static bool IsEqualityComparerType(RuntimeType type, [NotNullWhen(true)] out RuntimeType? comparedType)
         {
             comparedType = null;
-            if (type.GenericTypeDefinition is not { Namespace: "System.Collections.Generic", Name: "EqualityComparer`1" } ||
+            if (type.GenericTypeDefinition?.Namespace != "System.Collections.Generic" || type.GenericTypeDefinition.Name != "EqualityComparer`1" ||
                 type.GenericTypeArguments.Length != 1)
             {
                 return false;
@@ -7053,8 +7050,8 @@ namespace Cnidaria.Cs
             comparerType = null;
             RuntimeType? owner = node.Kind switch
             {
-                GenTreeKind.StaticField when node.Field is { Name: "<Default>k__BackingField" } field => field.DeclaringType,
-                GenTreeKind.Call when node.Method is { IsStatic: true, Name: "get_Default" } getter => getter.DeclaringType,
+                GenTreeKind.StaticField when node.Field is RuntimeField field && field.Name == "<Default>k__BackingField" => field.DeclaringType,
+                GenTreeKind.Call when node.Method is RuntimeMethod getter && getter.IsStatic && getter.Name == "get_Default" => getter.DeclaringType,
                 _ => null,
             };
             return owner is not null &&

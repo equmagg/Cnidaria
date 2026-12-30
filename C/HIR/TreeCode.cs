@@ -549,10 +549,10 @@ public static class GimpleOperators
 public static class GimpleTypes
 {
     public static bool IsVoid(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
     public static bool IsFloating(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float or BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Float or BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;
 
     public static bool IsPointerLike(QualifiedType type)
         => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;

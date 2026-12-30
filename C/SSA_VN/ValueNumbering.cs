@@ -893,7 +893,7 @@ internal sealed class ValueNumberingBuilder
         if (expression.IsAddress && expression.Original is GimpleIndirectExpression && childNumbers.Length == 1)
             return childNumbers[0];
 
-        if (expression.Original is GimpleConversionExpression { ConversionKind: GimpleConversionKind.Identity } conversion &&
+        if (expression.Original is GimpleConversionExpression conversion && conversion.ConversionKind == GimpleConversionKind.Identity &&
             childNumbers.Length == 1 &&
             SameType(conversion.Operand.Type, conversion.Type))
         {
@@ -1073,7 +1073,7 @@ internal sealed class ValueNumberingBuilder
                 return true;
             case GimpleIndirectExpression when expression.Children.Length == 1:
                 return TryGetPointerAddress(expression.Children[0], memory, out address);
-            case GimpleMemberAccessExpression { Field: not null } member when expression.Children.Length == 1:
+            case GimpleMemberAccessExpression member when member.Field is not null && expression.Children.Length == 1:
                 if (!(member.ThroughPointer
                     ? TryGetPointerAddress(expression.Children[0], memory, out address)
                     : TryGetPlaceAddress(expression.Children[0], memory, out address)))
@@ -1828,7 +1828,7 @@ internal static class GimpleMemoryEffects
         {
             GimpleAssignStatement assign => Ordered(assign.Lhs.Type) || AnyOrdered(assign.Operands),
             GimpleCondStatement cond => HasOrderedRead(cond.Lhs) || HasOrderedRead(cond.Rhs),
-            GimpleReturnStatement { Expression: not null } ret => HasOrderedRead(ret.Expression),
+            GimpleReturnStatement ret when ret.Expression is not null => HasOrderedRead(ret.Expression),
             GimpleSwitchStatement sw => HasOrderedRead(sw.Expression),
             GimpleIndirectGotoStatement indirectGoto => HasOrderedRead(indirectGoto.Target),
             _ => false,

@@ -15,6 +15,7 @@ namespace Cnidaria.Cs
             var asm = new Assembler(program.TypeSystem);
             var state = BuildState.Create(asm, program);
             InternMethodSignatureLayouts(asm, program); // intern signatures in case method is used as entry point
+            InternExceptionLayouts(asm, program);
 
             ImageFlags flags = ImageFlags.LittleEndian;
             if (target.PointerSize == 4)
@@ -83,6 +84,19 @@ namespace Cnidaria.Cs
             static bool IsVoidType(RuntimeType type)
                 => type.Namespace == "System" &&
                    type.Name == "Void";
+        }
+
+        // The interpreter creates these objects itself
+        private static void InternExceptionLayouts(Assembler asm, GenTreeProgram program)
+        {
+            foreach (RuntimeType type in program.TypeSystem?.SnapshotKnownTypes() ?? [])
+            {
+                if (type.Namespace == "System" && type.Name is "ArgumentException" or "ArrayTypeMismatchException" or "DivideByZeroException" or "IndexOutOfRangeException" or
+                    "InvalidCastException" or "NullReferenceException" or "OverflowException" or "TypeInitializationException")
+                {
+                    asm.InternTypeLayout(type);
+                }
+            }
         }
 
         private readonly struct DelegateTargetThunkKey : IEquatable<DelegateTargetThunkKey>
@@ -464,7 +478,10 @@ namespace Cnidaria.Cs
                 else
                 {
                     foreach (int offset in type.GcPointerOffsets)
-                        EmitFrameRoot(GcRootKind.FrameRef, frameOffset, type.TypeId, offset);
+                    {
+                        GcRootKind kind = RegisterGcInfoBuilder.IsInteriorPointer(type, offset) ? GcRootKind.FrameByRef : GcRootKind.FrameRef;
+                        EmitFrameRoot(kind, frameOffset, type.TypeId, offset);
+                    }
                 }
             }
 
@@ -2429,8 +2446,7 @@ namespace Cnidaria.Cs
 
             private void EmitLoadIncomingHiddenReturnBufferAddress(MachineRegister dst)
             {
-                int homeIndex = _method.ArgTypes.Length;
-                if (_method.StackFrame.TryGetArgumentSlot(homeIndex, out StackFrameSlot homeSlot))
+                if (_method.StackFrame.TryGetArgumentSlot(StackFrameSlot.HiddenReturnBufferIndex, out StackFrameSlot homeSlot))
                 {
                     var frameBase = _method.StackFrame.UsesFramePointer
                         ? RegisterFrameBase.FramePointer
@@ -3918,7 +3934,7 @@ namespace Cnidaria.Cs
                 if (!source.SsaStoreTargetName.HasValue)
                     return false;
 
-                if (source.LocalDescriptor is not { IsStructField: true })
+                if (source.LocalDescriptor?.IsStructField != true)
                     return false;
 
                 if (instruction.Results.Length == 0 && instruction.Uses.Length == 0)

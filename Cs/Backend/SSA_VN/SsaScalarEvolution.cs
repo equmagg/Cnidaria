@@ -57,7 +57,7 @@ namespace Cnidaria.Cs
         {
             offset = 0;
             Scev current = this;
-            while (current is ScevBinary { Oper: ScevOper.Add } add)
+            while (current is ScevBinary add && add.Oper == ScevOper.Add)
             {
                 if (add.Left is ScevConstant leftConstant)
                 {
@@ -326,7 +326,7 @@ namespace Cnidaria.Cs
                     return left;
 
                 if (binary.Oper == ScevOper.Add &&
-                    left is ScevBinary { Oper: ScevOper.Add, Right: ScevConstant } leftAdd)
+                    left is ScevBinary leftAdd && leftAdd.Oper == ScevOper.Add && leftAdd.Right is ScevConstant)
                 {
                     var newRight = NewBinary(ScevOper.Add, leftAdd.Right, right);
                     return Simplify(NewBinary(ScevOper.Add, leftAdd.Left, newRight), assumptions);
@@ -338,7 +338,7 @@ namespace Cnidaria.Cs
                         return right;
                     if (rightCns.Value == 1)
                         return left;
-                    if (left is ScevBinary { Oper: ScevOper.Mul, Right: ScevConstant } leftMul)
+                    if (left is ScevBinary leftMul && leftMul.Oper == ScevOper.Mul && leftMul.Right is ScevConstant)
                     {
                         var newRight = NewBinary(ScevOper.Mul, leftMul.Right, right);
                         return Simplify(NewBinary(ScevOper.Mul, leftMul.Left, newRight), assumptions);
@@ -351,8 +351,8 @@ namespace Cnidaria.Cs
             }
 
             if (binary.Oper == ScevOper.Add &&
-                left is ScevBinary { Oper: ScevOper.Add, Right: ScevConstant } leftAddWithConstant &&
-                right is ScevBinary { Oper: ScevOper.Add, Right: ScevConstant } rightAddWithConstant)
+                left is ScevBinary leftAddWithConstant && leftAddWithConstant.Oper == ScevOper.Add && leftAddWithConstant.Right is ScevConstant &&
+                right is ScevBinary rightAddWithConstant && rightAddWithConstant.Oper == ScevOper.Add && rightAddWithConstant.Right is ScevConstant)
             {
                 var newLeft = NewBinary(ScevOper.Add, leftAddWithConstant.Left, rightAddWithConstant.Left);
                 var newRight = NewBinary(ScevOper.Add, leftAddWithConstant.Right, rightAddWithConstant.Right);
@@ -945,7 +945,7 @@ namespace Cnidaria.Cs
 
         private Scev? MakeAddRecFromRecursiveScev(Scev start, Scev recursive, Scev symbolic)
         {
-            if (recursive is not ScevBinary { Oper: ScevOper.Add })
+            if (recursive is not ScevBinary scevBinary || scevBinary.Oper != ScevOper.Add)
                 return null;
 
             var operands = new List<Scev>();
@@ -981,7 +981,7 @@ namespace Cnidaria.Cs
 
         private static void ExtractAddOperands(Scev scev, List<Scev> operands)
         {
-            if (scev is ScevBinary { Oper: ScevOper.Add } add)
+            if (scev is ScevBinary add && add.Oper == ScevOper.Add)
             {
                 ExtractAddOperands(add.Left, operands);
                 ExtractAddOperands(add.Right, operands);

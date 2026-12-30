@@ -262,8 +262,12 @@ internal sealed partial class Binder
         OpenBlock(syntax, isHead: true);
         BoundStatement? initializer = syntax.Initializer is null ? null : BindStatement(syntax.Initializer);
         BoundCondition condition = BindCondition(syntax.Condition, isSwitch: false);
-        if (syntax.ConstexprKeyword is not null && !condition.Expression.HasErrors && condition.Expression.ConstantValue is null)
-            Report(syntax.Condition, "Expected a constant expression.");
+        if (syntax.ConstexprKeyword is not null)
+        {
+            condition = new BoundCondition(condition.Syntax, condition.Declaration, EvaluateConstant(condition.Expression));
+            if (!condition.Expression.HasErrors && condition.Expression.ConstantValue is null)
+                Report(syntax.Condition, "Expected a constant expression.");
+        }
 
         // The branch that is not taken need not make sense for the arguments of a template
         bool? isTaken = syntax.ConstexprKeyword is not null && _instantiated is not null && condition.Expression.ConstantValue is ConstantValue constant ? !constant.IsZero : null;
@@ -472,7 +476,8 @@ internal sealed partial class Binder
             if (value.HasErrors)
                 return null;
 
-            value = ConvertNarrowing(value, new QualifiedType(context.Type), place);
+            // The value tells whether the conversion narrows, and an object only has one after it
+            value = EvaluateConstant(ConvertNarrowing(EvaluateConstant(value), new QualifiedType(context.Type), place));
             if (value.HasErrors)
                 return null;
             if (value.ConstantValue is ConstantValue constant)

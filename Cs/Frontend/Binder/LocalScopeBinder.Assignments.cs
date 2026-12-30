@@ -187,7 +187,7 @@ namespace Cnidaria.Cs
                     // Reassign the managed reference
                     if (right is BoundRefExpression)
                     {
-                        if (leftTarget is BoundMemberAccessExpression { Member: FieldSymbol field } &&
+                        if (leftTarget is BoundMemberAccessExpression memberAccess && memberAccess.Member is FieldSymbol field &&
                             field.Type is ByRefTypeSymbol refFieldType)
                         {
                             assignmentTargetType = refFieldType;
@@ -208,7 +208,7 @@ namespace Cnidaria.Cs
                     else
                     {
                         // Write through the managed reference
-                        if (leftTarget is BoundMemberAccessExpression { Member: FieldSymbol field } &&
+                        if (leftTarget is BoundMemberAccessExpression memberAccess && memberAccess.Member is FieldSymbol field &&
                             field.Type is ByRefTypeSymbol refFieldType)
                         {
                             assignmentTargetType = refFieldType.ElementType;
@@ -397,7 +397,6 @@ namespace Cnidaria.Cs
             ImmutableArray<LocalSymbol>.Builder locals,
             ImmutableArray<BoundStatement>.Builder sideEffects)
         {
-            var expectedTypes = ImmutableArray.CreateBuilder<TypeSymbol?>(tuple.Arguments.Count);
             for (int i = 0; i < tuple.Arguments.Count; i++)
             {
                 var arg = tuple.Arguments[i];
@@ -408,11 +407,7 @@ namespace Cnidaria.Cs
                         DiagnosticSeverity.Error,
                         "Named and ref tuple elements are not supported on the left-hand side of deconstruction.",
                         new Location(context.SemanticModel.SyntaxTree, arg.Span)));
-                    expectedTypes.Add(null);
-                    continue;
                 }
-
-                expectedTypes.Add(GetExpectedDeconstructionTargetType(arg.Expression, context));
             }
 
             if (!TryPrepareDeconstructionSource(
@@ -420,13 +415,13 @@ namespace Cnidaria.Cs
                 source: source,
                 sourceType: sourceType,
                 targetArity: tuple.Arguments.Count,
-                expectedTypes: expectedTypes.ToImmutable(),
                 context: context,
                 diagnostics: diagnostics,
                 locals: locals,
                 sideEffects: sideEffects,
                 sourceElements: out var sourceElements,
-                sourceElementTypes: out var sourceElementTypes))
+                sourceElementTypes: out var sourceElementTypes,
+                deconstruct: out _))
             {
                 return;
             }
@@ -563,17 +558,10 @@ namespace Cnidaria.Cs
 
                 case ParenthesizedVariableDesignationSyntax paren:
                     {
-                        ImmutableArray<TypeSymbol?> expectedTypes;
-                        if (explicitTargetType is null)
+                        ImmutableArray<TypeSymbol> expectedTypes = ImmutableArray<TypeSymbol>.Empty;
+                        if (explicitTargetType is not null)
                         {
-                            var unknown = ImmutableArray.CreateBuilder<TypeSymbol?>(paren.Variables.Count);
-                            for (int i = 0; i < paren.Variables.Count; i++)
-                                unknown.Add(null);
-                            expectedTypes = unknown.ToImmutable();
-                        }
-                        else
-                        {
-                            if (!TryGetTupleElementTypes(explicitTargetType, out var targetElements))
+                            if (explicitTargetType is not TupleTypeSymbol targetTuple)
                             {
                                 diagnostics.Add(new Diagnostic(
                                     "CN_DECONSTR006",
@@ -583,10 +571,7 @@ namespace Cnidaria.Cs
                                 return;
                             }
 
-                            var targets = ImmutableArray.CreateBuilder<TypeSymbol?>(targetElements.Length);
-                            for (int i = 0; i < targetElements.Length; i++)
-                                targets.Add(targetElements[i]);
-                            expectedTypes = targets.ToImmutable();
+                            expectedTypes = targetTuple.ElementTypes;
                         }
 
                         if (!TryPrepareDeconstructionSource(
@@ -594,13 +579,13 @@ namespace Cnidaria.Cs
                             source: source,
                             sourceType: sourceType,
                             targetArity: paren.Variables.Count,
-                            expectedTypes: expectedTypes,
                             context: context,
                             diagnostics: diagnostics,
                             locals: locals,
                             sideEffects: sideEffects,
                             sourceElements: out var sourceElements,
-                            sourceElementTypes: out var sourceElementTypes))
+                            sourceElementTypes: out var sourceElementTypes,
+                            deconstruct: out _))
                         {
                             return;
                         }
@@ -649,29 +634,23 @@ namespace Cnidaria.Cs
             BoundExpression source,
             TypeSymbol sourceType,
             int targetArity,
-            ImmutableArray<TypeSymbol?> expectedTypes,
             BindingContext context,
             DiagnosticBag diagnostics,
             ImmutableArray<LocalSymbol>.Builder locals,
             ImmutableArray<BoundStatement>.Builder sideEffects,
             out ImmutableArray<BoundExpression> sourceElements,
-            out ImmutableArray<TypeSymbol> sourceElementTypes)
+            out ImmutableArray<TypeSymbol> sourceElementTypes,
+            out MethodSymbol? deconstruct)
         {
-            if (TryGetTupleElementTypes(sourceType, out var tupleElementTypes))
+            deconstruct = null;
+            if (sourceType is TupleTypeSymbol tuple)
             {
-                var values = ImmutableArray.CreateBuilder<BoundExpression>(tupleElementTypes.Length);
-                for (int i = 0; i < tupleElementTypes.Length; i++)
-                {
-                    values.Add(MakeTupleElementRead(
-                        SyntheticExpression(diagnosticNode),
-                        source,
-                        sourceType,
-                        i,
-                        tupleElementTypes[i]));
-                }
+                var values = ImmutableArray.CreateBuilder<BoundExpression>(tuple.Cardinality);
+                for (int i = 0; i < tuple.Cardinality; i++)
+                    values.Add(GetTupleElement(diagnosticNode, source, tuple, i));
 
                 sourceElements = values.ToImmutable();
-                sourceElementTypes = tupleElementTypes;
+                sourceElementTypes = tuple.ElementTypes;
                 return true;
             }
 
@@ -680,13 +659,13 @@ namespace Cnidaria.Cs
                 source,
                 sourceType,
                 targetArity,
-                expectedTypes,
                 context,
                 diagnostics,
                 locals,
                 sideEffects,
                 out sourceElements,
                 out sourceElementTypes,
+                out deconstruct,
                 out var userDefinedDiagnosticReported))
             {
                 return true;
@@ -711,17 +690,18 @@ namespace Cnidaria.Cs
             BoundExpression source,
             TypeSymbol sourceType,
             int targetArity,
-            ImmutableArray<TypeSymbol?> expectedTypes,
             BindingContext context,
             DiagnosticBag diagnostics,
             ImmutableArray<LocalSymbol>.Builder locals,
             ImmutableArray<BoundStatement>.Builder sideEffects,
             out ImmutableArray<BoundExpression> sourceElements,
             out ImmutableArray<TypeSymbol> sourceElementTypes,
+            out MethodSymbol? chosenMethod,
             out bool reportedDiagnostic)
         {
             sourceElements = ImmutableArray<BoundExpression>.Empty;
             sourceElementTypes = ImmutableArray<TypeSymbol>.Empty;
+            chosenMethod = null;
             reportedDiagnostic = false;
 
             if (sourceType is not NamedTypeSymbol receiverType)
@@ -731,11 +711,10 @@ namespace Cnidaria.Cs
                 receiver: source,
                 receiverType: receiverType,
                 targetArity: targetArity,
-                expectedTypes: expectedTypes,
                 context: context,
                 diagnostics: diagnostics,
                 diagnosticNode: diagnosticNode,
-                chosenMethod: out var chosenMethod,
+                chosenMethod: out chosenMethod,
                 useExtensionForm: out var useExtensionForm,
                 reportedDiagnostic: out reportedDiagnostic))
             {
@@ -793,7 +772,6 @@ namespace Cnidaria.Cs
             BoundExpression receiver,
             NamedTypeSymbol receiverType,
             int targetArity,
-            ImmutableArray<TypeSymbol?> expectedTypes,
             BindingContext context,
             DiagnosticBag diagnostics,
             SyntaxNode diagnosticNode,
@@ -813,7 +791,6 @@ namespace Cnidaria.Cs
                 candidates: instanceCandidates,
                 receiver: receiver,
                 targetArity: targetArity,
-                expectedTypes: expectedTypes,
                 context: context,
                 useExtensionForm: false,
                 diagnostics: diagnostics,
@@ -835,7 +812,6 @@ namespace Cnidaria.Cs
                 candidates: extensionCandidates,
                 receiver: receiver,
                 targetArity: targetArity,
-                expectedTypes: expectedTypes,
                 context: context,
                 useExtensionForm: true,
                 diagnostics: diagnostics,
@@ -853,7 +829,6 @@ namespace Cnidaria.Cs
             ImmutableArray<MethodSymbol> candidates,
             BoundExpression receiver,
             int targetArity,
-            ImmutableArray<TypeSymbol?> expectedTypes,
             BindingContext context,
             bool useExtensionForm,
             DiagnosticBag diagnostics,
@@ -882,34 +857,28 @@ namespace Cnidaria.Cs
                 sawArityMatch = true;
 
                 int score = useExtensionForm ? 10 : 0;
-                int baseParamIndex = useExtensionForm ? 1 : 0;
 
                 if (useExtensionForm)
                 {
+                    if (!TryInferAndConstructGenericMethodCandidate(
+                        candidate,
+                        ImmutableArray.Create(receiver),
+                        argToParamMap: [0],
+                        usesParamsExpansion: false,
+                        paramsElementArgIndices: null,
+                        context,
+                        diagnosticNode,
+                        out candidate))
+                    {
+                        continue;
+                    }
+
                     var receiverConv = ClassifyConversion(receiver, candidate.Parameters[0].Type, context);
                     if (!receiverConv.Exists || !receiverConv.IsImplicit)
                         continue;
 
                     score += GetDeconstructConversionScore(receiverConv.Kind);
                 }
-
-                bool applicable = true;
-                for (int p = 0; p < targetArity; p++)
-                {
-                    var expectedType = p < expectedTypes.Length ? expectedTypes[p] : null;
-                    if (expectedType is null)
-                        continue;
-
-                    var elementType = GetDeconstructOutElementType(candidate.Parameters[baseParamIndex + p]);
-                    if (!AreSameType(expectedType, elementType))
-                    {
-                        applicable = false;
-                        break;
-                    }
-                }
-
-                if (!applicable)
-                    continue;
 
                 if (score < bestScore)
                 {
@@ -956,7 +925,7 @@ namespace Cnidaria.Cs
             if (method is null)
                 return false;
 
-            if (method.TypeParameters.Length != 0)
+            if (method.TypeParameters.Length != 0 && !useExtensionForm)
                 return false;
 
             if (method.ReturnType.SpecialType != SpecialType.System_Void)
@@ -1013,29 +982,6 @@ namespace Cnidaria.Cs
             };
         }
 
-        private TypeSymbol? GetExpectedDeconstructionTargetType(
-            ExpressionSyntax targetSyntax,
-            BindingContext context)
-        {
-            switch (targetSyntax)
-            {
-                case ParenthesizedExpressionSyntax paren:
-                    return GetExpectedDeconstructionTargetType(paren.Expression, context);
-
-                case DeclarationExpressionSyntax declaration:
-                    if (declaration.Designation is SingleVariableDesignationSyntax)
-                        return IsVar(declaration.Type) ? null : BindType(declaration.Type, context, new DiagnosticBag());
-                    return null;
-
-                case TupleExpressionSyntax:
-                    return null;
-
-                default:
-                    var probeDiagnostics = new DiagnosticBag();
-                    var lv = BindLValue(targetSyntax, context, probeDiagnostics, requireReadable: false);
-                    return lv.Target.HasErrors ? null : lv.Target.Type;
-            }
-        }
         private void BindSingleDeconstructionLocal(
             SingleVariableDesignationSyntax single,
             SyntaxNode ownerSyntax,
@@ -1076,6 +1022,7 @@ namespace Cnidaria.Cs
                 type: localType,
                 locations: ImmutableArray.Create(new Location(context.SemanticModel.SyntaxTree, single.Span)),
                 isConst: false,
+                isReadOnly: _declaresIterationVariables,
                 isScoped: isScoped,
                 constantValueOpt: Optional<object>.None,
                 isByRef: false);
@@ -1166,98 +1113,6 @@ namespace Cnidaria.Cs
                 id.Identifier.ValueText == "_" &&
                 !IsNameDeclaredInEnclosingScopes("_");
         }
-        private BoundExpression MakeTupleElementRead(
-            ExpressionSyntax syntax,
-            BoundExpression receiver,
-            TypeSymbol receiverType,
-            int elementIndex,
-            TypeSymbol elementType)
-        {
-            if (receiverType is TupleTypeSymbol tuple)
-            {
-                var field = new TupleElementFieldSymbol("Item" + (elementIndex + 1).ToString(), tuple, elementIndex, elementType);
-                return new BoundMemberAccessExpression(syntax, receiver, field, elementType, isLValue: false);
-            }
-
-            if (receiverType is NamedTypeSymbol valueTupleType && IsSystemValueTupleType(valueTupleType))
-            {
-                BoundExpression current = receiver;
-                NamedTypeSymbol currentType = valueTupleType;
-                int index = elementIndex;
-
-                while (currentType.Arity == 8 && index >= 7)
-                {
-                    var restField = FindInstanceField(currentType, "Rest");
-                    if (restField is null || restField.Type is not NamedTypeSymbol nextType)
-                        return new BoundBadExpression(syntax);
-
-                    current = new BoundMemberAccessExpression(syntax, current, restField, restField.Type, isLValue: false);
-                    currentType = nextType;
-                    index -= 7;
-                }
-
-                var itemField = FindInstanceField(currentType, "Item" + (index + 1).ToString());
-                if (itemField is null)
-                    return new BoundBadExpression(syntax);
-
-                return new BoundMemberAccessExpression(syntax, current, itemField, elementType, isLValue: false);
-            }
-
-            return new BoundBadExpression(syntax);
-        }
-
-        private static bool TryGetTupleElementTypes(TypeSymbol type, out ImmutableArray<TypeSymbol> elementTypes)
-        {
-            if (type is TupleTypeSymbol tuple)
-            {
-                elementTypes = tuple.ElementTypes;
-                return true;
-            }
-
-            if (type is NamedTypeSymbol named && IsSystemValueTupleType(named))
-            {
-                var builder = ImmutableArray.CreateBuilder<TypeSymbol>();
-                if (TryAppendValueTupleElementTypes(named, builder))
-                {
-                    elementTypes = builder.ToImmutable();
-                    return true;
-                }
-            }
-
-            elementTypes = ImmutableArray<TypeSymbol>.Empty;
-            return false;
-        }
-
-        private static bool TryAppendValueTupleElementTypes(NamedTypeSymbol named, ImmutableArray<TypeSymbol>.Builder builder)
-        {
-            if (!IsSystemValueTupleType(named))
-                return false;
-
-            var args = named.TypeArguments;
-            int arity = args.Length;
-
-            if (arity <= 7)
-            {
-                for (int i = 0; i < arity; i++)
-                    builder.Add(args[i]);
-                return true;
-            }
-
-            if (arity != 8)
-                return false;
-
-            for (int i = 0; i < 7; i++)
-                builder.Add(args[i]);
-
-            return args[7] is NamedTypeSymbol rest && TryAppendValueTupleElementTypes(rest, builder);
-        }
-
-        private static bool IsSystemValueTupleType(NamedTypeSymbol named)
-        {
-            var def = named.OriginalDefinition;
-            return def.Name == "ValueTuple" &&
-                   IsNamespaceFullName(def.ContainingSymbol, "System");
-        }
         private static bool IsNamespaceFullName(Symbol? symbol, string fullName)
         {
             if (symbol is not NamespaceSymbol ns)
@@ -1281,21 +1136,6 @@ namespace Cnidaria.Cs
             }
 
             return sb.ToString() == fullName;
-        }
-        private static FieldSymbol? FindInstanceField(NamedTypeSymbol type, string name)
-        {
-            var members = type.GetMembers();
-            for (int i = 0; i < members.Length; i++)
-            {
-                if (members[i] is FieldSymbol field &&
-                    !field.IsStatic &&
-                    field.Name == name)
-                {
-                    return field;
-                }
-            }
-
-            return null;
         }
         private static ExpressionSyntax SyntheticExpression(SyntaxNode syntax)
             => syntax as ExpressionSyntax ?? new IdentifierNameSyntax(default);
@@ -1322,7 +1162,7 @@ namespace Cnidaria.Cs
                 BoundInlineArrayElementAccessExpression => true,
                 BoundPointerIndirectionExpression => true,
                 BoundPointerElementAccessExpression => true,
-                BoundMemberAccessExpression { Member: FieldSymbol } => true,
+                BoundMemberAccessExpression memberAccess when memberAccess.Member is FieldSymbol => true,
                 BoundCallExpression call when call.IsLValue => true,
                 _ => false
             };
@@ -1381,7 +1221,7 @@ namespace Cnidaria.Cs
                         expr = new BoundBadExpression(interp);
                     }
 
-                    if (interp.FormatClause is { } formatClause && !expr.HasErrors)
+                    if (interp.FormatClause is InterpolationFormatClauseSyntax formatClause && !expr.HasErrors)
                         expr = BindInterpolationFormatSpecifier(interp, formatClause, expr, context, diagnostics);
 
                     parts.Add(expr);
@@ -1615,8 +1455,8 @@ namespace Cnidaria.Cs
             DiagnosticBag diagnostics)
         {
             if ((op == BoundBinaryOperatorKind.Add || op == BoundBinaryOperatorKind.Subtract) &&
-                left.Type is NamedTypeSymbol { TypeKind: TypeKind.Delegate } &&
-                ClassifyConversion(right, left.Type, ctx) is { Exists: true, IsImplicit: true })
+                left.Type is NamedTypeSymbol named && named.TypeKind == TypeKind.Delegate &&
+                ClassifyConversion(right, left.Type, ctx) is Conversion conversion && conversion.Exists && conversion.IsImplicit)
             {
                 return BindDelegateCompoundAssignment(node, op, left, right, ctx, diagnostics);
             }
@@ -2223,7 +2063,7 @@ namespace Cnidaria.Cs
             => expr switch
             {
                 BoundCallExpression call => call.Method.ReturnsByRefReadonly,
-                BoundMemberAccessExpression { Member: PropertySymbol property }
+                BoundMemberAccessExpression memberAccess when memberAccess.Member is PropertySymbol property
                     => property.GetMethod?.ReturnsByRefReadonly == true,
                 BoundIndexerAccessExpression indexer
                     => indexer.Indexer.GetMethod?.ReturnsByRefReadonly == true,
@@ -2233,7 +2073,7 @@ namespace Cnidaria.Cs
         private static bool IsNonRefReturningPropertyTarget(BoundExpression expr)
             => expr switch
             {
-                BoundMemberAccessExpression { Member: PropertySymbol property }
+                BoundMemberAccessExpression memberAccess when memberAccess.Member is PropertySymbol property
                     => property.GetMethod?.ReturnType is not ByRefTypeSymbol,
                 BoundIndexerAccessExpression indexer
                     => indexer.Indexer.GetMethod?.ReturnType is not ByRefTypeSymbol,

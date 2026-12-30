@@ -456,8 +456,8 @@ namespace Cnidaria.Cs
             if (expr is BoundUnboundConditionalExpression unboundConditional)
             {
                 var conditionalSyntax = (ConditionalExpressionSyntax)unboundConditional.Syntax;
-                var whenTrue = ApplyConversion(conditionalSyntax.WhenTrue, unboundConditional.WhenTrue, targetType, diagnosticNode, context, diagnostics, requireImplicit: true);
-                var whenFalse = ApplyConversion(conditionalSyntax.WhenFalse, unboundConditional.WhenFalse, targetType, diagnosticNode, context, diagnostics, requireImplicit: true);
+                var whenTrue = CreateFlowScopeBinderForTrue(unboundConditional.Condition, withinExpression: true).ApplyConversion(conditionalSyntax.WhenTrue, unboundConditional.WhenTrue, targetType, diagnosticNode, context, diagnostics, requireImplicit: true);
+                var whenFalse = CreateFlowScopeBinderForFalse(unboundConditional.Condition, withinExpression: true).ApplyConversion(conditionalSyntax.WhenFalse, unboundConditional.WhenFalse, targetType, diagnosticNode, context, diagnostics, requireImplicit: true);
                 BoundExpression bound = whenTrue.HasErrors || whenFalse.HasErrors
                     ? new BoundBadExpression(conditionalSyntax)
                     : new BoundConditionalExpression(conditionalSyntax, targetType, unboundConditional.Condition, whenTrue, whenFalse,
@@ -587,6 +587,12 @@ namespace Cnidaria.Cs
                 context.Recorder.RecordBound(exprSyntax, lowered);
                 return lowered;
             }
+            if (conv.Kind is ConversionKind.ImplicitTuple or ConversionKind.ExplicitTuple)
+            {
+                var converted = ConvertTupleElements(exprSyntax, expr, (TupleTypeSymbol)targetType, diagnosticNode, context, diagnostics, requireImplicit);
+                context.Recorder.RecordBound(exprSyntax, converted);
+                return converted;
+            }
             if (conv.Kind == ConversionKind.UserDefined && conv.UserDefinedMethod is MethodSymbol userConv)
             {
                 BoundExpression arg = expr;
@@ -655,6 +661,38 @@ namespace Cnidaria.Cs
                 return converted;
             }
         }
+        private BoundExpression ConvertTupleElements(
+            ExpressionSyntax syntax,
+            BoundExpression source,
+            TupleTypeSymbol targetType,
+            SyntaxNode diagnosticNode,
+            BindingContext context,
+            DiagnosticBag diagnostics,
+            bool requireImplicit)
+        {
+            var sourceType = (TupleTypeSymbol)source.Type;
+            LocalSymbol? temp = null;
+            BoundExpression tuple = source;
+            if (source is not BoundTupleExpression)
+            {
+                temp = NewTemp("$tuple_conversion", sourceType);
+                tuple = new BoundLocalExpression(syntax, temp);
+            }
+
+            var elements = ImmutableArray.CreateBuilder<BoundExpression>(targetType.Cardinality);
+            for (int i = 0; i < targetType.Cardinality; i++)
+            {
+                BoundExpression element = GetTupleElement(syntax, tuple, sourceType, i);
+                elements.Add(ApplyConversion(
+                    SyntheticExpression(element.Syntax), element, targetType.ElementTypes[i], diagnosticNode, context, diagnostics, requireImplicit));
+            }
+
+            var converted = new BoundTupleExpression(syntax, targetType, elements.MoveToImmutable(), targetType.ElementNames);
+            if (temp is null)
+                return converted;
+            return new BoundSequenceExpression(
+                syntax, ImmutableArray.Create(temp), ImmutableArray.Create<BoundStatement>(new BoundLocalDeclarationStatement(syntax, temp, source)), converted);
+        }
         private BoundExpression MaterializeOutVarPending(
             ExpressionSyntax exprSyntax,
             BoundOutVarPendingExpression outVar,
@@ -716,7 +754,7 @@ namespace Cnidaria.Cs
             return new BoundRefExpression(
                 exprSyntax,
                 targetType,
-                new BoundLocalExpression(exprSyntax, local));
+                new BoundLocalExpression(exprSyntax, local)) { DeclaresOperand = true };
         }
         private BoundExpression MaterializeOutDiscard(
             ExpressionSyntax exprSyntax,

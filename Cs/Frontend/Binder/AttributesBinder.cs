@@ -764,7 +764,7 @@ namespace Cnidaria.Cs
         }
         private static SourcePropertySymbol? GetRecordParameterProperty(ParameterSymbol parameter)
         {
-            if (parameter.ContainingSymbol is not MethodSymbol { ContainingSymbol: SourceNamedTypeSymbol { RecordInfo: RecordTypeInfo record } } method ||
+            if (parameter.ContainingSymbol is not MethodSymbol method || method.ContainingSymbol is not SourceNamedTypeSymbol sourceNamed || sourceNamed.RecordInfo is not RecordTypeInfo record ||
                 !ReferenceEquals(method, record.PrimaryConstructor))
                 return null;
             return record.PositionalMembers.OfType<SourcePropertySymbol>().FirstOrDefault(p => p.Name == parameter.Name &&

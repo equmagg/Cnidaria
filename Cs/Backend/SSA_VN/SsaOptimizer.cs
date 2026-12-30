@@ -3020,20 +3020,20 @@ namespace Cnidaria.Cs
             }
 
             private static bool IsPromotedStructFieldSlot(SsaSlotInfo info)
-                => info.LocalDescriptor is { Category: GenLocalCategory.PromotedStructField };
+                => info.LocalDescriptor?.Category == GenLocalCategory.PromotedStructField;
 
             private static int CopyPropLocalScore(SsaSlotInfo useInfo, SsaSlotInfo candidateInfo, bool preferCandidate)
             {
                 int score = preferCandidate ? 1 : -1;
 
-                if (useInfo.LocalDescriptor is { IsCompilerTemp: true })
+                if (useInfo.LocalDescriptor?.IsCompilerTemp == true)
                     score += 2;
-                if (candidateInfo.LocalDescriptor is { IsCompilerTemp: true })
+                if (candidateInfo.LocalDescriptor?.IsCompilerTemp == true)
                     score -= 2;
 
-                if (useInfo.LocalDescriptor is { DoNotEnregister: true })
+                if (useInfo.LocalDescriptor?.DoNotEnregister == true)
                     score += 1;
-                if (candidateInfo.LocalDescriptor is { DoNotEnregister: true })
+                if (candidateInfo.LocalDescriptor?.DoNotEnregister == true)
                     score -= 1;
 
                 return score;

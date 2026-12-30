@@ -801,7 +801,7 @@ namespace Cnidaria.Cs
             else if (tree.Kind == GenTreeKind.Binary && tree.Operator is GenTreeOperator.Ceq or GenTreeOperator.CgtUn && tree.Operands.Length == 2)
                 tested = IsIntegralZero(tree.Operands[1]) ? tree.Operands[0] : IsIntegralZero(tree.Operands[0]) ? tree.Operands[1] : null;
 
-            if (tested is not { Kind: GenTreeKind.Binary, Operator: GenTreeOperator.Rem } || tested.Operands.Length != 2)
+            if (tested?.Kind != GenTreeKind.Binary || tested.Operator != GenTreeOperator.Rem || tested.Operands.Length != 2)
                 return false;
 
             GenTree divisor = tested.Operands[1];
@@ -1458,7 +1458,7 @@ namespace Cnidaria.Cs
                 throw new InvalidOperationException($"HIR node already has LIR id before rationalization: {node.LinearId}.");
 
             if (SsaSlotHelpers.TryGetAddressExposedSlot(node, out _) &&
-                node.LocalDescriptor is { AddressExposed: false } &&
+                node.LocalDescriptor?.AddressExposed == false &&
                 (expectedParent is null || !SsaSlotHelpers.IsContainedLocalFieldAddressUse(expectedParent, operandIndex)))
                 throw new InvalidOperationException($"HIR address-exposed local was not marked: {node}.");
 

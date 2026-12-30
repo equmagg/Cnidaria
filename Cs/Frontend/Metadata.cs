@@ -778,7 +778,6 @@ namespace Cnidaria.Cs
         private readonly Func<NamedTypeSymbol, string?>? _externalAssemblyResolver;
         private readonly Dictionary<string, int> _assemblyRefTokenByName = new(StringComparer.Ordinal);
 
-        private readonly Dictionary<int, NamedTypeSymbol> _valueTupleDefCache = new();
 
         private readonly Dictionary<ParameterSymbol, int> _paramDefTokens
             = new(ReferenceEqualityComparer<ParameterSymbol>.Instance);
@@ -800,7 +799,6 @@ namespace Cnidaria.Cs
         private readonly NamespaceSymbol _moduleGlobalNamespace;
         private readonly NamespaceSymbol _metadataLookupGlobalNamespace;
         private readonly NamedTypeSymbol _systemObject;
-        private NamespaceSymbol? _sysNsCache;
         private ImmutableArray<NamedTypeSymbol> _allTypes;
         private bool _finished;
         public MetadataTokenProvider(
@@ -854,7 +852,7 @@ namespace Cnidaria.Cs
                     var method = methods[i];
                     _synthesizedMethodOwners.Add(method, owner);
                     Symbol? outer = method.ContainingSymbol;
-                    while (outer is MethodSymbol { ContainingSymbol: MethodSymbol enclosing })
+                    while (outer is MethodSymbol methodSymbol && methodSymbol.ContainingSymbol is MethodSymbol enclosing)
                         outer = enclosing;
                     string outerName = outer is MethodSymbol outerMethod ? GetMetadataMemberName(outerMethod) : "";
                     _synthesizedMethodNames.Add(method, method is LocalFunctionSymbol
@@ -1026,130 +1024,14 @@ namespace Cnidaria.Cs
             };
         }
         public int GetUserStringToken(string value) => Image.UserStrings.GetToken(value);
-        private NamespaceSymbol GetSystemNamespaceOrThrow()
-        {
-            if (_sysNsCache != null)
-                return _sysNsCache;
-
-            if (TryGetSystemNamespace(_metadataLookupGlobalNamespace, out var lookupSystem))
-                return _sysNsCache = lookupSystem;
-            if (!ReferenceEquals(_metadataLookupGlobalNamespace, _moduleGlobalNamespace) &&
-                TryGetSystemNamespace(_moduleGlobalNamespace, out var moduleSystem))
-            {
-                return _sysNsCache = moduleSystem;
-            }
-
-            if (_systemObject.ContainingSymbol is NamespaceSymbol ns &&
-                ns.Name == "System")
-            {
-                return _sysNsCache = ns;
-            }
-
-            throw new InvalidOperationException("Namespace 'System' not found.");
-        }
-        private static bool TryGetSystemNamespace(NamespaceSymbol root, out NamespaceSymbol systemNamespace)
-        {
-            var nss = root.GetNamespaceMembers();
-            for (int i = 0; i < nss.Length; i++)
-            {
-                if (nss[i].Name == "System")
-                {
-                    systemNamespace = nss[i];
-                    return true;
-                }
-            }
-            systemNamespace = null!;
-            return false;
-        }
-        private NamedTypeSymbol GetValueTupleDef(int arity)
-        {
-            if (_valueTupleDefCache.TryGetValue(arity, out var t))
-                return t;
-
-            if (TryGetValueTupleDef(_metadataLookupGlobalNamespace, arity, out t) ||
-                (!ReferenceEquals(_metadataLookupGlobalNamespace, _moduleGlobalNamespace) &&
-                TryGetValueTupleDef(_moduleGlobalNamespace, arity, out t)) ||
-                (_systemObject.ContainingSymbol is NamespaceSymbol systemNamespace &&
-                TryGetValueTupleDef(systemNamespace, arity, out t)))
-            {
-                _valueTupleDefCache[arity] = t;
-                return t;
-            }
-            throw new InvalidOperationException($"Missing System.ValueTuple with arity {arity}.");
-        }
-        private static bool TryGetValueTupleDef(NamespaceSymbol rootOrSystem, int arity, out NamedTypeSymbol type)
-        {
-            NamespaceSymbol systemNamespace;
-
-            if (rootOrSystem.IsGlobalNamespace)
-            {
-                if (!TryGetSystemNamespace(rootOrSystem, out systemNamespace))
-                {
-                    type = null!;
-                    return false;
-                }
-            }
-            else if (rootOrSystem.Name == "System")
-            {
-                systemNamespace = rootOrSystem;
-            }
-            else
-            {
-                type = null!;
-                return false;
-            }
-
-            var cands = systemNamespace.GetTypeMembers("ValueTuple", arity);
-            if (cands.IsDefaultOrEmpty)
-            {
-                type = null!;
-                return false;
-            }
-
-            type = cands[0];
-            return true;
-        }
-        private void WriteValueTupleSigForElements(SigWriter w, ImmutableArray<TypeSymbol> elems, int start)
-        {
-            int remaining = elems.Length - start;
-            if (remaining == 0)
-            {
-                var def0 = GetValueTupleDef(0);
-                w.Byte((byte)SigElementType.VALUETYPE);
-                w.CompressedUInt(SigEncoding.EncodeTypeDefOrRef(GetTypeDefOrRefToken(def0)));
-                return;
-            }
-
-            if (remaining <= 7)
-            {
-                var def = GetValueTupleDef(remaining);
-                w.Byte((byte)SigElementType.GENERICINST);
-                w.Byte((byte)SigElementType.VALUETYPE);
-                w.CompressedUInt(SigEncoding.EncodeTypeDefOrRef(GetTypeDefOrRefToken(def)));
-                w.CompressedUInt((uint)remaining);
-                for (int i = 0; i < remaining; i++)
-                    WriteTypeSig(w, elems[start + i]);
-                return;
-            }
-
-            var def8 = GetValueTupleDef(8);
-            w.Byte((byte)SigElementType.GENERICINST);
-            w.Byte((byte)SigElementType.VALUETYPE);
-            w.CompressedUInt(SigEncoding.EncodeTypeDefOrRef(GetTypeDefOrRefToken(def8)));
-            w.CompressedUInt(8);
-            for (int i = 0; i < 7; i++)
-                WriteTypeSig(w, elems[start + i]);
-
-            WriteValueTupleSigForElements(w, elems, start + 7);
-        }
         public int GetTypeToken(TypeSymbol type)
         {
             if (type is null) throw new ArgumentNullException(nameof(type));
-            if (type is NamedTypeSymbol nt and not TupleTypeSymbol and not SubstitutedNamedTypeSymbol && !HasTypeArguments(nt))
-                return GetTypeDefOrRefToken(nt);
+            if (type is NamedTypeSymbol nt and not SubstitutedNamedTypeSymbol && !HasTypeArguments(nt))
+                return GetTypeDefinitionToken(nt);
             return GetOrAddTypeSpec(type);
         }
-        private int GetTypeDefOrRefToken(NamedTypeSymbol definition)
+        public int GetTypeDefinitionToken(NamedTypeSymbol definition)
             => _typeDefTokens.TryGetValue(definition, out var defTok) ? defTok : GetOrAddTypeRef(definition);
         private static bool HasTypeArguments(NamedTypeSymbol type)
         {
@@ -1165,7 +1047,7 @@ namespace Cnidaria.Cs
                 ? owner
                 : member.ContainingSymbol as NamedTypeSymbol;
         private bool IsMemberOfGenericTypeDefinition(Symbol member)
-            => GetDeclaringType(member) is NamedTypeSymbol type and not SubstitutedNamedTypeSymbol and not TupleTypeSymbol && HasTypeArguments(type);
+            => GetDeclaringType(member) is NamedTypeSymbol type and not SubstitutedNamedTypeSymbol && HasTypeArguments(type);
         public int GetMethodToken(MethodSymbol method)
         {
             if (method is null) throw new ArgumentNullException(nameof(method));
@@ -1432,7 +1314,7 @@ namespace Cnidaria.Cs
             }
 
             int extendsEncoded = 0;
-            if (type.BaseType is { } bt)
+            if (type.BaseType is TypeSymbol bt)
             {
                 int btTok = GetTypeToken(bt);
                 extendsEncoded = unchecked((int)SigEncoding.EncodeTypeDefOrRef(btTok));
@@ -1461,7 +1343,7 @@ namespace Cnidaria.Cs
 
             int fieldListRid = Image.Fields.Count + 1;
 
-            if (type.TypeKind == TypeKind.Enum && type.EnumUnderlyingType is { } underlying)
+            if (type.TypeKind == TypeKind.Enum && type.EnumUnderlyingType is TypeSymbol underlying)
             {
                 const ushort EnumValueFieldFlags = (ushort)(System.Reflection.FieldAttributes.Public |
                     System.Reflection.FieldAttributes.SpecialName | System.Reflection.FieldAttributes.RTSpecialName);
@@ -1480,10 +1362,10 @@ namespace Cnidaria.Cs
                     int fNameIdx = Image.Strings.Add(f.Name);
                     int sigIdx = BuildFieldSig(f.Type);
 
-                    var flags = MapFieldAccessibility(f.DeclaredAccessibility);
+                    var flags = MapFieldAccessibility(f.MetadataAccessibility);
                     if (f.IsStatic || f.IsConst)
                         flags |= System.Reflection.FieldAttributes.Static;
-                    if (f.IsReadOnly)
+                    if (f.IsReadOnly && !f.IsConst)
                         flags |= System.Reflection.FieldAttributes.InitOnly;
                     if (f.IsConst)
                         flags |= System.Reflection.FieldAttributes.Literal;
@@ -1633,27 +1515,14 @@ namespace Cnidaria.Cs
                 default:
                     if (type.IsSealed)
                         typeFlags |= System.Reflection.TypeAttributes.Sealed;
-                    if (hasAbstractMethod || HasTypeModifier(type, SyntaxKind.AbstractKeyword))
+                    if (hasAbstractMethod || type.IsAbstract)
                         typeFlags |= System.Reflection.TypeAttributes.Abstract;
                     if (HasTypeModifier(type, SyntaxKind.StaticKeyword))
                         typeFlags |= System.Reflection.TypeAttributes.Abstract | System.Reflection.TypeAttributes.Sealed;
                     break;
             }
 
-            bool hasExplicitStaticConstructor = false;
-            for (int i = 0; i < members.Length; i++)
-            {
-                if (members[i] is MethodSymbol method &&
-                    method.IsStatic &&
-                    method.Parameters.Length == 0 &&
-                    method.Name == ".cctor" &&
-                    !method.DeclaringSyntaxReferences.IsDefaultOrEmpty)
-                {
-                    hasExplicitStaticConstructor = true;
-                    break;
-                }
-            }
-            if (!hasExplicitStaticConstructor && type.TypeKind != TypeKind.Interface)
+            if (!type.HasPreciseInitializer && type.TypeKind != TypeKind.Interface)
                 typeFlags |= System.Reflection.TypeAttributes.BeforeFieldInit;
 
             if (type.TypeKind is TypeKind.Struct or TypeKind.Class &&
@@ -1725,7 +1594,7 @@ namespace Cnidaria.Cs
             }
             else
             {
-                flags = MapMethodAccessibility(m.DeclaredAccessibility) | System.Reflection.MethodAttributes.HideBySig;
+                flags = MapMethodAccessibility(m.MetadataAccessibility) | System.Reflection.MethodAttributes.HideBySig;
                 bool isDelegateInvoke = owner.TypeKind == TypeKind.Delegate && !m.IsStatic && !m.IsConstructor;
                 if (!m.IsStatic && !m.IsConstructor && (m.IsVirtual || m.IsAbstract || m.IsOverride || isDelegateInvoke))
                 {
@@ -1734,7 +1603,7 @@ namespace Cnidaria.Cs
                         flags |= System.Reflection.MethodAttributes.Abstract;
                     if (!m.IsOverride || m.OverriddenMethod is MethodSymbol overridden && !LocalScopeBinder.AreSameType(m.ReturnType, overridden.ReturnType))
                         flags |= System.Reflection.MethodAttributes.NewSlot;
-                    if (m.IsOverride && m.IsSealed)
+                    if (m.IsSealed)
                         flags |= System.Reflection.MethodAttributes.Final;
                 }
                 else if (m.IsStatic && owner.TypeKind == TypeKind.Interface && (m.IsVirtual || m.IsAbstract))
@@ -1743,7 +1612,7 @@ namespace Cnidaria.Cs
                     if (m.IsAbstract)
                         flags |= System.Reflection.MethodAttributes.Abstract;
                 }
-                else if (m is SourceMethodSymbol { ImplementsInterfaceMethodImplicitly: true })
+                else if (m is SourceMethodSymbol sourceMethod && sourceMethod.ImplementsInterfaceMethodImplicitly)
                 {
                     flags |= System.Reflection.MethodAttributes.Virtual | System.Reflection.MethodAttributes.Final | System.Reflection.MethodAttributes.NewSlot;
                 }
@@ -1787,8 +1656,7 @@ namespace Cnidaria.Cs
 
             return GetMetadataMemberName(method);
         }
-        private static string GetMetadataMemberName(MethodSymbol method)
-            => method.IsConstructor ? (method.IsStatic ? ".cctor" : ".ctor") : method.Name;
+        private static string GetMetadataMemberName(MethodSymbol method) => method.MetadataName;
 
         private static string GetMetadataEventName(EventSymbol declaredEvent)
             => declaredEvent.ExplicitInterfaceImplementation is EventSymbol interfaceEvent && interfaceEvent.ContainingSymbol is NamedTypeSymbol interfaceType
@@ -1832,7 +1700,7 @@ namespace Cnidaria.Cs
                         AppendQualifiedTypeName(sb, outer);
                         sb.Append('.');
                     }
-                    else if (named.ContainingSymbol is NamespaceSymbol { IsGlobalNamespace: false } ns)
+                    else if (named.ContainingSymbol is NamespaceSymbol ns && !ns.IsGlobalNamespace)
                     {
                         AppendNamespaceName(sb, ns);
                         sb.Append('.');
@@ -1858,7 +1726,7 @@ namespace Cnidaria.Cs
         }
         private static void AppendNamespaceName(StringBuilder sb, NamespaceSymbol ns)
         {
-            if (ns.ContainingSymbol is NamespaceSymbol { IsGlobalNamespace: false } parent)
+            if (ns.ContainingSymbol is NamespaceSymbol parent && !parent.IsGlobalNamespace)
             {
                 AppendNamespaceName(sb, parent);
                 sb.Append('.');
@@ -1948,7 +1816,7 @@ namespace Cnidaria.Cs
 
             if (type.ContainingSymbol is NamedTypeSymbol enclosing)
             {
-                scopeTok = GetTypeDefOrRefToken(enclosing.OriginalDefinition);
+                scopeTok = GetTypeDefinitionToken(enclosing.OriginalDefinition);
                 nsIdx = 0;
                 nameIdx = Image.Strings.Add(GetMetadataTypeName(type));
             }
@@ -2190,16 +2058,12 @@ namespace Cnidaria.Cs
                     w.Byte((byte)SigElementType.BYREF);
                     WriteTypeSig(w, br.ElementType);
                     return;
-                case TupleTypeSymbol tt:
-                    WriteValueTupleSigForElements(w, tt.ElementTypes, 0);
-                    return;
-
                 case NamedTypeSymbol nt:
                     {
                         if (TryWritePrimitive(w, nt.SpecialType))
                             return;
 
-                        int defTok = GetTypeDefOrRefToken(nt.OriginalDefinition);
+                        int defTok = GetTypeDefinitionToken(nt.OriginalDefinition);
                         var effectiveArgs = new List<TypeSymbol>();
                         CollectEffectiveTypeArguments(nt, effectiveArgs);
                         if (effectiveArgs.Count != 0)
@@ -2357,7 +2221,7 @@ namespace Cnidaria.Cs
             {
                 _stateMachineScope = owner is NamedTypeSymbol ownerType ? AsStateMachine(ownerType) : null;
                 if ((tp.GenericConstraint & GenericConstraintsFlags.StructConstraint) != 0 &&
-                    FindCoreType("System", "ValueType") is { } valueType)
+                    FindCoreType("System", "ValueType") is NamedTypeSymbol valueType)
                 {
                     Image.GenericParamConstraints.Add(new GenericParamConstraintRow(rid, unchecked((int)SigEncoding.EncodeTypeDefOrRef(GetTypeToken(valueType)))));
                 }
@@ -2411,7 +2275,7 @@ namespace Cnidaria.Cs
         private NamedTypeSymbol? FindCoreType(string @namespace, string name)
         {
             Symbol? objectRoot = _systemObject;
-            while (objectRoot is not null && objectRoot is not NamespaceSymbol { IsGlobalNamespace: true })
+            while (objectRoot is not null && (objectRoot is not NamespaceSymbol namespaceSymbol || !namespaceSymbol.IsGlobalNamespace))
                 objectRoot = objectRoot.ContainingSymbol;
 
             return FindType(_moduleGlobalNamespace, @namespace, name)
@@ -2449,7 +2313,7 @@ namespace Cnidaria.Cs
             var members = type.GetMembers();
             for (int i = 0; i < members.Length; i++)
             {
-                if (members[i] is MethodSymbol { IsConstructor: true, IsStatic: false } ctor && ctor.Parameters.Length == 0)
+                if (members[i] is MethodSymbol ctor && ctor.IsConstructor && !ctor.IsStatic && ctor.Parameters.Length == 0)
                     return GetMethodToken(ctor);
             }
             throw new InvalidOperationException($"'{@namespace}.{name}' has no parameterless constructor.");
@@ -2497,7 +2361,7 @@ namespace Cnidaria.Cs
                                 EmitExtensionAttribute(mtok);
                                 typeHasExtensions = true;
                             }
-                            if (mm.ExtensionMember is { } extensionMember)
+                            if (mm.ExtensionMember is ExtensionMemberInfo extensionMember)
                                 EmitExtensionMarker(mtok, extensionMember.GroupingTypeName);
                             break;
 
@@ -2565,7 +2429,7 @@ namespace Cnidaria.Cs
                     ?? throw new InvalidOperationException("The core library does not define 'System.Runtime.CompilerServices.ExtensionMarkerAttribute'.");
                 foreach (var member in attributeType.GetMembers())
                 {
-                    if (member is MethodSymbol { IsConstructor: true, IsStatic: false } ctor && ctor.Parameters.Length == 1)
+                    if (member is MethodSymbol ctor && ctor.IsConstructor && !ctor.IsStatic && ctor.Parameters.Length == 1)
                         _extensionMarkerConstructor = GetMethodToken(ctor);
                 }
             }
@@ -2579,7 +2443,7 @@ namespace Cnidaria.Cs
         private int _tupleElementNamesConstructor = -1;
         private void EmitTupleElementNames(int parentToken, TypeSymbol type)
         {
-            if (GetTupleElementNames(type) is not { } names)
+            if (GetTupleElementNames(type) is not string?[] names)
                 return;
             if (_tupleElementNamesConstructor < 0)
             {
@@ -2587,7 +2451,7 @@ namespace Cnidaria.Cs
                 var attributeType = FindCoreType("System.Runtime.CompilerServices", "TupleElementNamesAttribute");
                 foreach (var member in attributeType?.GetMembers() ?? ImmutableArray<Symbol>.Empty)
                 {
-                    if (member is MethodSymbol { IsConstructor: true, IsStatic: false } ctor && ctor.Parameters.Length == 1)
+                    if (member is MethodSymbol ctor && ctor.IsConstructor && !ctor.IsStatic && ctor.Parameters.Length == 1)
                         _tupleElementNamesConstructor = GetMethodToken(ctor);
                 }
             }
@@ -2606,56 +2470,30 @@ namespace Cnidaria.Cs
         internal static string?[]? GetTupleElementNames(TypeSymbol type)
         {
             var names = new List<string?>();
-            if (!CollectTupleElementNames(type, names) || !names.Exists(n => n is not null))
-                return null;
-            return names.ToArray();
+            CollectTupleElementNames(type, names);
+            return names.Exists(static n => n is not null) ? names.ToArray() : null;
 
-            static bool CollectTupleElementNames(TypeSymbol type, List<string?> names)
+            static void CollectTupleElementNames(TypeSymbol type, List<string?> names)
             {
                 switch (type)
                 {
                     case ArrayTypeSymbol array:
-                        return CollectTupleElementNames(array.ElementType, names);
+                        CollectTupleElementNames(array.ElementType, names);
+                        break;
                     case ByRefTypeSymbol byRef:
-                        return CollectTupleElementNames(byRef.ElementType, names);
+                        CollectTupleElementNames(byRef.ElementType, names);
+                        break;
                     case PointerTypeSymbol pointer:
-                        return CollectTupleElementNames(pointer.PointedAtType, names);
-                    case TupleTypeSymbol tuple:
-                        if (tuple.Cardinality > 7)
-                            return false;
-                        for (int i = 0; i < tuple.Cardinality; i++)
-                            names.Add(tuple.ElementNames.IsDefaultOrEmpty ? null : tuple.ElementNames[i]);
-                        foreach (var element in tuple.ElementTypes)
-                        {
-                            if (!CollectTupleElementNames(element, names))
-                                return false;
-                        }
-                        return true;
+                        CollectTupleElementNames(pointer.PointedAtType, names);
+                        break;
                     case NamedTypeSymbol named when named.ContainingSymbol is not NamedTypeSymbol:
-                        if (IsValueTupleType(named))
-                        {
-                            if (named.TypeArguments.Length > 7)
-                                return false;
-                            for (int i = 0; i < named.TypeArguments.Length; i++)
-                                names.Add(null);
-                        }
-                        foreach (var argument in named.TypeArguments)
-                        {
-                            if (!CollectTupleElementNames(argument, names))
-                                return false;
-                        }
-                        return true;
-                    default:
-                        return true;
+                        if (named is TupleTypeSymbol tuple)
+                            names.AddRange(tuple.ElementNames);
+                        foreach (TypeSymbol argument in named.TypeArguments)
+                            CollectTupleElementNames(argument, names);
+                        break;
                 }
             }
-        }
-        internal static bool IsValueTupleType(NamedTypeSymbol type)
-        {
-            var definition = type.OriginalDefinition;
-            return definition.Name == "ValueTuple" && definition.Arity > 0 &&
-                   definition.ContainingSymbol is NamespaceSymbol { Name: "System" } system &&
-                   system.ContainingSymbol is NamespaceSymbol { IsGlobalNamespace: true };
         }
         private void EmitGenericParameterAttributes(ImmutableArray<TypeParameterSymbol> parameters, Dictionary<TypeParameterSymbol, int> genericParamRids)
         {
@@ -2825,7 +2663,7 @@ namespace Cnidaria.Cs
                 CustomAttributeBlob.WriteSerString(w, value.Value is TypeSymbol t ? FormatSerializedTypeName(t) : null);
                 return;
             }
-            if (type is NamedTypeSymbol { TypeKind: TypeKind.Enum } enumType && enumType.EnumUnderlyingType is { } underlying)
+            if (type is NamedTypeSymbol enumType && enumType.TypeKind == TypeKind.Enum && enumType.EnumUnderlyingType is TypeSymbol underlying)
                 type = underlying;
 
             object? v = value.Value;
@@ -2850,7 +2688,7 @@ namespace Cnidaria.Cs
         }
         private void WriteFieldOrPropType(MetadataBuffer w, TypeSymbol type)
         {
-            if (type is ArrayTypeSymbol { IsSZArray: true } array)
+            if (type is ArrayTypeSymbol array && array.IsSZArray)
             {
                 w.WriteByte((byte)SigElementType.SZARRAY);
                 WriteFieldOrPropType(w, array.ElementType);
@@ -2861,7 +2699,7 @@ namespace Cnidaria.Cs
                 w.WriteByte(CustomAttributeBlob.TypeTag);
                 return;
             }
-            if (type is NamedTypeSymbol { TypeKind: TypeKind.Enum } enumType)
+            if (type is NamedTypeSymbol enumType && enumType.TypeKind == TypeKind.Enum)
             {
                 w.WriteByte(CustomAttributeBlob.EnumTag);
                 CustomAttributeBlob.WriteSerString(w, FormatSerializedTypeName(enumType));
@@ -2888,9 +2726,9 @@ namespace Cnidaria.Cs
             w.WriteByte((byte)element);
         }
         private static bool IsSystemType(TypeSymbol type)
-            => type is NamedTypeSymbol { Name: "Type", Arity: 0 } named &&
-               named.ContainingSymbol is NamespaceSymbol { Name: "System" } ns &&
-               ns.ContainingSymbol is NamespaceSymbol { IsGlobalNamespace: true };
+            => type is NamedTypeSymbol named && named.Name == "Type" && named.Arity == 0 &&
+               named.ContainingSymbol is NamespaceSymbol ns && ns.Name == "System" &&
+               ns.ContainingSymbol is NamespaceSymbol namespaceSymbol && namespaceSymbol.IsGlobalNamespace;
         private string FormatSerializedTypeName(TypeSymbol type)
         {
             var sb = new StringBuilder();
@@ -2980,6 +2818,7 @@ namespace Cnidaria.Cs
     internal interface ITokenProvider
     {
         int GetTypeToken(TypeSymbol type);
+        int GetTypeDefinitionToken(NamedTypeSymbol definition);
         int GetMethodToken(MethodSymbol method);
         int GetFieldToken(FieldSymbol field);
         int GetPropertyToken(PropertySymbol property);

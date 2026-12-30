@@ -3179,7 +3179,7 @@ namespace Cnidaria.Cs
                     return false;
 
                 if (node.Kind is GenTreeKind.Arg or GenTreeKind.Local or GenTreeKind.Temp)
-                    return node.LocalDescriptor is { IsLocalStorageByRefAlias: true };
+                    return node.LocalDescriptor?.IsLocalStorageByRefAlias == true;
 
                 if ((node.Kind is GenTreeKind.FieldAddr or GenTreeKind.PointerElementAddr) || (node.Kind == GenTreeKind.Unary && node.Operator == GenTreeOperator.PtrToByRef))
                 {
@@ -3236,7 +3236,7 @@ namespace Cnidaria.Cs
             {
                 RuntimeType? boxedType = node.RuntimeType;
 
-                if (boxedType is { IsReferenceType: true })
+                if (boxedType?.IsReferenceType == true)
                     return FuncWithException(node, ValueNumberFunction.Box, operands);
 
                 var args = ArgsFromPairs(operands);

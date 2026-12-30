@@ -229,14 +229,14 @@ internal sealed class ScalarEvolution
 
     public int IntegerBits(QualifiedType type)
     {
-        if (!GimpleTypes.IsIntegerLike(type) || type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+        if (!GimpleTypes.IsIntegerLike(type) || type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
             return 0;
         var bits = _target.SizeOf(type) * 8;
         return bits is 32 or 64 ? bits : 0;
     }
 
     public bool IsLoopInvariant(GimpleName name)
-        => name.Definition is { } definition && !name.IsUndefined &&
+        => name.Definition is GimpleDefinition definition && !name.IsUndefined &&
            (definition.Kind == GimpleDefinitionKind.Entry || definition.Block is not null && !_loop.Blocks.Contains(definition.Block));
 
     public bool IsLoopInvariant(GimpleValue value)
@@ -316,13 +316,13 @@ internal sealed class ScalarEvolution
     private Scev? Compute(GimpleName name)
     {
         var bits = IntegerBits(name.Type);
-        if (bits == 0 || name.IsUndefined || name.Definition is not { } definition)
+        if (bits == 0 || name.IsUndefined || name.Definition is not GimpleDefinition definition)
             return null;
 
         if (IsLoopInvariant(name))
         {
             if (definition.Kind == GimpleDefinitionKind.Statement &&
-                definition.Statement is GimpleAssignStatement { RhsClass: GimpleRhsClass.Single, Operands: [GimpleConstantValue constant] } &&
+                definition.Statement is GimpleAssignStatement gimpleAssign && gimpleAssign.RhsClass == GimpleRhsClass.Single && gimpleAssign.Operands is [GimpleConstantValue constant] &&
                 TryGetInteger(constant.Value, out var number))
                 return Scev.Constant(number, bits);
             return Scev.Invariant(name, bits);
@@ -346,22 +346,22 @@ internal sealed class ScalarEvolution
             case GimpleTreeCode.MinusExpr:
             case GimpleTreeCode.MultExpr:
                 {
-                    if (assign.Operands.Length != 2 || Analyze(assign.Operands[0]) is not { } left || Analyze(assign.Operands[1]) is not { } right)
+                    if (assign.Operands.Length != 2 || Analyze(assign.Operands[0]) is not Scev left || Analyze(assign.Operands[1]) is not Scev right)
                         return null;
                     if (!noSignedWrap)
                         _unsignedStep = true;
                     return assign.Subcode switch
                     {
                         GimpleTreeCode.PlusExpr => Successor(assign, Scev.Add(left, right, noSignedWrap)),
-                        GimpleTreeCode.MinusExpr => Scev.Negate(right, noSignedWrap) is { } negated ? Scev.Add(left, negated, noSignedWrap) : null,
+                        GimpleTreeCode.MinusExpr => Scev.Negate(right, noSignedWrap) is Scev negated ? Scev.Add(left, negated, noSignedWrap) : null,
                         _ => Scev.Multiply(left, right, noSignedWrap),
                     };
                 }
 
             case GimpleTreeCode.LshiftExpr:
                 {
-                    if (assign.Operands.Length != 2 || Analyze(assign.Operands[0]) is not { } left ||
-                        assign.Operands[1] is not GimpleConstantValue { Value: var amount } || !TryGetInteger(amount, out var shift) ||
+                    if (assign.Operands.Length != 2 || Analyze(assign.Operands[0]) is not Scev left ||
+                        assign.Operands[1] is not GimpleConstantValue constant || !TryGetInteger(constant.Value, out var shift) ||
                         shift < 0 || shift >= bits - 1)
                         return null;
                     if (!noSignedWrap)
@@ -370,12 +370,12 @@ internal sealed class ScalarEvolution
                 }
 
             case GimpleTreeCode.NegateExpr:
-                return assign.Operands.Length == 1 && Analyze(assign.Operands[0]) is { } operandValue ? Scev.Negate(operandValue, noSignedWrap) : null;
+                return assign.Operands.Length == 1 && Analyze(assign.Operands[0]) is Scev operandValue ? Scev.Negate(operandValue, noSignedWrap) : null;
 
             case GimpleTreeCode.NopExpr:
             case GimpleTreeCode.ConvertExpr:
                 {
-                    if (assign.Operands.Length != 1 || Analyze(assign.Operands[0]) is not { } operand)
+                    if (assign.Operands.Length != 1 || Analyze(assign.Operands[0]) is not Scev operand)
                         return null;
                     var sourceBits = IntegerBits(assign.Operands[0].Type);
                     if (sourceBits == bits)
@@ -402,7 +402,7 @@ internal sealed class ScalarEvolution
             else if (ReferenceEquals(operand.Predecessor, _latch))
                 next = operand.Value;
         }
-        if (initial is null || next is null || Analyze(initial) is not { IsInvariant: true } start)
+        if (initial is null || next is null || Analyze(initial) is not Scev start || !start.IsInvariant)
             return null;
 
         // Descriptions made against the placeholder are provisional and must not outlive it

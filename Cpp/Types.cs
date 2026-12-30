@@ -39,6 +39,7 @@ public enum TypeKind : byte
     Class,
     Enum,
     MemberPointer,
+    Vector,
 
     // Occurs in the patterns of templates only
     Dependent,
@@ -116,7 +117,7 @@ public abstract class TypeSymbol(string name) : Symbol(name)
     public bool IsArithmeticOrUnscopedEnum => IsArithmetic || IsUnscopedEnum;
     public bool IsIntegerOrUnscopedEnum => IsInteger || IsUnscopedEnum;
     public bool IsReference => TypeKind is TypeKind.LValueReference or TypeKind.RValueReference;
-    public bool IsScalar => TypeKind is TypeKind.Pointer or TypeKind.MemberPointer or TypeKind.Enum || (this is BuiltinTypeSymbol && !IsVoid);
+    public bool IsScalar => TypeKind is TypeKind.Pointer or TypeKind.MemberPointer or TypeKind.Enum or TypeKind.Vector || (this is BuiltinTypeSymbol && !IsVoid);
     public bool IsFunction => TypeKind == TypeKind.Function;
     public bool IsUnboundedArray => this is ArrayTypeSymbol array && array.Length is null;
 
@@ -196,6 +197,19 @@ public sealed class BuiltinTypeSymbol : TypeSymbol
         BuiltinTypeKind.LongDouble => "long double",
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
+}
+
+///<summary>Represents a vector type of RISC-V, whose values only pass between variables and intrinsics</summary>
+public sealed class VectorTypeSymbol : TypeSymbol
+{
+    internal VectorTypeSymbol(C.RVVectorType backendType)
+        : base(backendType.BuiltinName)
+    {
+        BackendType = backendType;
+    }
+
+    public override TypeKind TypeKind => TypeKind.Vector;
+    public C.RVVectorType BackendType { get; }
 }
 
 ///<summary>Represents a pointer to an object or function</summary>
@@ -564,6 +578,7 @@ internal sealed class TypeFacts(C.TargetInfo target)
         ArrayTypeSymbol array => checked(SizeOf(array.ElementType.Type) * (array.Length ?? 0)),
         EnumSymbol enumeration => SizeOf(enumeration.UnderlyingType),
         ClassSymbol @class => @class.Layout?.Size ?? 0,
+        VectorTypeSymbol vector => Target.SizeOf(vector.BackendType),
         _ => 0,
     };
 
@@ -577,6 +592,7 @@ internal sealed class TypeFacts(C.TargetInfo target)
         ArrayTypeSymbol array => AlignOf(array.ElementType.Type),
         EnumSymbol enumeration => AlignOf(enumeration.UnderlyingType),
         ClassSymbol @class => @class.Layout?.Alignment ?? 1,
+        VectorTypeSymbol vector => Target.AlignOf(vector.BackendType),
         _ => 1,
     };
 

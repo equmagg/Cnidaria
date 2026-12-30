@@ -1709,7 +1709,7 @@ namespace Cnidaria.Cs
                 {
                     VisitSlotRoot(delegateData.Target);
 
-                    if (delegateData.InvocationList is { } invocationList)
+                    if (delegateData.InvocationList is int[] invocationList)
                     {
                         for (int i = 0; i < invocationList.Length; i++)
                             TryMarkObject(invocationList[i]);
@@ -2107,7 +2107,7 @@ namespace Cnidaria.Cs
             if (!_delegateDataByObject.TryGetValue(delegateObjAbs, out var data))
                 throw new InvalidOperationException("Object is not backed by VM delegate data.");
 
-            if (data.InvocationList is { } list)
+            if (data.InvocationList is int[] list)
                 return list;
 
             return new[] { delegateObjAbs };
@@ -2118,7 +2118,7 @@ namespace Cnidaria.Cs
             if (!_delegateDataByObject.TryGetValue(delegateObjAbs, out var data))
                 throw new InvalidOperationException("Object is not backed by VM delegate data.");
 
-            if (data.InvocationList is { } list)
+            if (data.InvocationList is int[] list)
             {
                 for (int i = 0; i < list.Length; i++)
                     dst.Add(list[i]);
@@ -6757,7 +6757,7 @@ namespace Cnidaria.Cs
                     return true;
                 }
                 if (p0.Kind == RuntimeTypeKind.Pointer &&
-                    p0.ElementType is { Namespace: "System", Name: "Char" })
+                    p0.ElementType?.Namespace == "System" && p0.ElementType.Name == "Char")
                 {
                     ct.ThrowIfCancellationRequested();
 

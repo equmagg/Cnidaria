@@ -200,7 +200,7 @@ internal static class CAbi
         value = default;
         var flen = RiscVAbiFloatingRegisterSize(target);
         var members = new List<(int Offset, QualifiedType Type)>(2);
-        if (flen == 0 || type.Type is not TagType { Symbol.TagKind: TagKind.Struct } || integer.PassingKind != AbiPassingKind.MultiRegister ||
+        if (flen == 0 || type.Type is not TagType tag || tag.Symbol.TagKind != TagKind.Struct || integer.PassingKind != AbiPassingKind.MultiRegister ||
             !TryFlattenRiscVMembers(target, type, 0, members) || members.Count == 0)
         {
             return false;
@@ -234,7 +234,7 @@ internal static class CAbi
     {
         switch (type.Type)
         {
-            case TagType { Symbol: { TagKind: TagKind.Struct, IsComplete: true } tag }:
+            case TagType tagType when tagType.Symbol is TagSymbol tag && tag.TagKind == TagKind.Struct && tag.IsComplete:
                 foreach (var field in tag.Fields)
                 {
                     if (field.BitWidth is int width)
@@ -252,7 +252,7 @@ internal static class CAbi
                 }
                 return true;
 
-            case ArrayType { Length: long length } array:
+            case ArrayType array when array.Length is long length:
                 var elementSize = Math.Max(1, target.SizeOf(array.ElementType));
                 for (var i = 0L; i < length; i++)
                 {
@@ -589,7 +589,7 @@ internal static class CAbi
             return true;
         }
 
-        if (type.Type is TagType { Symbol.TagKind: not TagKind.Enum } tag && tag.Symbol.IsComplete)
+        if (type.Type is TagType tag && tag.Symbol.TagKind != TagKind.Enum && tag.Symbol.IsComplete)
         {
             foreach (var field in tag.Symbol.Fields)
             {
@@ -1241,7 +1241,7 @@ internal static class CAbi
     }
 
     private static bool IsVoid(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
     private static bool IsPointerLike(QualifiedType type)
         => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;
@@ -1253,7 +1253,7 @@ internal static class CAbi
         => IsFloat32(type) || IsFloat64(type);
 
     private static bool IsFloat32(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Float;
 
     private static bool IsFloat64(QualifiedType type)
         => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;

@@ -55,13 +55,90 @@ namespace Cnidaria.Cs
             BindingContext context,
             DiagnosticBag diagnostics)
         {
-            diagnostics.Add(new Diagnostic(
-                "CN_FOREACH_VAR001",
-                DiagnosticSeverity.Error,
-                "foreach deconstruction is not supported.",
-                new Location(context.SemanticModel.SyntaxTree, node.Span)));
+            if (!DeclaresOnlyVariables(node.Variable))
+            {
+                diagnostics.Add(new Diagnostic(
+                    "CS8186",
+                    DiagnosticSeverity.Error,
+                    "A foreach loop must declare its iteration variables.",
+                    new Location(context.SemanticModel.SyntaxTree, node.Variable.Span)));
+                return new BoundBadStatement(node);
+            }
+            if (node.AwaitKeyword.Span.Length != 0)
+                return BindAwaitForEach(node, node.Expression, context, diagnostics);
 
-            return new BoundBadStatement(node);
+            var collection = BindExpression(node.Expression, context, diagnostics);
+            if (collection.HasErrors || !TryResolveForEach(node.Expression, collection, context, diagnostics, out var foreachInfo))
+                return new BoundBadStatement(node);
+
+            TypeSymbol elementType = foreachInfo.ElementType is ByRefTypeSymbol byRefElement ? byRefElement.ElementType : foreachInfo.ElementType;
+            LocalSymbol element = NewTemp("$foreachElement", elementType);
+            LabelSymbol breakLabel = _flow.NewGeneratedLabel("break");
+            LabelSymbol continueLabel = _flow.NewGeneratedLabel("continue");
+            BoundStatement body = BindDeconstructedIteration(node, element, breakLabel, continueLabel, context, diagnostics);
+            return new BoundForEachStatement(
+                syntax: node,
+                enumeratorKind: foreachInfo.Kind,
+                iterationVariable: element,
+                collection: collection,
+                collectionType: foreachInfo.CollectionType,
+                enumeratorType: foreachInfo.EnumeratorType,
+                elementType: elementType,
+                collectionConversion: foreachInfo.CollectionConversion,
+                getEnumeratorMethodOpt: foreachInfo.GetEnumeratorMethodOpt,
+                getEnumeratorIsExtensionMethod: foreachInfo.GetEnumeratorIsExtensionMethod,
+                currentPropertyOpt: foreachInfo.CurrentPropertyOpt,
+                moveNextMethodOpt: foreachInfo.MoveNextMethodOpt,
+                iterationConversion: new Conversion(ConversionKind.Identity),
+                body: body,
+                breakLabel: breakLabel,
+                continueLabel: continueLabel);
+        }
+
+        private static bool DeclaresOnlyVariables(ExpressionSyntax target)
+        {
+            switch (target)
+            {
+                case TupleExpressionSyntax tuple:
+                    foreach (ArgumentSyntax argument in tuple.Arguments)
+                        if (!DeclaresOnlyVariables(argument.Expression))
+                            return false;
+                    return true;
+                case IdentifierNameSyntax name:
+                    return name.Identifier.ValueText == "_";
+                default:
+                    return target is DeclarationExpressionSyntax;
+            }
+        }
+
+        // { deconstruct element into new variables; statement }
+        private BoundStatement BindDeconstructedIteration(
+            ForEachVariableStatementSyntax node,
+            LocalSymbol element,
+            LabelSymbol breakLabel,
+            LabelSymbol continueLabel,
+            BindingContext context,
+            DiagnosticBag diagnostics)
+        {
+            var scope = new LocalScopeBinder(parent: this, flags: Flags, containing: _containing) { _declaresIterationVariables = true };
+            var locals = ImmutableArray.CreateBuilder<LocalSymbol>();
+            var sideEffects = ImmutableArray.CreateBuilder<BoundStatement>();
+            var source = new BoundLocalExpression(node.Variable, element);
+            scope.BindDeconstructionTarget(node.Variable, source, element.Type, context, diagnostics, locals, sideEffects);
+            var deconstruction = new BoundSequenceExpression(node.Variable, locals.ToImmutable(), sideEffects.ToImmutable(), source);
+
+            var bodyScope = new LocalScopeBinder(parent: scope, flags: Flags, containing: _containing);
+            _flow.PushLoop(breakLabel, continueLabel);
+            BoundStatement body;
+            try
+            {
+                body = bodyScope.BindStatement(node.Statement, context, diagnostics);
+            }
+            finally
+            {
+                _flow.PopLoop();
+            }
+            return new BoundBlockStatement(node, ImmutableArray.Create(new BoundExpressionStatement(node.Variable, deconstruction), body));
         }
         private BoundStatement BindForEach(
             ForEachStatementSyntax node,
@@ -69,13 +146,13 @@ namespace Cnidaria.Cs
             DiagnosticBag diagnostics)
         {
             if (node.AwaitKeyword.Span.Length != 0)
-                return BindAwaitForEach(node, context, diagnostics);
+                return BindAwaitForEach(node, node.Expression, context, diagnostics);
 
             var collection = BindExpression(node.Expression, context, diagnostics);
             if (collection.HasErrors)
                 return new BoundBadStatement(node);
 
-            if (!TryResolveForEach(node, collection, context, diagnostics, out var foreachInfo))
+            if (!TryResolveForEach(node.Expression, collection, context, diagnostics, out var foreachInfo))
                 return new BoundBadStatement(node);
 
             var scope = new LocalScopeBinder(parent: this, flags: Flags, containing: _containing);
@@ -114,7 +191,7 @@ namespace Cnidaria.Cs
             TypeSymbol iterationType;
             Conversion iterationConversion;
 
-            if (IsVar(node.Type))
+            if (IsVar(iterationTypeSyntax))
             {
                 if (elementType is NullTypeSymbol || elementType.SpecialType == SpecialType.System_Void)
                 {
@@ -149,6 +226,9 @@ namespace Cnidaria.Cs
                         new Location(context.SemanticModel.SyntaxTree, node.Type.Span)));
                 }
             }
+
+            if (refTypeSyntax is not null)
+                CheckRefIteration(refTypeSyntax, foreachInfo, collection, elementType, iterationType, context, diagnostics);
 
             if (isScoped && !isRefIteration && !iterationType.IsRefLikeType && iterationType is not ErrorTypeSymbol)
             {
@@ -204,9 +284,45 @@ namespace Cnidaria.Cs
                 breakLabel: breakLabel,
                 continueLabel: continueLabel);
         }
+        private static void CheckRefIteration(
+            RefTypeSyntax refType,
+            ForEachResolution foreachInfo,
+            BoundExpression collection,
+            TypeSymbol elementType,
+            TypeSymbol iterationType,
+            BindingContext context,
+            DiagnosticBag diagnostics)
+        {
+            MethodSymbol? currentGetter = foreachInfo.CurrentPropertyOpt?.GetMethod;
+            bool hasElementReference = foreachInfo.Kind switch
+            {
+                BoundForEachEnumeratorKind.Span => true,
+                BoundForEachEnumeratorKind.InlineArray => collection.IsLValue,
+                BoundForEachEnumeratorKind.Array or BoundForEachEnumeratorKind.String => false,
+                _ => currentGetter?.ReturnType is ByRefTypeSymbol,
+            };
+            bool isReadOnly = foreachInfo.Kind switch
+            {
+                BoundForEachEnumeratorKind.Span => foreachInfo.CollectionType is NamedTypeSymbol { OriginalDefinition.Name: "ReadOnlySpan" },
+                BoundForEachEnumeratorKind.InlineArray => IsReadOnlyTarget(collection),
+                _ => currentGetter?.ReturnsByRefReadonly == true,
+            };
+
+            (string Id, string Message)? error = null;
+            if (!hasElementReference)
+                error = ("CS1510", "A ref iteration variable needs a collection that returns its elements by reference.");
+            else if (isReadOnly && refType.ReadOnlyKeyword.Span.Length == 0)
+                error = ("CS8331", "The elements are read-only; use 'ref readonly' for the iteration variable.");
+            else if (iterationType is not ErrorTypeSymbol && !AreSameType(elementType, iterationType))
+                error = ("CS8173", $"The iteration variable must be of type '{elementType.Name}' because it is assigned by reference.");
+
+            if (error is (string id, string message))
+                diagnostics.Add(new Diagnostic(id, DiagnosticSeverity.Error, message, new Location(context.SemanticModel.SyntaxTree, refType.Span)));
+        }
+
         // Resolution order follows built-in collections, instance pattern, interfaces, then extensions
         private bool TryResolveForEach(
-            ForEachStatementSyntax node,
+            ExpressionSyntax collectionSyntax,
             BoundExpression collection,
             BindingContext context,
             DiagnosticBag diagnostics,
@@ -221,16 +337,16 @@ namespace Cnidaria.Cs
             if (TryResolveInlineArrayForEach(collection, out result))
                 return true;
 
-            var patternStatus = TryResolvePatternForEach(node, collection, context, diagnostics, out result);
+            var patternStatus = TryResolvePatternForEach(collectionSyntax, collection, context, diagnostics, out result);
             if (patternStatus == ForEachResolutionStatus.Success)
                 return true;
             if (patternStatus == ForEachResolutionStatus.Error)
                 return false;
 
-            if (TryResolveEnumerableInterfaceForEach(node, collection, context, diagnostics, out result))
+            if (TryResolveEnumerableInterfaceForEach(collectionSyntax, collection, context, diagnostics, out result))
                 return true;
 
-            var extensionStatus = TryResolveExtensionForEach(node, collection, context, diagnostics, out result);
+            var extensionStatus = TryResolveExtensionForEach(collectionSyntax, collection, context, diagnostics, out result);
             if (extensionStatus == ForEachResolutionStatus.Success)
                 return true;
             if (extensionStatus == ForEachResolutionStatus.Error)
@@ -240,7 +356,7 @@ namespace Cnidaria.Cs
                 "CN_FOREACH001",
                 DiagnosticSeverity.Error,
                 $"foreach statement cannot operate on variables of type '{collection.Type.Name}' because no suitable public 'GetEnumerator' was found.",
-                new Location(context.SemanticModel.SyntaxTree, node.Expression.Span)));
+                new Location(context.SemanticModel.SyntaxTree, collectionSyntax.Span)));
 
             result = default;
             return false;
@@ -348,7 +464,7 @@ namespace Cnidaria.Cs
         }
 
         private ForEachResolutionStatus TryResolvePatternForEach(
-            ForEachStatementSyntax node,
+            ExpressionSyntax collectionSyntax,
             BoundExpression collection,
             BindingContext context,
             DiagnosticBag diagnostics,
@@ -366,7 +482,7 @@ namespace Cnidaria.Cs
 
             var getEnumerator = candidates[0];
             if (!TryValidateEnumeratorShape(
-                diagnosticNode: node.Expression,
+                diagnosticNode: collectionSyntax,
                 enumeratorTypeSymbol: getEnumerator.ReturnType,
                 context: context,
                 diagnostics: diagnostics,
@@ -392,7 +508,7 @@ namespace Cnidaria.Cs
         }
 
         private bool TryResolveEnumerableInterfaceForEach(
-            ForEachStatementSyntax node,
+            ExpressionSyntax collectionSyntax,
             BoundExpression collection,
             BindingContext context,
             DiagnosticBag diagnostics,
@@ -416,7 +532,7 @@ namespace Cnidaria.Cs
                         "CN_FOREACH_ENUM001",
                         DiagnosticSeverity.Error,
                         $"foreach statement is ambiguous for type '{collection.Type.Name}' because it converts to multiple 'IEnumerable<T>' interfaces.",
-                        new Location(context.SemanticModel.SyntaxTree, node.Expression.Span)));
+                        new Location(context.SemanticModel.SyntaxTree, collectionSyntax.Span)));
 
                     return false;
                 }
@@ -433,7 +549,7 @@ namespace Cnidaria.Cs
                             ImmutableArray.Create(elementType));
 
                         if (!TryValidateEnumeratorShape(
-                            diagnosticNode: node.Expression,
+                            diagnosticNode: collectionSyntax,
                             enumeratorTypeSymbol: enumeratorType,
                             context: context,
                             diagnostics: diagnostics,
@@ -468,7 +584,7 @@ namespace Cnidaria.Cs
                 if (conv.Exists && conv.IsImplicit)
                 {
                     if (!TryValidateEnumeratorShape(
-                        diagnosticNode: node.Expression,
+                        diagnosticNode: collectionSyntax,
                         enumeratorTypeSymbol: nongenericIEnumerator,
                         context: context,
                         diagnostics: diagnostics,
@@ -500,7 +616,7 @@ namespace Cnidaria.Cs
         }
 
         private ForEachResolutionStatus TryResolveExtensionForEach(
-            ForEachStatementSyntax node,
+            ExpressionSyntax collectionSyntax,
             BoundExpression collection,
             BindingContext context,
             DiagnosticBag diagnostics,
@@ -518,14 +634,14 @@ namespace Cnidaria.Cs
                     "CN_FOREACH_EXT001",
                     DiagnosticSeverity.Error,
                     "Ambiguous extension GetEnumerator() for foreach.",
-                    new Location(context.SemanticModel.SyntaxTree, node.Expression.Span)));
+                    new Location(context.SemanticModel.SyntaxTree, collectionSyntax.Span)));
 
                 return ForEachResolutionStatus.Error;
             }
 
             var getEnumerator = candidates[0];
             if (!TryValidateEnumeratorShape(
-                diagnosticNode: node.Expression,
+                diagnosticNode: collectionSyntax,
                 enumeratorTypeSymbol: getEnumerator.ReturnType,
                 context: context,
                 diagnostics: diagnostics,

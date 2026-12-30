@@ -131,7 +131,8 @@ namespace Cnidaria.Cs
             for (int i = start + 1; i <= end; i++)
             {
                 var node = nodes[i];
-                if (IsMatchingEntryPhiCopy(edge, node) || IsBlockEntrySplitMove(node))
+                // Split moves without an edge belong to a position in the block, whose end state already includes them
+                if (IsMatchingEntryPhiCopy(edge, node))
                     ApplyNodeEffectsToLocationState(method, node, state);
             }
         }

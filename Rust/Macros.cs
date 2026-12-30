@@ -137,7 +137,7 @@ internal sealed class MacroExpander(RustEdition edition)
             if (items[i] is TokenTreeSyntax group) { result.Add(new MacroGroup(Own(group.OpenToken, text), Compile(group, text, matcher), Own(group.CloseToken, text))); continue; }
             var token = (SyntaxToken)items[i];
             if (token.Kind != SyntaxKind.DollarToken || i + 1 == items.Count) { result.Add(new MacroToken(token)); continue; }
-            if (items[i + 1] is TokenTreeSyntax { OpenToken.Kind: SyntaxKind.OpenParenToken } repeated)
+            if (items[i + 1] is TokenTreeSyntax repeated && repeated.OpenToken.Kind == SyntaxKind.OpenParenToken)
             {
                 ImmutableArray<MacroElement> inner = Compile(repeated, text, matcher);
                 i += 2;
@@ -159,7 +159,7 @@ internal sealed class MacroExpander(RustEdition edition)
                     i++;
                     continue;
                 }
-                if (i + 3 < items.Count && items[i + 2] is SyntaxToken { Kind: SyntaxKind.ColonToken } && items[i + 3] is SyntaxToken specifier && IsName(specifier))
+                if (i + 3 < items.Count && items[i + 2] is SyntaxToken syntaxToken && syntaxToken.Kind == SyntaxKind.ColonToken && items[i + 3] is SyntaxToken specifier && IsName(specifier))
                 {
                     result.Add(new MacroVariable(token, name, Fragment(Binder.Name(specifier))));
                     i += 3;
@@ -478,7 +478,7 @@ internal sealed class MacroExpander(RustEdition edition)
             case BuiltinMacro.CompileError:
             {
                 var arguments = Arguments(input);
-                if (arguments.Count != 1 || arguments[0].Value is not [SyntaxToken { Value: string message }]) throw new MacroException("compile_error! takes a string literal.");
+                if (arguments.Count != 1 || arguments[0].Value is not [SyntaxToken syntaxToken] || syntaxToken.Value is not string message) throw new MacroException("compile_error! takes a string literal.");
                 throw new MacroException(message);
             }
             case BuiltinMacro.Asm: throw new MacroException("asm! can only be used as an expression or a statement.");

@@ -2555,6 +2555,7 @@ namespace Cnidaria.Cs
                 if (unwindingStaticConstructorTypeLayoutIndex >= 0)
                     FailTypeInitializer(TypeLayout(unwindingStaticConstructorTypeLayoutIndex).RuntimeTypeId);
 
+                RestoreSavedRegistersForCurrentFrame();
                 int registerSnapshotIndex = TopRegisterSnapshotIndex();
                 int retPc = TopReturnPc();
                 long callerSp = TopCallerSp();
@@ -3737,11 +3738,6 @@ namespace Cnidaria.Cs
                     SetReturnI4(result ? 1 : 0);
                     return true;
                 }
-                if (!rm.HasThis && rm.Name == "IsKnownConstant" && rm.ParameterTypes.Length == 1)
-                {
-                    SetReturnI4(0);
-                    return true;
-                }
                 if (!rm.HasThis && rm.Name == "GetHashCode" && rm.ParameterTypes.Length == 1)
                 {
                     long obj = ReadAbiScalarArgument(rm, 0);
@@ -3950,7 +3946,7 @@ namespace Cnidaria.Cs
                 return true;
             }
 
-            if (p.Kind == RuntimeTypeKind.Pointer && p.ElementType is { Namespace: "System", Name: "Char" })
+            if (p.Kind == RuntimeTypeKind.Pointer && p.ElementType?.Namespace == "System" && p.ElementType.Name == "Char")
             {
                 int abs = checked((int)ReadAbiScalarArgument(rm, 0));
                 if (abs != 0)
@@ -5228,7 +5224,7 @@ namespace Cnidaria.Cs
                 RuntimeType? definition = type.GenericTypeDefinition;
                 cached = null;
                 if (type.IsValueType && type.GenericTypeArguments.Length == 1 &&
-                    definition is { Namespace: "System" } && definition.Name.StartsWith("Nullable", StringComparison.Ordinal))
+                    definition?.Namespace == "System" && definition.Name.StartsWith("Nullable", StringComparison.Ordinal))
                 {
                     int hasValueOffset = -1, valueOffset = -1;
                     foreach (RuntimeField field in type.InstanceFields)
@@ -6241,7 +6237,7 @@ namespace Cnidaria.Cs
             if (kind == GcRootKind.RegisterRef)
             {
                 long value = ReadFrameGpr(frameOffset, root.Register);
-                if (value != 0) MarkRootValue(root, value);
+                if (value != 0) TryMarkObject(checked((int)value));
                 return;
             }
 
@@ -6260,7 +6256,7 @@ namespace Cnidaria.Cs
                     return;
 
                 if (kind == GcRootKind.FrameRef)
-                    MarkRootValue(root, value);
+                    TryMarkObject(checked((int)value));
                 else
                     TryMarkObjectFromInteriorPointer(checked((int)value));
             }
@@ -6272,7 +6268,7 @@ namespace Cnidaria.Cs
             if (kind == GcRootKind.RegisterRef)
             {
                 long value = ReadFrameGpr(frameOffset, root.Register);
-                if (value != 0) WriteFrameGpr(frameOffset, root.Register, TranslateRootValue(root, value));
+                if (value != 0) WriteFrameGpr(frameOffset, root.Register, TranslateObjectRef(checked((int)value)));
                 return;
             }
 
@@ -6292,79 +6288,12 @@ namespace Cnidaria.Cs
                     return;
 
                 long translated = kind == GcRootKind.FrameRef
-                    ? TranslateRootValue(root, value)
+                    ? TranslateObjectRef(checked((int)value))
                     : TranslateInteriorPointer(checked((int)value));
                 WriteNative(cell, translated);
             }
         }
 
-        private void MarkRootValue(GcRootRecord root, long value)
-        {
-            if (RootCellIsInteriorPointer(root))
-                TryMarkObjectFromInteriorPointer(checked((int)value));
-            else
-                TryMarkObject(checked((int)value));
-        }
-
-        private long TranslateRootValue(GcRootRecord root, long value)
-        {
-            return RootCellIsInteriorPointer(root)
-                ? TranslateInteriorPointer(checked((int)value))
-                : TranslateObjectRef(checked((int)value));
-        }
-
-        private bool RootCellIsInteriorPointer(GcRootRecord root)
-        {
-            if (TryResolveGcCellType(root, out RuntimeType cellType))
-                return cellType.Kind == RuntimeTypeKind.ByRef;
-            return false;
-        }
-
-        private bool TryResolveGcCellType(GcRootRecord root, out RuntimeType cellType)
-        {
-            cellType = null!;
-            if (root.RuntimeTypeId < 0)
-                return false;
-
-            RuntimeType type = _rts.GetTypeById(root.RuntimeTypeId);
-            return TryResolveGcCellTypeAtOffset(type, root.CellOffset, out cellType, depth: 0);
-        }
-
-        private bool TryResolveGcCellTypeAtOffset(RuntimeType type, int offset, out RuntimeType cellType, int depth)
-        {
-            cellType = null!;
-            if (depth > 64 || offset < 0)
-                return false;
-
-            if (type.IsReferenceType || type.Kind == RuntimeTypeKind.TypeParam || type.Kind == RuntimeTypeKind.ByRef)
-            {
-                if (offset == 0)
-                {
-                    cellType = type;
-                    return true;
-                }
-                return false;
-            }
-
-            if (type.Kind == RuntimeTypeKind.Pointer || !type.ContainsGcPointers)
-                return false;
-
-            for (int i = 0; i < type.InstanceFields.Length; i++)
-            {
-                RuntimeField f = type.InstanceFields[i];
-                if (f.IsStatic)
-                    continue;
-
-                int fieldSize = StorageSizeOf(f.FieldType);
-                int rel = offset - f.Offset;
-                if ((uint)rel >= (uint)(fieldSize * InlineArrayRepeat(type, f)))
-                    continue;
-
-                return TryResolveGcCellTypeAtOffset(f.FieldType, rel % fieldSize, out cellType, depth + 1);
-            }
-
-            return false;
-        }
         private void MarkPendingContinuationRoots()
         {
             for (int i = 0; i < _activeHandlers.Count; i++)
@@ -6683,8 +6612,6 @@ namespace Cnidaria.Cs
         {
             if (targetAbs == 0)
                 return false;
-            if (TryGetBlockFromObjectRef(targetAbs, out _))
-                return TryMarkObject(targetAbs);
             if (!TryGetObjectBlockContaining(targetAbs, out int block))
                 return false;
             return TryMarkObject(block + BlockHeaderSize);
@@ -6728,12 +6655,6 @@ namespace Cnidaria.Cs
         }
         private bool TryTranslateObjectInteriorPointer(int oldPtr, out int translated)
         {
-            if (TryGetBlockFromObjectRef(oldPtr, out _))
-            {
-                translated = TranslateObjectRef(oldPtr);
-                return true;
-            }
-
             if (TryGetObjectBlockContaining(oldPtr, out int block))
             {
                 int oldObj = block + BlockHeaderSize;

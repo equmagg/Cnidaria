@@ -302,6 +302,9 @@ public sealed class FunctionSymbol : TypedSymbol
     /// <summary>Tells that only a friend declaration introduced the function, so that lookup by argument types alone finds it</summary>
     internal bool IsHiddenFriend { get; set; }
 
+    /// <summary>Tells that calls become instructions, so that vectors stay in registers</summary>
+    internal bool IsVectorIntrinsic { get; set; }
+
     /// <summary>Tells that the function needs a definition the binder has to write</summary>
     internal bool IsQueued { get; set; }
 

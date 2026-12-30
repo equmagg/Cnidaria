@@ -193,7 +193,7 @@ internal sealed partial class Binder
         BoundExpression value = token.Kind switch
         {
             SyntaxKind.IntegerLiteralToken => token.Value is ulong number ? MakeInteger(syntax, TypeCatalog.Builtin(BuiltinTypeKind.UnsignedLongLong), number) : new BoundErrorExpression(syntax),
-            SyntaxKind.FloatingLiteralToken => token.Value is string digits && C.SyntaxFacts.TryParseFloatingLiteral(digits) is double number
+            SyntaxKind.FloatingLiteralToken => token.Value is string digits && C.SyntaxFacts.TryParseFloatingLiteral(digits, isFloat: false) is double number
                 ? new BoundLiteral(syntax, TypeCatalog.Builtin(BuiltinTypeKind.LongDouble), ConstantValue.FromFloating(number))
                 : new BoundErrorExpression(syntax),
             _ => MakeInteger(syntax, TypeCatalog.Builtin(token.Kind switch
@@ -252,7 +252,7 @@ internal sealed partial class Binder
 
     private BoundExpression BindFloatingLiteral(SyntaxNode syntax, SyntaxToken token)
     {
-        if (token.Value is not string digits || C.SyntaxFacts.TryParseFloatingLiteral(digits) is not double value)
+        if (token.Value is not string digits || C.SyntaxFacts.TryParseFloatingLiteral(digits, isFloat: token.Suffix is "f" or "F") is not double value)
             return new BoundErrorExpression(syntax);
 
         BuiltinTypeKind kind;

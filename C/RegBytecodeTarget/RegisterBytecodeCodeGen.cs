@@ -751,7 +751,7 @@ public sealed class RegisterBytecodeCodeGenerator
         => (global.Type.Qualifiers & TypeQualifiers.Const) != 0;
 
     private static bool IsStringLiteralSymbol(Symbol? symbol)
-        => symbol is TypedSymbol { DeclaringSyntax: LiteralExpressionSyntax literal } &&
+        => symbol is TypedSymbol typed && typed.DeclaringSyntax is LiteralExpressionSyntax literal &&
            literal.LiteralToken.Kind is SyntaxKind.StringLiteralToken or
                SyntaxKind.Utf8StringLiteralToken or
                SyntaxKind.WideStringLiteralToken or
@@ -759,7 +759,7 @@ public sealed class RegisterBytecodeCodeGenerator
                SyntaxKind.Utf32StringLiteralToken;
 
     private int GetGlobalStorageSize(QualifiedType type)
-        => type.Type is ArrayType { Length: null } incompleteArray
+        => type.Type is ArrayType incompleteArray && incompleteArray.Length is null
             ? Math.Max(1, _target.SizeOf(incompleteArray.ElementType))
             : Math.Max(1, _target.SizeOf(type));
 
@@ -2786,7 +2786,7 @@ public sealed class RegisterBytecodeCodeGenerator
                 return false;
 
             if (copy.Source.Kind == LirOperandKind.Register &&
-                copy.Source.Register is { RegisterClass: LirRegisterClass.Void or LirRegisterClass.Memory })
+                copy.Source.Register?.RegisterClass is LirRegisterClass.Void or LirRegisterClass.Memory)
             {
                 return false;
             }
@@ -3003,7 +3003,7 @@ public sealed class RegisterBytecodeCodeGenerator
         }
         private MachineRegister MaterializeVirtualRegisterStorageAddress(LirVirtualRegister register, MachineRegister destination)
         {
-            if (register.HomeSlot is { } home)
+            if (register.HomeSlot is LirStackSlot home)
             {
                 EmitI64Imm(Op.I64AddImm, destination, Sp, _allocation.Frame.StackSlotOffsets[home]);
                 return destination;
@@ -3357,7 +3357,7 @@ public sealed class RegisterBytecodeCodeGenerator
         {
             text = string.Empty;
 
-            if (symbol is TypedSymbol { DeclaringSyntax: LiteralExpressionSyntax literal } &&
+            if (symbol is TypedSymbol typed && typed.DeclaringSyntax is LiteralExpressionSyntax literal &&
                 literal.LiteralToken.Value is string literalText)
             {
                 text = literalText;
@@ -3524,7 +3524,7 @@ public sealed class RegisterBytecodeCodeGenerator
 
                 // A narrow value is held extended by its own signedness, so a change of sign extends it again
                 if (dstSize < 4 && IsUnsignedInteger(dstType) != IsUnsignedInteger(srcType) &&
-                    dstType.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+                    (dstType.Type is not BuiltinType builtin || builtin.BuiltinKind != BuiltinTypeKind.Bool))
                 {
                     EmitRaw(dstSize == 2
                         ? IsUnsignedInteger(dstType) ? Op.TruncI32ToI16 : Op.SignExtendI16ToI32
@@ -3837,11 +3837,11 @@ public sealed class RegisterBytecodeCodeGenerator
         private bool StoresLowBytes(QualifiedType source, QualifiedType stored)
             => (IsIntegerLike(source) || IsPointerLike(source)) &&
                (IsIntegerLike(stored) || IsPointerLike(stored)) &&
-               stored.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } &&
+               (stored.Type is not BuiltinType builtin || builtin.BuiltinKind != BuiltinTypeKind.Bool) &&
                SizeOf(stored) <= SizeOf(source);
 
         private static bool IsVoid(QualifiedType type)
-            => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+            => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
         private static bool IsPointerLike(QualifiedType type)
             => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;
@@ -3853,10 +3853,10 @@ public sealed class RegisterBytecodeCodeGenerator
             => (type.Type.Kind is TypeKind.Builtin or TypeKind.Enum) && !IsFloatType(type) && !IsVoid(type);
 
         private static bool IsFloatType(QualifiedType type)
-            => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float or BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble };
+            => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Float or BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;
 
         private static bool IsFloat32(QualifiedType type)
-            => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float };
+            => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Float;
 
         private static bool IsFloat64(QualifiedType type)
             => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;

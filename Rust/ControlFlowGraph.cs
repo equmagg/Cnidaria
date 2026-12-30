@@ -258,14 +258,14 @@ internal sealed class FlowGraphBuilder
 
     private static bool IsPlace(BoundExpression expression) => expression switch
     {
-        BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } } => false,
+        BoundVariableExpression variable when variable.Variable is GlobalSymbol globalSymbol && globalSymbol.Kind == SymbolKind.Constant => false,
         BoundVariableExpression or BoundFieldExpression or BoundIndexExpression => true,
-        BoundUnaryExpression { Operator: SyntaxKind.StarToken } => true,
+        BoundUnaryExpression unary when unary.Operator == SyntaxKind.StarToken => true,
         _ => false
     };
     private static bool IsConstant(BoundExpression expression)
         => expression is BoundLiteralExpression or BoundFunctionReference or BoundConstantReference or BoundGenericConstantExpression || expression is BoundVariableExpression variable && variable.Variable.Kind == SymbolKind.Constant;
-    private static bool IsUniqueReference(TypeSymbol type) => type.Resolve() is IndirectTypeSymbol { Kind: TypeKind.Reference, IsMutable: true };
+    private static bool IsUniqueReference(TypeSymbol type) => type.Resolve() is IndirectTypeSymbol indirect && indirect.Kind == TypeKind.Reference && indirect.IsMutable;
 
     private FlowOperand AsOperand(BoundExpression expression, Scope? extend = null)
     {
@@ -279,11 +279,11 @@ internal sealed class FlowGraphBuilder
     {
         switch (expression)
         {
-            case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Static } global }: return new FlowPlace(Static(global));
+            case BoundVariableExpression variable when variable.Variable is GlobalSymbol global && global.Kind == SymbolKind.Static: return new FlowPlace(Static(global));
             case BoundVariableExpression variable when variable.Variable is not GlobalSymbol:
                 var place = new FlowPlace(_variables[variable.Variable]);
                 return _borrowedCaptures.Contains(variable.Variable) ? place.Deref() : place;
-            case BoundUnaryExpression { Operator: SyntaxKind.StarToken } dereference: return AsPlace(dereference.Operand, extend).Deref();
+            case BoundUnaryExpression dereference when dereference.Operator == SyntaxKind.StarToken: return AsPlace(dereference.Operand, extend).Deref();
             case BoundFieldExpression field: return AsPlace(field.Receiver, extend).Project(ProjectionKind.Field, field.TupleIndex);
             case BoundIndexExpression index:
             {
@@ -311,9 +311,9 @@ internal sealed class FlowGraphBuilder
             case BoundControlFlowExpression control: Control(control); return;
             case BoundAssignmentExpression assignment: Assignment(assignment); return;
             case BoundAsmExpression asm: InlineAsm(asm); return;
-            case BoundBinaryExpression { Operator: SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken } logical: ShortCircuit(destination, logical); return;
+            case BoundBinaryExpression logical when logical.Operator is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken: ShortCircuit(destination, logical); return;
             case BoundPatternTestExpression test: PatternTest(destination, test); return;
-            case BoundConversionExpression { Conversion: ConversionKind.Never } never: Discard(never.Operand); return;
+            case BoundConversionExpression never when never.Conversion == ConversionKind.Never: Discard(never.Operand); return;
             case BoundCallExpression call:
                 Assign(destination, Call(call), call.Syntax);
                 if (call.Type.Kind == TypeKind.Never) Terminate(new FlowTerminator(TerminatorKind.Unreachable, call.Syntax));
@@ -336,10 +336,10 @@ internal sealed class FlowGraphBuilder
             case BoundConstructionExpression construction: return Construct(construction, extend);
             case BoundClosureExpression closure:
                 return new FlowRvalue { Kind = RvalueKind.Aggregate, Type = closure.Type, Operands = closure.Captures.Select(c => AsOperand(c, extend)).ToImmutableArray() };
-            case BoundUnaryExpression { Operator: SyntaxKind.AmpersandToken or SyntaxKind.AmpersandAmpersandToken } borrow: return Borrow(borrow, extend);
-            case BoundUnaryExpression { Operator: not SyntaxKind.StarToken } unary:
+            case BoundUnaryExpression borrow when borrow.Operator is SyntaxKind.AmpersandToken or SyntaxKind.AmpersandAmpersandToken: return Borrow(borrow, extend);
+            case BoundUnaryExpression unary when unary.Operator != SyntaxKind.StarToken:
                 return new FlowRvalue { Kind = RvalueKind.Unary, Type = unary.Type, Operands = [AsOperand(unary.Operand)] };
-            case BoundBinaryExpression { Operator: not (SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken) } binary:
+            case BoundBinaryExpression binary when binary.Operator is not (SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken):
                 return new FlowRvalue { Kind = RvalueKind.Binary, Type = binary.Type, Operands = [AsOperand(binary.Left), AsOperand(binary.Right)] };
             case BoundConversionExpression conversion: return Convert(conversion, extend);
             case BoundCallExpression call: return Call(call);
@@ -494,7 +494,7 @@ internal sealed class FlowGraphBuilder
         {
             switch (statement)
             {
-                case BoundExpressionStatement { Expression: BoundExpression expression }:
+                case BoundExpressionStatement boundExpression when boundExpression.Expression is BoundExpression expression:
                 {
                     Scope temporaries = Push();
                     Discard(expression);
@@ -526,10 +526,10 @@ internal sealed class FlowGraphBuilder
         BoundPattern pattern = let.Pattern;
         if (let.Initializer is null)
             foreach (VariableSymbol variable in pattern.Descendants().Prepend(pattern).OfType<BoundPattern>().Select(p => p.Variable).OfType<VariableSymbol>()) Declare(variable, _block);
-        else if (pattern is { PatternKind: BoundPatternKind.Binding, BindingMode: BindingMode.Value, Subpatterns.IsEmpty: true, Variable: VariableSymbol variable } && let.Else is null)
+        else if (pattern.PatternKind == BoundPatternKind.Binding && pattern.BindingMode == BindingMode.Value && pattern.Subpatterns.IsEmpty && pattern.Variable is VariableSymbol variable && let.Else is null)
         {
             int local = Declare(variable, _block);
-            bool annotated = let.Syntax is LetStatementSyntax { Type: not null };
+            bool annotated = let.Syntax is LetStatementSyntax letStatement && letStatement.Type is not null;
             _graph.Locals[local].IsAnnotated = annotated;
             if (annotated && IsUniqueReference(variable.Type) && IsPlace(let.Initializer) && IsUniqueReference(let.Initializer.Type))
                 Assign(new FlowPlace(local), Ref(AsPlace(let.Initializer).Deref(), variable.Type, true), let.Initializer.Syntax);
@@ -582,7 +582,7 @@ internal sealed class FlowGraphBuilder
                 Goto(then, test.Syntax);
                 return;
             }
-            case BoundBinaryExpression { Operator: SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken } logical:
+            case BoundBinaryExpression logical when logical.Operator is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.PipePipeToken:
             {
                 int middle = NewBlock();
                 bool and = logical.Operator == SyntaxKind.AmpersandAmpersandToken;
@@ -782,7 +782,7 @@ internal sealed class FlowGraphBuilder
             }
             case BoundPatternKind.Slice:
             {
-                if (pattern.InputType is SequenceTypeSymbol { Kind: TypeKind.Slice })
+                if (pattern.InputType is SequenceTypeSymbol sequence && sequence.Kind == TypeKind.Slice)
                 {
                     int length = Temp(_types.Bool, pattern.Syntax);
                     Assign(new FlowPlace(length), new FlowRvalue { Kind = RvalueKind.Length, Type = _types.Bool, Place = place }, pattern.Syntax);

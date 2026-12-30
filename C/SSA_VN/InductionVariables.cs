@@ -148,7 +148,7 @@ internal static class InductionVariables
         private bool TryGetShape(NaturalLoop loop, out Shape shape)
         {
             shape = new Shape { Loop = loop };
-            if (loop.Preheader is not { } preheader || !_blocks.ContainsKey(preheader) || !_blocks.TryGetValue(loop.Header, out var header))
+            if (loop.Preheader is not ControlFlowBlock preheader || !_blocks.ContainsKey(preheader) || !_blocks.TryGetValue(loop.Header, out var header))
                 return false;
             if (loop.Header.UniquePredecessors.Length != 2 || loop.Header.Predecessors.Length != 2)
                 return false;
@@ -186,7 +186,7 @@ internal static class InductionVariables
                 }
             }
 
-            if (header.Statements.Length != 0 && header.Statements[^1] is { Statement: GimpleCondStatement test } exitTest)
+            if (header.Statements.Length != 0 && header.Statements[^1] is GimpleStatementAnnotations exitTest && exitTest.Statement is GimpleCondStatement test)
             {
                 var trueInside = TargetsLoop(test.WhenTrue, loop);
                 if (trueInside != TargetsLoop(test.WhenFalse, loop))
@@ -281,7 +281,7 @@ internal static class InductionVariables
             }
             foreach (var use in _function.Uses)
             {
-                if (use.Kind != GimpleUseKind.Memory && use.Name.Definition?.Block is { } block &&
+                if (use.Kind != GimpleUseKind.Memory && use.Name.Definition?.Block is ControlFlowBlock block &&
                     shape.Loop.Blocks.Contains(block) && !shape.Loop.Blocks.Contains(use.Block))
                     return false;
             }
@@ -736,7 +736,7 @@ internal static class InductionVariables
 
             var baseNode = node.Children[0];
             var invariantBase = original.Expression.Type.Type is PointerType
-                ? baseNode.Name is { } pointer && !baseNode.IsAddress && evolution.IsLoopInvariant(pointer)
+                ? baseNode.Name is GimpleName pointer && !baseNode.IsAddress && evolution.IsLoopInvariant(pointer)
                 : IsInvariantPlace(baseNode, evolution);
             if (!invariantBase)
                 return false;
@@ -786,7 +786,7 @@ internal static class InductionVariables
 
         private static bool IsInvariantValue(GimpleOperandInfo node, ScalarEvolution evolution)
             => node.Original is GimpleConstantValue && node.Children.Length == 0 ||
-               node.Name is { } name && !node.IsAddress && evolution.IsLoopInvariant(name);
+               node.Name is GimpleName name && !node.IsAddress && evolution.IsLoopInvariant(name);
 
         private bool SameGroup(Access left, Access right)
             => ReferenceEquals(left.Root, right.Root) && SameType(left.Original.Type, right.Original.Type) &&
@@ -962,10 +962,10 @@ internal static class InductionVariables
             var bits = evolution.IntegerBits(variable.Type);
             // A full-width counter has no wider type to absorb a wrap, so it must not wrap at all
             if (bits == 0 || evolution.IntegerBits(bound.Type) != bits || bits == 64 && !_pointerWalk ||
-                evolution.Analyze(variable) is not { Kind: ScevKind.AddRecurrence } recurrence ||
+                evolution.Analyze(variable) is not Scev recurrence || recurrence.Kind != ScevKind.AddRecurrence ||
                 bits == 64 && !(signed ? recurrence.NoSignedWrap : recurrence.NoUnsignedWrap) ||
                 !recurrence.Step.TryGetConstant(out var stride) ||
-                Scev.Extend(recurrence, 64, signed) is not { Kind: ScevKind.AddRecurrence } wide ||
+                Scev.Extend(recurrence, 64, signed) is not Scev wide || wide.Kind != ScevKind.AddRecurrence ||
                 evolution.Analyze(bound) is not Scev boundValue ||
                 Scev.Extend(boundValue, 64, signed) is not Scev wideBound ||
                 !IsDeadAfterRewrite(variable, shape.ExitTest, rewritten, new HashSet<GimpleName>()))
@@ -1080,10 +1080,10 @@ internal static class InductionVariables
         }
 
         private static bool IsRecurrence(GimpleValue value, ScalarEvolution evolution)
-            => value is GimpleName name && evolution.Analyze(name) is { Kind: ScevKind.AddRecurrence };
+            => value is GimpleName name && evolution.Analyze(name)?.Kind == ScevKind.AddRecurrence;
 
         private static bool IsInvariantOperand(GimpleValue value, ScalarEvolution evolution)
-            => value is GimpleConstantValue || value is GimpleName name && (evolution.IsLoopInvariant(name) || evolution.Analyze(name) is { IsInvariant: true });
+            => value is GimpleConstantValue || value is GimpleName name && (evolution.IsLoopInvariant(name) || evolution.Analyze(name)?.IsInvariant == true);
 
         private static GimpleTreeCode Swap(GimpleTreeCode code) => code switch
         {

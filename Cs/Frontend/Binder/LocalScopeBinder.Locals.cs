@@ -2556,13 +2556,6 @@ namespace Cnidaria.Cs
                 case ArrayTypeSymbol array:
                     return ContainsUnsafeType(array.ElementType);
 
-                case TupleTypeSymbol tuple:
-                    for (int i = 0; i < tuple.ElementTypes.Length; i++)
-                        if (ContainsUnsafeType(tuple.ElementTypes[i]))
-                            return true;
-
-                    return false;
-
                 case NamedTypeSymbol named:
                     var args = named.TypeArguments;
                     for (int i = 0; i < args.Length; i++)

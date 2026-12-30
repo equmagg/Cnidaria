@@ -997,7 +997,7 @@ public static class WasmValidator
                     Pop(WasmValueType.I32);
                     var first = Pop();
                     var second = Pop();
-                    if (first is { IsReference: true } || second is { IsReference: true })
+                    if (first?.IsReference == true || second?.IsReference == true)
                         throw Error("select without a type cannot choose between references");
                     if (first is WasmValueType a && second is WasmValueType b && a != b)
                         throw Error($"select chooses between {b} and {a}");

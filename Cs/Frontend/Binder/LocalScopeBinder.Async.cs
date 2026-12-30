@@ -460,16 +460,16 @@ namespace Cnidaria.Cs
             return new TryStatementSyntax(default, emptyBlock, SyntaxList<CatchClauseSyntax>.Empty, new FinallyClauseSyntax(default, emptyBlock));
         }
 
-        private BoundStatement BindAwaitForEach(ForEachStatementSyntax node, BindingContext context, DiagnosticBag diagnostics)
+        private BoundStatement BindAwaitForEach(StatementSyntax node, ExpressionSyntax collectionSyntax, BindingContext context, DiagnosticBag diagnostics)
         {
             if (!IsAwaitAllowed(node, context, diagnostics))
                 return new BoundBadStatement(node);
 
-            BoundExpression collection = BindExpression(node.Expression, context, diagnostics);
+            BoundExpression collection = BindExpression(collectionSyntax, context, diagnostics);
             if (collection.HasErrors)
                 return new BoundBadStatement(node);
 
-            TextSpan span = node.Expression.Span;
+            TextSpan span = collectionSyntax.Span;
             var scope = new LocalScopeBinder(parent: this, flags: Flags, containing: _containing);
             BindingContext probeContext = WithRecorder(context, NullBindingRecorder.Instance);
 
@@ -515,8 +515,45 @@ namespace Cnidaria.Cs
                 diagnostics,
                 requireImplicit: true);
 
+            LabelSymbol breakLabel = _flow.NewGeneratedLabel("break");
+            LabelSymbol continueLabel = _flow.NewGeneratedLabel("continue");
+            BoundStatement iteration = node is ForEachStatementSyntax single
+                ? scope.BindAwaitedIteration(single, current, breakLabel, continueLabel, context, diagnostics)
+                : scope.BindAwaitedDeconstruction((ForEachVariableStatementSyntax)node, current, breakLabel, continueLabel, context, diagnostics);
+
+            // continue: if (!await e.MoveNextAsync()) goto break; x = e.Current; body; goto continue; break:
+            var notMoved = new BoundConditionalGotoStatement(node, condition, breakLabel, jumpIfTrue: false);
+            var loop = new BoundBlockStatement(
+                node,
+                ImmutableArray.Create<BoundStatement>(
+                    new BoundLabelStatement(node, continueLabel),
+                    notMoved,
+                    iteration,
+                    new BoundGotoStatement(node, continueLabel),
+                    new BoundLabelStatement(node, breakLabel)));
+
+            BoundStatement protectedLoop = MakeAwaitedDisposal(node, enumerator, loop, span, context, diagnostics);
+            return new BoundBlockStatement(
+                node,
+                ImmutableArray.Create<BoundStatement>(
+                    new BoundLocalDeclarationStatement(node, source, collection),
+                    new BoundLocalDeclarationStatement(node, enumerator, getEnumerator),
+                    protectedLoop));
+        }
+
+        private BoundStatement BindAwaitedDeconstruction(
+            ForEachVariableStatementSyntax node, BoundExpression current, LabelSymbol breakLabel, LabelSymbol continueLabel, BindingContext context, DiagnosticBag diagnostics)
+        {
+            LocalSymbol element = NewTemp("$foreachElement", current.Type);
+            BoundStatement body = BindDeconstructedIteration(node, element, breakLabel, continueLabel, context, diagnostics);
+            return new BoundBlockStatement(node, ImmutableArray.Create(new BoundLocalDeclarationStatement(node, element, current), body));
+        }
+
+        private BoundStatement BindAwaitedIteration(
+            ForEachStatementSyntax node, BoundExpression current, LabelSymbol breakLabel, LabelSymbol continueLabel, BindingContext context, DiagnosticBag diagnostics)
+        {
             string name = node.Identifier.ValueText ?? string.Empty;
-            var iterationScope = new LocalScopeBinder(parent: scope, flags: Flags, containing: _containing);
+            var iterationScope = new LocalScopeBinder(parent: this, flags: Flags, containing: _containing);
             if (iterationScope.IsNameDeclaredInEnclosingScopes(name))
             {
                 diagnostics.Add(new Diagnostic(
@@ -536,8 +573,6 @@ namespace Cnidaria.Cs
             iterationScope.DeclareLocal(iterationLocal, node, context);
             BoundExpression initial = iterationScope.ApplyConversion(node.Expression, current, iterationType, node, context, diagnostics, requireImplicit: false);
 
-            LabelSymbol breakLabel = _flow.NewGeneratedLabel("break");
-            LabelSymbol continueLabel = _flow.NewGeneratedLabel("continue");
             _flow.PushLoop(breakLabel, continueLabel);
             BoundStatement body;
             try
@@ -549,26 +584,7 @@ namespace Cnidaria.Cs
                 _flow.PopLoop();
             }
 
-            // continue: if (!await e.MoveNextAsync()) goto break; x = e.Current; body; goto continue; break:
-            var notMoved = new BoundConditionalGotoStatement(node, condition, breakLabel, jumpIfTrue: false);
-            var loop = new BoundBlockStatement(
-                node,
-                ImmutableArray.Create<BoundStatement>(
-                    new BoundLabelStatement(node, continueLabel),
-                    notMoved,
-                    new BoundBlockStatement(
-                        node,
-                        ImmutableArray.Create<BoundStatement>(new BoundLocalDeclarationStatement(node, iterationLocal, initial), body)),
-                    new BoundGotoStatement(node, continueLabel),
-                    new BoundLabelStatement(node, breakLabel)));
-
-            BoundStatement protectedLoop = MakeAwaitedDisposal(node, enumerator, loop, span, context, diagnostics);
-            return new BoundBlockStatement(
-                node,
-                ImmutableArray.Create<BoundStatement>(
-                    new BoundLocalDeclarationStatement(node, source, collection),
-                    new BoundLocalDeclarationStatement(node, enumerator, getEnumerator),
-                    protectedLoop));
+            return new BoundBlockStatement(node, ImmutableArray.Create(new BoundLocalDeclarationStatement(node, iterationLocal, initial), body));
         }
     }
 }

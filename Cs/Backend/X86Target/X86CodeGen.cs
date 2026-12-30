@@ -116,6 +116,9 @@ namespace Cnidaria.Cs
             private readonly Dictionary<int, string> _methodLabels = new Dictionary<int, string>();
             private readonly Dictionary<string, StringLiteralDraft> _stringLiterals = new Dictionary<string, StringLiteralDraft>(StringComparer.Ordinal);
             private readonly Dictionary<int, TypeDescriptorDraft> _typeDescriptors = new Dictionary<int, TypeDescriptorDraft>();
+            private readonly Dictionary<int, (RuntimeType Type, string Label)> _genericDefinitions = new Dictionary<int, (RuntimeType Type, string Label)>();
+            private readonly HashSet<int> _reflectedGenericDefinitions = new HashSet<int>();
+            private readonly Dictionary<string, string> _genericCompositionLabels = new Dictionary<string, string>(StringComparer.Ordinal);
             private readonly List<InterfaceDispatchCellDraft> _interfaceDispatchCells = new List<InterfaceDispatchCellDraft>();
             private readonly Dictionary<int, string> _unboxingStubLabels = new Dictionary<int, string>();
             private readonly List<UnboxingStubDraft> _unboxingStubs = new List<UnboxingStubDraft>();
@@ -1327,6 +1330,11 @@ namespace Cnidaria.Cs
             {
                 if (type is null)
                     throw new ArgumentNullException(nameof(type));
+                if (type.IsGenericTypeDefinition)
+                {
+                    _reflectedGenericDefinitions.Add(type.TypeId);
+                    return GetGenericDefinitionLabel(type);
+                }
                 if (_typeDescriptors.TryGetValue(type.TypeId, out TypeDescriptorDraft? existing))
                     return existing.Label;
                 if (_virtualDispatchMetadataPrepared)
@@ -1337,7 +1345,7 @@ namespace Cnidaria.Cs
                 _program.TypeSystem?.EnsureConstructedMembers(type);
                 EnsureVirtualTable(type);
                 string label = CreateLocalLabel($"type_{type.TypeId}");
-                ImmutableArray<RuntimeType> interfaces = CollectImplementedInterfaces(type);
+                ImmutableArray<RuntimeType> interfaces = type.HasObjects ? CollectImplementedInterfaces(type) : ImmutableArray<RuntimeType>.Empty;
                 var descriptor = new TypeDescriptorDraft(type, label, interfaces);
                 _typeDescriptors.Add(type.TypeId, descriptor);
 
@@ -1359,13 +1367,31 @@ namespace Cnidaria.Cs
                 descriptor.Fields = fields.ToImmutable();
                 descriptor.ComponentFields = componentFields.ToImmutable();
 
-                RuntimeType? relatedType = type.Kind is RuntimeTypeKind.Array or RuntimeTypeKind.Pointer or RuntimeTypeKind.ByRef
-                    ? type.ElementType
-                    : type.BaseType;
+                RuntimeType? relatedType = RuntimeMethodTables.RelatedType(type, _program.TypeSystem);
                 if (relatedType is not null)
                     descriptor.RelatedTypeLabel = GetTypeDescriptorLabel(relatedType);
                 for (int i = 0; i < interfaces.Length; i++)
                     _ = GetTypeDescriptorLabel(interfaces[i]);
+                if (type.GenericTypeDefinition is RuntimeType definition)
+                {
+                    _ = GetGenericDefinitionLabel(definition);
+                    foreach (RuntimeType argument in type.GenericTypeArguments)
+                        _ = GetTypeDescriptorLabel(argument);
+                }
+                foreach (RuntimeType parameter in RuntimeMethodTables.FunctionPointerParameters(type, _program.TypeSystem))
+                    _ = GetTypeDescriptorLabel(parameter);
+                return label;
+            }
+
+            private string GetGenericDefinitionLabel(RuntimeType definition)
+            {
+                if (_genericDefinitions.TryGetValue(definition.TypeId, out (RuntimeType Type, string Label) existing))
+                    return existing.Label;
+                if (_virtualDispatchMetadataPrepared)
+                    throw new InvalidOperationException("The MethodTable of a generic definition was requested after virtual dispatch metadata was finalized.");
+
+                string label = CreateLocalLabel($"type_{definition.TypeId}");
+                _genericDefinitions.Add(definition.TypeId, (definition, label));
                 return label;
             }
 
@@ -1393,7 +1419,7 @@ namespace Cnidaria.Cs
             {
                 foreach (var method in _program.Methods)
                 {
-                    if (method.RuntimeMethod.DeclaringType is { Namespace: "System", Name: "RuntimeType" })
+                    if (method.RuntimeMethod.DeclaringType.Namespace == "System" && method.RuntimeMethod.DeclaringType.Name == "RuntimeType")
                         return true;
                 }
                 return false;
@@ -1493,7 +1519,7 @@ namespace Cnidaria.Cs
                 for (int i = 0; i < descriptors.Length; i++)
                 {
                     TypeDescriptorDraft descriptor = descriptors[i];
-                    RuntimeMethod[] vtable = descriptor.Type.VTable;
+                    RuntimeMethod[] vtable = descriptor.Type.HasObjects ? descriptor.Type.VTable : Array.Empty<RuntimeMethod>();
                     var targets = ImmutableArray.CreateBuilder<string>(vtable.Length);
                     for (int slot = 0; slot < vtable.Length; slot++)
                         targets.Add(GetVirtualDispatchTargetLabel(vtable[slot]));
@@ -1508,7 +1534,7 @@ namespace Cnidaria.Cs
                     {
                         TypeDescriptorDraft descriptor = descriptors[t];
                         RuntimeType receiverType = descriptor.Type;
-                        if (receiverType.Kind == RuntimeTypeKind.Interface ||
+                        if (receiverType.Kind == RuntimeTypeKind.Interface || !receiverType.HasObjects ||
                             (!receiverType.IsReferenceType && !receiverType.IsValueType))
                         {
                             continue;
@@ -2100,93 +2126,36 @@ namespace Cnidaria.Cs
                             _rodata.EmitPointer(ToRuntimeRootKind(descriptor.ComponentFields[f].Kind));
                         }
                     }
-
-                    ImmutableArray<RuntimeType> castTargets = descriptor.Interfaces.AddRange(descriptor.VariantCastTargets);
-                    if (castTargets.Length != 0)
-                    {
-                        descriptor.InterfacesLabel = CreateLocalLabel(descriptor.Label + "_interfaces");
-                        int offset = _rodata.Align(_target.PointerSize);
-                        AddDataSymbol(
-                            descriptor.InterfacesLabel,
-                            offset,
-                            checked((castTargets.Length + 1) * _target.PointerSize));
-                        for (int f = 0; f < castTargets.Length; f++)
-                            _rodata.EmitPointerRelocation(GetTypeDescriptorLabel(castTargets[f]));
-                        _rodata.EmitPointer(0);
-                    }
-
-                    if (descriptor.VTableTargets.Length != 0)
-                    {
-                        descriptor.VTableLabel = CreateLocalLabel(descriptor.Label + "_vtable");
-                        int offset = _rodata.Align(_target.PointerSize);
-                        AddDataSymbol(
-                            descriptor.VTableLabel,
-                            offset,
-                            checked(descriptor.VTableTargets.Length * _target.PointerSize));
-                        for (int slot = 0; slot < descriptor.VTableTargets.Length; slot++)
-                            _rodata.EmitPointerRelocation(descriptor.VTableTargets[slot]);
-                    }
                 }
 
                 for (int i = 0; i < descriptors.Length; i++)
                 {
                     TypeDescriptorDraft descriptor = descriptors[i];
-                    RuntimeType type = descriptor.Type;
-                    bool isString = IsSystemStringType(type);
-                    bool isArray = type.Kind == RuntimeTypeKind.Array;
-                    int componentSize = isString
-                        ? 2
-                        : isArray
-                            ? GetArrayComponentSize(type)
-                            : 0;
-                    int baseSize = isString
-                        ? checked(_target.SyncBlockSize + _target.StringFirstCharOffset + 2)
-                        : isArray
-                            ? checked(
-                                _target.SyncBlockSize +
-                                _target.ArrayDataOffset +
-                                (type.IsSzArray ? 0 : type.ArrayRank * 8))
-                            : type.Kind is RuntimeTypeKind.Pointer or RuntimeTypeKind.FunctionPointer
-                                ? 0
-                                : type.Kind == RuntimeTypeKind.ByRef
-                                    ? 1
-                                    : Math.Max(
-                                        _target.MinimumGcObjectSize,
-                                        type.IsValueType
-                                            ? checked(_target.SyncBlockSize + _target.ManagedObjectHeaderSize + type.SizeOf)
-                                            : checked(_target.SyncBlockSize + type.InstanceSize));
-                    uint flags = ComputeMethodTableFlags(descriptor, componentSize) | RuntimeMethodTables.ValueTypeExtendedFlags(type, baseSize, _target);
+                    string? variantCastTargetsLabel = null;
+                    if (descriptor.VariantCastTargets.Length != 0)
+                    {
+                        variantCastTargetsLabel = CreateLocalLabel(descriptor.Label + "_variant_cast_targets");
+                        AddDataSymbol(
+                            variantCastTargetsLabel,
+                            _rodata.Align(_target.PointerSize),
+                            checked((descriptor.VariantCastTargets.Length + 1) * _target.PointerSize));
+                        foreach (RuntimeType castTarget in descriptor.VariantCastTargets)
+                            _rodata.EmitPointerOrNull(GetTypeDescriptorLabel(castTarget));
+                        _rodata.EmitPointerOrNull(null);
+                    }
 
-                    string? infoLabel = _runtimeTypeInfoStringType is null ? null : EmitRuntimeTypeInfo(type, _runtimeTypeInfoStringType);
-                    // RuntimeType reads names and flags through the pointer one slot before the MethodTable.
-                    _rodata.Align(_target.PointerSize);
-                    if (infoLabel is null)
-                        _rodata.EmitPointer(0);
-                    else
-                        _rodata.EmitPointerRelocation(infoLabel);
-                    int offset = _rodata.ByteLength;
-                    RuntimeMethod? finalizer = _program.TypeSystem?.GetFinalizer(type);
-                    AddDataSymbol(descriptor.Label, offset, checked(16 + _target.PointerSize * (finalizer is null ? 3 : 4)));
-                    _rodata.EmitUInt32(flags);
-                    _rodata.EmitUInt32(checked((uint)baseSize));
-                    if (descriptor.RelatedTypeLabel is null)
-                        _rodata.EmitPointer(0);
-                    else
-                        _rodata.EmitPointerRelocation(descriptor.RelatedTypeLabel);
-                    _rodata.EmitUInt16(checked((ushort)descriptor.VTableTargets.Length));
-                    _rodata.EmitUInt16(checked((ushort)descriptor.Interfaces.Length));
-                    _rodata.EmitUInt32(unchecked((uint)type.TypeId));
-                    if (descriptor.InterfacesLabel is null)
-                        _rodata.EmitPointer(0);
-                    else
-                        _rodata.EmitPointerRelocation(descriptor.InterfacesLabel);
-                    if (descriptor.VTableLabel is null)
-                        _rodata.EmitPointer(0);
-                    else
-                        _rodata.EmitPointerRelocation(descriptor.VTableLabel);
-                    if (finalizer is not null)
-                        _rodata.EmitPointerRelocation(GetVirtualDispatchTargetLabel(finalizer));
+                    EmitMethodTable(
+                        descriptor.Type,
+                        descriptor.Label,
+                        variantCastTargetsLabel,
+                        descriptor.RelatedTypeLabel,
+                        descriptor.Fields.Length != 0 || descriptor.ComponentFields.Length != 0,
+                        descriptor.VTableTargets,
+                        descriptor.Interfaces);
                 }
+
+                foreach ((RuntimeType definition, string label) in _genericDefinitions.Values)
+                    EmitMethodTable(definition, label, null, null, hasPointers: false, ImmutableArray<string>.Empty, ImmutableArray<RuntimeType>.Empty);
 
                 for (int i = 0; i < _interfaceDispatchCells.Count; i++)
                 {
@@ -2328,12 +2297,86 @@ namespace Cnidaria.Cs
                 return new RuntimeMetadataLabels(safePoints, typeInfoTable, staticRoots, regionTable);
             }
 
-            private int GetArrayComponentSize(RuntimeType arrayType)
+            private void EmitMethodTable(
+                RuntimeType type,
+                string label,
+                string? variantCastTargetsLabel,
+                string? relatedTypeLabel,
+                bool hasPointers,
+                ImmutableArray<string> vtable,
+                ImmutableArray<RuntimeType> interfaces)
             {
-                RuntimeType elementType = arrayType.ElementType ?? throw new InvalidOperationException("Array runtime type has no element type.");
-                if (elementType.IsReferenceType || elementType.Kind is RuntimeTypeKind.FunctionPointer or RuntimeTypeKind.ByRef or RuntimeTypeKind.TypeParam)
-                    return _target.PointerSize;
-                return Math.Max(1, elementType.SizeOf);
+                // Starts with the type manager and the writable data, which no type has
+                var relativePointers = new List<string?> { null, null };
+                if (type.IsGenericTypeDefinition)
+                {
+                    if (_program.TypeSystem?.HasGenericVariance(type) == true)
+                        relativePointers.Add(EmitGenericVariance(type, _program.TypeSystem));
+                }
+                else if (_program.TypeSystem?.GetFinalizer(type) is RuntimeMethod finalizer)
+                {
+                    relativePointers.Add(GetVirtualDispatchTargetLabel(finalizer));
+                }
+                if (type.GenericTypeDefinition is RuntimeType definition)
+                {
+                    relativePointers.Add(GetGenericDefinitionLabel(definition));
+                    relativePointers.Add(GetGenericCompositionLabel(type.GenericTypeArguments));
+                }
+                foreach (RuntimeType parameter in RuntimeMethodTables.FunctionPointerParameters(type, _program.TypeSystem))
+                    relativePointers.Add(GetTypeDescriptorLabel(parameter));
+
+                // Only typeof leads to the names of a generic definition
+                bool hasTypeInfo = !type.IsGenericTypeDefinition || _reflectedGenericDefinitions.Contains(type.TypeId);
+                string? infoLabel = _runtimeTypeInfoStringType is null || !hasTypeInfo ? null : EmitRuntimeTypeInfo(type, _runtimeTypeInfoStringType);
+                _rodata.Align(_target.PointerSize);
+                _rodata.EmitPointerOrNull(variantCastTargetsLabel);
+                _rodata.EmitPointerOrNull(infoLabel);
+                AddDataSymbol(
+                    label,
+                    _rodata.ByteLength,
+                    checked(RuntimeMethodTables.VTableOffset(_target) + (vtable.Length + interfaces.Length) * _target.PointerSize + relativePointers.Count * sizeof(int)));
+                _rodata.EmitUInt32(RuntimeMethodTables.Flags(type, _program.TypeSystem, _target, hasPointers));
+                _rodata.EmitUInt32(RuntimeMethodTables.BaseSize(type, _target));
+                _rodata.EmitPointerOrNull(relatedTypeLabel);
+                _rodata.EmitUInt16(checked((ushort)vtable.Length));
+                _rodata.EmitUInt16(checked((ushort)interfaces.Length));
+                _rodata.EmitUInt32(unchecked((uint)type.TypeId));
+                foreach (string target in vtable)
+                    _rodata.EmitPointerOrNull(target);
+                foreach (RuntimeType implemented in interfaces)
+                    _rodata.EmitPointerOrNull(GetTypeDescriptorLabel(implemented));
+                foreach (string? target in relativePointers)
+                    _rodata.EmitRelativePointer(target);
+            }
+
+            // The argument itself if there is one, otherwise a list that types with the same arguments share
+            private string GetGenericCompositionLabel(RuntimeType[] arguments)
+            {
+                if (arguments.Length == 1)
+                    return GetTypeDescriptorLabel(arguments[0]);
+
+                string key = string.Join(',', Array.ConvertAll(arguments, static argument => argument.TypeId));
+                if (_genericCompositionLabels.TryGetValue(key, out string? existing))
+                    return existing;
+
+                string label = CreateLocalLabel("generic_composition");
+                _genericCompositionLabels.Add(key, label);
+                AddDataSymbol(label, _rodata.Align(sizeof(int)), arguments.Length * sizeof(int));
+                foreach (RuntimeType argument in arguments)
+                    _rodata.EmitRelativePointer(GetTypeDescriptorLabel(argument));
+                return label;
+            }
+
+            private string EmitGenericVariance(RuntimeType definition, RuntimeTypeSystem typeSystem)
+            {
+                var variance = new byte[definition.GenericParameterNames.Length];
+                for (int i = 0; i < variance.Length; i++)
+                    variance[i] = (byte)typeSystem.GetGenericVariance(definition, i);
+
+                string label = CreateLocalLabel($"type_{definition.TypeId}_variance");
+                AddDataSymbol(label, _rodata.ByteLength, variance.Length);
+                _rodata.EmitBytes(variance);
+                return label;
             }
 
             private static int GetRuntimeTypeInfoKind(RuntimeType type)
@@ -2345,28 +2388,6 @@ namespace Cnidaria.Cs
                 if (type.Kind is RuntimeTypeKind.Pointer or RuntimeTypeKind.FunctionPointer or RuntimeTypeKind.ByRef)
                     return 4;
                 return 0;
-            }
-
-            private uint ComputeMethodTableFlags(TypeDescriptorDraft descriptor, int componentSize)
-            {
-                const uint parameterizedKind = 0x00020000u;
-                const uint hasPointers = 0x01000000u;
-                const uint elementTypeShift = 26u;
-                const uint hasComponentSize = 0x80000000u;
-
-                RuntimeType type = descriptor.Type;
-                uint flags = RuntimeMethodTables.ElementType(type) << (int)elementTypeShift;
-                if (type.Kind is RuntimeTypeKind.Array or RuntimeTypeKind.Pointer or RuntimeTypeKind.FunctionPointer or RuntimeTypeKind.ByRef)
-                    flags |= parameterizedKind;
-                if (descriptor.Fields.Length != 0 || descriptor.ComponentFields.Length != 0)
-                    flags |= hasPointers;
-                if (componentSize != 0)
-                    flags |= hasComponentSize | checked((uint)(ushort)componentSize);
-                if (_program.TypeSystem?.HasFinalizer(type) == true)
-                    flags |= RuntimeMethodTables.HasFinalizerFlag;
-                if (_program.TypeSystem?.HasGenericVariance(type) == true)
-                    flags |= RuntimeMethodTables.GenericVarianceFlag;
-                return flags;
             }
 
             private const int UnwindContextRegistersOffset = 24;
@@ -3666,8 +3687,7 @@ namespace Cnidaria.Cs
                     if (node.Uses.Length != 1 || !node.Uses[0].IsFrameSlot)
                         throw Unsupported(node, "hidden return-buffer copy requires one frame-resident source");
 
-                    int homeIndex = _method.ArgTypes.Length;
-                    if (!_method.StackFrame.TryGetArgumentSlot(homeIndex, out StackFrameSlot hiddenSlot))
+                    if (!_method.StackFrame.TryGetArgumentSlot(StackFrameSlot.HiddenReturnBufferIndex, out StackFrameSlot hiddenSlot))
                         throw Unsupported(node, "hidden return-buffer home is missing from the finalized frame");
 
                     RegisterOperand hiddenHome = RegisterOperand.ForFrameSlot(
@@ -4621,7 +4641,7 @@ namespace Cnidaria.Cs
                 // A store to a promoted field of a local struct defines the field's own value rather than writing memory
                 private bool TryEmitSsaPromotedFieldDefinition(GenTree node, RuntimeField field)
                 {
-                    if (!node.SsaStoreTargetName.HasValue || node.LocalDescriptor is not { IsStructField: true })
+                    if (!node.SsaStoreTargetName.HasValue || node.LocalDescriptor?.IsStructField != true)
                         return false;
                     if (node.Results.Length == 0 && node.Uses.Length == 0)
                         return true;
@@ -5188,7 +5208,6 @@ namespace Cnidaria.Cs
                 private void EmitLoadedTypeAssignabilityCheck(string success, string failure)
                 {
                     const int methodTableRelatedTypeOffset = 8;
-                    int methodTableInterfaceMapOffset = checked(16 + Target.PointerSize);
                     const int elementTypeFirstInteger = 0x04;
                     const int elementTypeLastInteger = 0x0d;
                     const int elementTypeClass = 0x14;
@@ -5206,6 +5225,8 @@ namespace Cnidaria.Cs
                     string arrayElements = _owner.CreateLocalLabel($"{_methodLabel}_type_assignability_array_elements");
                     string referenceElements = _owner.CreateLocalLabel($"{_methodLabel}_type_assignability_reference_elements");
                     string sourceBase = _owner.CreateLocalLabel($"{_methodLabel}_type_assignability_source_base");
+                    string variantLoop = _owner.CreateLocalLabel($"{_methodLabel}_type_assignability_variant_loop");
+                    string interfaceMap = _owner.CreateLocalLabel($"{_methodLabel}_type_assignability_interface_map");
                     string interfaceLoop = _owner.CreateLocalLabel($"{_methodLabel}_type_assignability_interface_loop");
 
                     _owner.DefineLabel(loop);
@@ -5238,7 +5259,7 @@ namespace Cnidaria.Cs
                         X86Operand.SymbolOperand(targetMdArray, 4, X86ObjectRelocationKind.Relative32)));
                     EmitJump(failure);
 
-                    // The instances a variant delegate converts from list it the way types list their interfaces
+                    // The instances a variant delegate converts from list it among their variant cast targets
                     _owner.DefineLabel(targetClass);
                     _owner.Emit(X86Instruction.Binary(X86InstrKind.Mov, Reg(X86Register.R11, 4), Mem(X86Register.Rax, 0, 4)));
                     _owner.Emit(X86Instruction.Binary(X86InstrKind.Test, Reg(X86Register.R11, 4), Imm((long)RuntimeMethodTables.GenericVarianceFlag)));
@@ -5347,32 +5368,44 @@ namespace Cnidaria.Cs
                     EmitJump(loop);
 
                     _owner.DefineLabel(targetInterface);
-                    _owner.Emit(X86Instruction.Binary(
-                        X86InstrKind.Mov,
-                        Reg(X86Register.R11, 8),
-                        Mem(X86Register.R10, methodTableInterfaceMapOffset, 8)));
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Mov, Reg(X86Register.R11, 8), Mem(X86Register.R10, RuntimeMethodTables.VariantCastTargetsOffset(Target), 8)));
                     _owner.Emit(X86Instruction.Binary(X86InstrKind.Test, Reg(X86Register.R11, 8), Reg(X86Register.R11, 8)));
                     _owner.Emit(X86Instruction.ConditionalBranch(
                         X86Condition.E,
-                        X86Operand.SymbolOperand(failure, 4, X86ObjectRelocationKind.Relative32)));
-                    _owner.DefineLabel(interfaceLoop);
-                    _owner.Emit(X86Instruction.Binary(
-                        X86InstrKind.Mov,
-                        Reg(X86Register.R10, 8),
-                        Mem(X86Register.R11, 0, 8)));
-                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Test, Reg(X86Register.R10, 8), Reg(X86Register.R10, 8)));
-                    _owner.Emit(X86Instruction.ConditionalBranch(
-                        X86Condition.E,
-                        X86Operand.SymbolOperand(failure, 4, X86ObjectRelocationKind.Relative32)));
-                    _owner.Emit(X86Instruction.Binary(
-                        X86InstrKind.Cmp,
-                        Reg(X86Register.R10, 8),
-                        Reg(X86Register.Rax, 8)));
+                        X86Operand.SymbolOperand(interfaceMap, 4, X86ObjectRelocationKind.Relative32)));
+                    _owner.DefineLabel(variantLoop);
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Cmp, Mem(X86Register.R11, 0, 8), Reg(X86Register.Rax, 8)));
                     _owner.Emit(X86Instruction.ConditionalBranch(
                         X86Condition.E,
                         X86Operand.SymbolOperand(success, 4, X86ObjectRelocationKind.Relative32)));
                     _owner.Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(X86Register.R11, 8), Imm(Target.PointerSize)));
-                    EmitJump(interfaceLoop);
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Cmp, Mem(X86Register.R11, 0, 8), Imm(0)));
+                    _owner.Emit(X86Instruction.ConditionalBranch(
+                        X86Condition.Ne,
+                        X86Operand.SymbolOperand(variantLoop, 4, X86ObjectRelocationKind.Relative32)));
+
+                    _owner.DefineLabel(interfaceMap);
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Movzx, Reg(X86Register.R11, 4), Mem(X86Register.R10, RuntimeMethodTables.VTableSlotCountOffset(Target), 2)));
+                    _owner.Emit(X86Instruction.Binary(
+                        X86InstrKind.Lea,
+                        Reg(X86Register.R11, 8),
+                        X86Operand.Memory(X86Register.R10, RuntimeMethodTables.VTableOffset(Target), 8, X86Register.R11, Target.PointerSize)));
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Movzx, Reg(X86Register.R10, 4), Mem(X86Register.R10, RuntimeMethodTables.InterfaceCountOffset(Target), 2)));
+                    _owner.Emit(X86Instruction.Binary(
+                        X86InstrKind.Lea,
+                        Reg(X86Register.R10, 8),
+                        X86Operand.Memory(X86Register.R11, 0, 8, X86Register.R10, Target.PointerSize)));
+                    _owner.DefineLabel(interfaceLoop);
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Cmp, Reg(X86Register.R11, 8), Reg(X86Register.R10, 8)));
+                    _owner.Emit(X86Instruction.ConditionalBranch(
+                        X86Condition.E,
+                        X86Operand.SymbolOperand(failure, 4, X86ObjectRelocationKind.Relative32)));
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Add, Reg(X86Register.R11, 8), Imm(Target.PointerSize)));
+                    _owner.Emit(X86Instruction.Binary(X86InstrKind.Cmp, Mem(X86Register.R11, -Target.PointerSize, 8), Reg(X86Register.Rax, 8)));
+                    _owner.Emit(X86Instruction.ConditionalBranch(
+                        X86Condition.Ne,
+                        X86Operand.SymbolOperand(interfaceLoop, 4, X86ObjectRelocationKind.Relative32)));
+                    EmitJump(success);
 
                     _owner.DefineLabel(sourceBase);
                     _owner.Emit(X86Instruction.Binary(
@@ -5813,20 +5846,15 @@ namespace Cnidaria.Cs
                     if (method.VTableSlot < 0)
                         throw Unsupported(node, "Class virtual call target has no vtable slot");
 
-                    int vtablePointerOffset = checked(16 + Target.PointerSize * 2);
                     _owner.Emit(X86Instruction.Binary(
                         X86InstrKind.Mov,
                         Reg(X86Register.R10, Target.PointerSize),
                         Mem(receiver, 0, Target.PointerSize)));
-                    _owner.Emit(X86Instruction.Binary(
-                        X86InstrKind.Mov,
-                        Reg(X86Register.R11, Target.PointerSize),
-                        Mem(X86Register.R10, vtablePointerOffset, Target.PointerSize)));
                     _owner.Emit(X86Instruction.Branch(
                         X86InstrKind.Call,
                         Mem(
-                            X86Register.R11,
-                            checked(method.VTableSlot * Target.PointerSize),
+                            X86Register.R10,
+                            checked(RuntimeMethodTables.VTableOffset(Target) + method.VTableSlot * Target.PointerSize),
                             Target.PointerSize)));
                     _owner.DefineLabel(safePoint.ReturnLabel);
                 }
@@ -10129,8 +10157,6 @@ namespace Cnidaria.Cs
                 public ImmutableArray<TypeGcFieldDraft> Fields { get; set; }
                 public ImmutableArray<TypeGcFieldDraft> ComponentFields { get; set; }
                 public string? RelatedTypeLabel { get; set; }
-                public string? InterfacesLabel { get; set; }
-                public string? VTableLabel { get; set; }
                 public ImmutableArray<string> VTableTargets { get; set; }
                 public string? FieldsLabel { get; set; }
                 public string? ComponentFieldsLabel { get; set; }
@@ -10356,6 +10382,22 @@ namespace Cnidaria.Cs
                     symbol,
                     addend,
                     X86ObjectRelocationKind.AbsolutePointer));
+            }
+
+            public void EmitPointerOrNull(string? symbol)
+            {
+                if (symbol is null)
+                    EmitPointer(0);
+                else
+                    EmitPointerRelocation(symbol);
+            }
+
+            public void EmitRelativePointer(string? symbol)
+            {
+                int offset = _data.Count;
+                EmitInt32(0);
+                if (symbol is not null)
+                    _relocations.Add(new X86ObjectRelocation(Name, offset, symbol, 0, X86ObjectRelocationKind.PcRelative32));
             }
 
             public X86DataSection ToSection()

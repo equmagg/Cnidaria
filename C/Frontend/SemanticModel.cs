@@ -1320,7 +1320,7 @@ public sealed class RVVectorType : CType
         var builtins = new Dictionary<string, RVVectorType>(StringComparer.Ordinal);
         foreach (var name in names)
         {
-            if (Create(name) is { } type)
+            if (Create(name) is RVVectorType type)
                 builtins.Add(name, type);
         }
         return builtins.ToFrozenDictionary(StringComparer.Ordinal);

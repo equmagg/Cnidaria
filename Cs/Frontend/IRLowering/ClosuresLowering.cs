@@ -12,8 +12,6 @@ namespace Cnidaria.Cs
     internal sealed class LambdaClosureRewriter : BoundTreeRewriterWithStackGuard
     {
         private readonly Compilation _compilation;
-        private readonly NamedTypeSymbol _objectType;
-        private readonly ArrayTypeSymbol _cellType;
         private readonly ArrayTypeSymbol _closureType;
         private readonly Dictionary<Symbol, BoundExpression> _cellByCapturedSymbol = new(ReferenceEqualityComparer<Symbol>.Instance);
         private readonly Dictionary<Symbol, List<LocalSymbol>> _cellLocalsByCapturedSymbol = new(ReferenceEqualityComparer<Symbol>.Instance);
@@ -141,7 +139,7 @@ namespace Cnidaria.Cs
 
             private void Add(Symbol symbol)
             {
-                if (symbol is LocalSymbol { IsConst: true })
+                if (symbol is LocalSymbol local && local.IsConst)
                     return;
 
                 if (_seen.Add(symbol))
@@ -252,9 +250,7 @@ namespace Cnidaria.Cs
         public LambdaClosureRewriter(Compilation compilation)
         {
             _compilation = compilation ?? throw new ArgumentNullException(nameof(compilation));
-            _objectType = (NamedTypeSymbol)_compilation.GetSpecialType(SpecialType.System_Object);
-            _cellType = _compilation.CreateArrayType(_objectType, rank: 1);
-            _closureType = _compilation.CreateArrayType(_cellType, rank: 1);
+            _closureType = _compilation.CreateArrayType(_compilation.GetSpecialType(SpecialType.System_Object), rank: 1);
         }
         private static ImmutableArray<TypeParameterSymbol> GetEnclosingMethodTypeParameters(MethodSymbol lambda)
         {
@@ -320,11 +316,11 @@ namespace Cnidaria.Cs
                     // 'this' never changes, so each closure can hold its own cell for it
                     if (usesThis)
                     {
-                        cells.Add(new BoundClosureCellCreationExpression(node.Syntax, _cellType, thisType, outerThis));
+                        cells.Add(CreateCell(node.Syntax, thisType, outerThis));
                         thisInBody = new BoundClosureAccessExpression(
                             node.Syntax,
                             thisType,
-                            new BoundClosureSlotExpression(node.Syntax, _cellType, new BoundParameterExpression(node.Syntax, closureParameter), externalCaptures.Length));
+                            new BoundClosureSlotExpression(node.Syntax, GetCellType(thisType), new BoundParameterExpression(node.Syntax, closureParameter), externalCaptures.Length));
                     }
                     target = new BoundClosureCreationExpression(node.Syntax, _closureType, cells.ToImmutable());
                 }
@@ -365,6 +361,17 @@ namespace Cnidaria.Cs
 
             return node;
         }
+        // One element holds the variable, so its address is that of the element
+        private ArrayTypeSymbol GetCellType(TypeSymbol type)
+            => _compilation.CreateArrayType(type is ByRefTypeSymbol byRef ? byRef.ElementType : type, rank: 1);
+        private BoundClosureCellCreationExpression CreateCell(SyntaxNode syntax, TypeSymbol type, BoundExpression value)
+            => new(syntax, GetCellType(type), value);
+        private static TypeSymbol GetCapturedType(Symbol symbol) => symbol switch
+        {
+            LocalSymbol local => local.Type,
+            ParameterSymbol parameter => parameter.Type,
+            _ => throw new NotSupportedException($"Cannot capture '{symbol.Name}'.")
+        };
         protected override BoundStatement RewriteLocalFunctionStatement(BoundLocalFunctionStatement node)
         {
             // A local function has its own 'this', whoever calls it passes the one they have
@@ -398,8 +405,8 @@ namespace Cnidaria.Cs
                 return rewritten;
             }
 
-            var cellInit = new BoundClosureCellCreationExpression(
-                node.Syntax, _cellType, exceptionLocal.Type, new BoundLocalExpression(node.Syntax, exceptionLocal));
+            var cellInit = CreateCell(
+                node.Syntax, exceptionLocal.Type, new BoundLocalExpression(node.Syntax, exceptionLocal));
             var declaration = new BoundLocalDeclarationStatement(node.Syntax, cellLocal.Local, cellInit);
             BoundExpression? filter = rewritten.FilterOpt;
             BoundBlockStatement body = rewritten.Body;
@@ -427,11 +434,45 @@ namespace Cnidaria.Cs
                     ? MakeDefaultValue(node.Syntax, node.Local.Type)
                     : RewriteExpression(node.Initializer);
 
-                var cellInit = new BoundClosureCellCreationExpression(node.Syntax, _cellType, node.Local.Type, init);
+                var cellInit = CreateCell(node.Syntax, node.Local.Type, init);
                 return new BoundLocalDeclarationStatement(node.Syntax, cellLocal.Local, cellInit);
             }
 
             return base.RewriteLocalDeclarationStatement(node);
+        }
+
+        protected override BoundExpression RewriteRefExpression(BoundRefExpression node)
+        {
+            if (!node.DeclaresOperand || node.Operand is not BoundLocalExpression local ||
+                !_cellByCapturedSymbol.TryGetValue(local.Local, out BoundExpression? cell) || cell is not BoundLocalExpression cellLocal)
+            {
+                return base.RewriteRefExpression(node);
+            }
+
+            return new BoundRefExpression(node.Syntax, node.Type, new BoundSequenceExpression(
+                node.Syntax,
+                ImmutableArray<LocalSymbol>.Empty,
+                ImmutableArray.Create<BoundStatement>(DeclareEmptyCell(node.Syntax, local.Local, cellLocal.Local)),
+                new BoundClosureAccessExpression(node.Syntax, local.Local.Type, cellLocal)));
+        }
+
+        private BoundLocalDeclarationStatement DeclareEmptyCell(SyntaxNode syntax, LocalSymbol captured, LocalSymbol cell)
+            => new BoundLocalDeclarationStatement(syntax, cell, CreateCell(syntax, captured.Type, MakeDefaultValue(syntax, captured.Type)));
+
+        protected override BoundExpression RewriteIsPatternExpression(BoundIsPatternExpression node)
+        {
+            if (node.DeclaredLocalOpt is not LocalSymbol local ||
+                !_cellByCapturedSymbol.TryGetValue(local, out BoundExpression? cell) || cell is not BoundLocalExpression cellLocal)
+            {
+                return base.RewriteIsPatternExpression(node);
+            }
+
+            return MatchInto(
+                node,
+                RewriteExpression(node.Operand),
+                new BoundClosureAccessExpression(node.Syntax, local.Type, cellLocal),
+                local.ContainingSymbol!,
+                ImmutableArray.Create<BoundStatement>(DeclareEmptyCell(node.Syntax, local, cellLocal.Local)));
         }
 
         protected override BoundExpression RewriteExpressionCore(BoundExpression node)
@@ -497,7 +538,7 @@ namespace Cnidaria.Cs
                 var cellLocal = new LocalSymbol(
                     name: $"<>cell{_tempId++}_{symbol.Name}",
                     containing: method,
-                    type: _cellType,
+                    type: GetCellType(GetCapturedType(symbol)),
                     locations: ImmutableArray<Location>.Empty);
                 if (!_cellLocalsByCapturedSymbol.TryGetValue(symbol, out List<LocalSymbol>? cellLocals))
                     _cellLocalsByCapturedSymbol.Add(symbol, cellLocals = new List<LocalSymbol>());
@@ -515,7 +556,7 @@ namespace Cnidaria.Cs
                     new LocalFunctionIndexer(declaredFunctions).RewriteNode(body);
                     for (int i = 0; i < externalCaptures.Length; i++)
                     {
-                        BoundExpression cell = new BoundClosureSlotExpression(syntax, _cellType, closureExpr, i);
+                        BoundExpression cell = new BoundClosureSlotExpression(syntax, GetCellType(GetCapturedType(externalCaptures[i])), closureExpr, i);
                         if (declaredFunctions.Count != 0)
                         {
                             LocalSymbol cellLocal = NewCellLocal(externalCaptures[i]);
@@ -537,7 +578,7 @@ namespace Cnidaria.Cs
                     if (symbol is ParameterSymbol parameter)
                     {
                         var init = new BoundParameterExpression(syntax, parameter);
-                        var cellInit = new BoundClosureCellCreationExpression(syntax, _cellType, parameter.Type, init);
+                        var cellInit = CreateCell(syntax, parameter.Type, init);
                         prologue.Add(new BoundLocalDeclarationStatement(syntax, cellLocal, cellInit));
                     }
                 }
@@ -854,10 +895,9 @@ namespace Cnidaria.Cs
             if (node.Method is not LambdaClosureRewriter.ClosureLambdaMethodSymbol closureMethod || closureMethod.CellSlots.Count == 0)
                 return slots;
 
-            TypeSymbol intType = _compilation.GetSpecialType(SpecialType.System_Int32);
             var closure = new BoundParameterExpression(node.Syntax, closureMethod.Parameters[0]);
             foreach ((LocalSymbol cell, int slot) in closureMethod.CellSlots)
-                slots[cell] = new BoundArrayElementAccessExpression(node.Syntax, cell.Type, closure, new BoundLiteralExpression(node.Syntax, intType, slot));
+                slots[cell] = new BoundClosureSlotExpression(node.Syntax, cell.Type, closure, slot);
             return slots;
         }
 
@@ -973,7 +1013,7 @@ namespace Cnidaria.Cs
                 {
                     map[localFunction.LocalFunction] = CreateCaptureInfo(localFunction);
                 }
-                else if (statements[i] is BoundBlockStatement { Syntax: SwitchSectionSyntax } section)
+                else if (statements[i] is BoundBlockStatement section && section.Syntax is SwitchSectionSyntax)
                 {
                     foreach (var (symbol, info) in CollectCaptureInfos(section.Statements))
                         map[symbol] = info;

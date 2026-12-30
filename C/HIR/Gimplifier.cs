@@ -334,7 +334,7 @@ internal sealed class Gimplifier
         CollectLabelRegions(function.Body, ImmutableArray<BoundDeclaration>.Empty);
         if (_declaresVariableArrays && !CanMoveStackBack)
             InitializeStackTop(function.Syntax);
-        if (function.Symbol?.FunctionType is { } functionType)
+        if (function.Symbol?.FunctionType is FunctionType functionType)
         {
             foreach (var parameter in functionType.Parameters)
                 EvaluateVariableLengths(parameter.Type, function.Syntax);
@@ -346,7 +346,7 @@ internal sealed class Gimplifier
             GimpleValue? expression = null;
             var returnType = function.Symbol?.FunctionType?.ReturnType;
             if (returnType.HasValue &&
-                returnType.Value.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Int } &&
+                returnType.Value.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Int &&
                 function.Symbol?.Name == "main")
             {
                 expression = CreateZeroValue(returnType.Value, function.Syntax);
@@ -708,7 +708,7 @@ internal sealed class Gimplifier
 
         switch (type.Type)
         {
-            case ArrayType { Length: long length } array:
+            case ArrayType array when array.Length is long length:
                 if (list.Items.Length < length)
                     return false;
                 for (var i = 0; i < length; i++)
@@ -718,7 +718,7 @@ internal sealed class Gimplifier
                 }
                 return true;
 
-            case TagType { Symbol: { TagKind: TagKind.Struct, IsComplete: true } tag }:
+            case TagType tagType when tagType.Symbol is TagSymbol tag && tag.TagKind == TagKind.Struct && tag.IsComplete:
                 if (list.Items.Length < tag.Fields.Length)
                     return false;
                 for (var i = 0; i < tag.Fields.Length; i++)
@@ -1108,7 +1108,7 @@ internal sealed class Gimplifier
                 cursor = key + 1;
                 return array.Length is not long length || key < length;
 
-            case TagType { Symbol.TagKind: TagKind.Union } union:
+            case TagType union when union.Symbol.TagKind == TagKind.Union:
                 key = union.Symbol.Fields.FirstOrDefault(static field => !field.IsUnnamedBitField)?.Ordinal ?? -1;
                 return key >= 0;
 
@@ -1138,13 +1138,13 @@ internal sealed class Gimplifier
             return null;
         if (slot.Value is not null)
         {
-            if (slot.Value is not GimpleInitializerList { IsByteImage: false } whole)
+            if (slot.Value is not GimpleInitializerList whole || whole.IsByteImage)
                 return null;
             slot.Members = new SortedDictionary<long, InitializerSlot>();
             long cursor = 0;
             foreach (var item in whole.Items)
             {
-                var member = type.Type is TagType { Symbol.TagKind: TagKind.Struct } ? -1 : item.ElementIndex;
+                var member = type.Type is TagType tag && tag.Symbol.TagKind == TagKind.Struct ? -1 : item.ElementIndex;
                 if (member < 0 && !TryNextPositionalMember(type, item, ref cursor, out member))
                     continue;
                 slot.Members[member] = new InitializerSlot { Value = item.Initializer };
@@ -1154,7 +1154,7 @@ internal sealed class Gimplifier
 
         slot.Members ??= new SortedDictionary<long, InitializerSlot>();
         // A union holds the member written last
-        if (type.Type is TagType { Symbol.TagKind: TagKind.Union } && !slot.Members.ContainsKey(key))
+        if (type.Type is TagType tagType && tagType.Symbol.TagKind == TagKind.Union && !slot.Members.ContainsKey(key))
             slot.Members.Clear();
         if (!slot.Members.TryGetValue(key, out var result))
             slot.Members[key] = result = new InitializerSlot();
@@ -1168,7 +1168,7 @@ internal sealed class Gimplifier
 
         var items = ImmutableArray.CreateBuilder<GimpleInitializerListItem>();
         var members = slot.Members ?? new SortedDictionary<long, InitializerSlot>();
-        if (type.Type is TagType { Symbol.TagKind: TagKind.Struct } tag)
+        if (type.Type is TagType tag && tag.Symbol.TagKind == TagKind.Struct)
         {
             var last = members.Count == 0 ? -1 : members.Keys.Max();
             for (var index = 0; index <= last; index++)
@@ -1614,7 +1614,7 @@ internal sealed class Gimplifier
             default:
                 var value = LowerExpression(expression);
                 // A discarded read of a volatile scalar is still an access, the value of a discarded assignment is not read back
-                if (expression is BoundConversionExpression { ConversionKind: BoundConversionKind.LValueToRValue } && value is GimplePlace place &&
+                if (expression is BoundConversionExpression conversion && conversion.ConversionKind == BoundConversionKind.LValueToRValue && value is GimplePlace place &&
                     GimpleTypes.IsVolatileOrAtomic(place.Type) && !GimpleTypes.IsAggregate(place.Type))
                     Materialize(GimplifyReference(place));
                 break;
@@ -1668,7 +1668,7 @@ internal sealed class Gimplifier
             case BoundConditionalExpression conditional:
                 return LowerConditionalExpressionToValue(conditional);
 
-            case BoundSizeofExpression sizeofExpression when sizeofExpression.ConstantValue is null && sizeofExpression.OperandType is { } operandType &&
+            case BoundSizeofExpression sizeofExpression when sizeofExpression.ConstantValue is null && sizeofExpression.OperandType is QualifiedType operandType &&
                                                                 ArrayType.HasVariableSize(operandType):
                 return LowerVariableSizeof(sizeofExpression, operandType);
 
@@ -1988,7 +1988,7 @@ internal sealed class Gimplifier
         }
 
         var operand = LowerExpression(expression.Right);
-        if (expression.ComputationType is { } computation && !SameRepresentation(computation, target.Type))
+        if (expression.ComputationType is QualifiedType computation && !SameRepresentation(computation, target.Type))
         {
             var operation = GimpleOperators.FromBinaryOperator(
                 GimpleOperators.CompoundAssignmentOperator(expression.OperatorToken.Kind), computation, operand.Type);
@@ -2377,7 +2377,7 @@ internal sealed class Gimplifier
         if (expression is BoundBinaryExpression logical && IsLogicalOperator(logical.OperatorToken.Kind))
             return LowerConditionalExpressionToValue(logical);
         if (expression is BoundBinaryExpression comparison && IsComparisonOperator(comparison.OperatorToken.Kind) ||
-            expression is BoundUnaryExpression { OperatorToken.Kind: SyntaxKind.BangToken })
+            expression is BoundUnaryExpression unary && unary.OperatorToken.Kind == SyntaxKind.BangToken)
             return LowerExpression(expression);
 
         GimpleValue value = GimplifyValue(LowerExpression(expression));
@@ -2394,7 +2394,7 @@ internal sealed class Gimplifier
                 => IsSpeculatableTruth(logical.Left) && IsSpeculatableTruth(logical.Right),
             BoundBinaryExpression comparison when IsComparisonOperator(comparison.OperatorToken.Kind)
                 => IsSpeculatableOperand(comparison.Left) && IsSpeculatableOperand(comparison.Right),
-            BoundUnaryExpression { OperatorToken.Kind: SyntaxKind.BangToken } negation => IsSpeculatableTruth(negation.Operand),
+            BoundUnaryExpression negation when negation.OperatorToken.Kind == SyntaxKind.BangToken => IsSpeculatableTruth(negation.Operand),
             _ => IsSpeculatableOperand(expression),
         };
     }
@@ -2537,13 +2537,13 @@ internal sealed class Gimplifier
     {
         BuiltinTypeKind? kind = type.Type switch
         {
-            BuiltinType { BuiltinKind: BuiltinTypeKind.Int or BuiltinTypeKind.UnsignedInt } => BuiltinTypeKind.UnsignedInt,
-            BuiltinType { BuiltinKind: BuiltinTypeKind.Long or BuiltinTypeKind.UnsignedLong } => BuiltinTypeKind.UnsignedLong,
-            BuiltinType { BuiltinKind: BuiltinTypeKind.LongLong or BuiltinTypeKind.UnsignedLongLong } => BuiltinTypeKind.UnsignedLongLong,
+            BuiltinType builtinType when builtinType.BuiltinKind is BuiltinTypeKind.Int or BuiltinTypeKind.UnsignedInt => BuiltinTypeKind.UnsignedInt,
+            BuiltinType builtinType when builtinType.BuiltinKind is BuiltinTypeKind.Long or BuiltinTypeKind.UnsignedLong => BuiltinTypeKind.UnsignedLong,
+            BuiltinType builtinType when builtinType.BuiltinKind is BuiltinTypeKind.LongLong or BuiltinTypeKind.UnsignedLongLong => BuiltinTypeKind.UnsignedLongLong,
             _ when type.Type.Kind == TypeKind.Enum => size == 4 ? BuiltinTypeKind.UnsignedInt : BuiltinTypeKind.UnsignedLongLong,
             _ => null,
         };
-        unsignedType = kind is { } builtin ? _types.Builtin(builtin) : default;
+        unsignedType = kind is BuiltinTypeKind builtin ? _types.Builtin(builtin) : default;
         return kind is not null && _target.SizeOf(unsignedType) == size;
     }
 
@@ -3017,7 +3017,7 @@ internal sealed class Gimplifier
     }
 
     private static bool IsNoReturnCallee(GimpleValue callee)
-        => callee is GimpleSymbolValue { Symbol: FunctionSymbol function } &&
+        => callee is GimpleSymbolValue symbol && symbol.Symbol is FunctionSymbol function &&
            (function.FunctionSpecifiers & FunctionSpecifiers.NoReturn) != 0;
 
     private GimplePlace LowerElementAccessExpression(BoundElementAccessExpression expression)
@@ -3665,9 +3665,9 @@ internal sealed class Gimplifier
 
     private GimpleValue MultiplySizes(GimpleValue left, GimpleValue right, SyntaxNode? syntax)
     {
-        var leftConstant = left is GimpleConstantValue { Value: var a } && IntegerConstantEvaluator.TryConvertConstantToLong(a, out var leftValue) ? leftValue : (long?)null;
-        var rightConstant = right is GimpleConstantValue { Value: var b } && IntegerConstantEvaluator.TryConvertConstantToLong(b, out var rightValue) ? rightValue : (long?)null;
-        if (leftConstant is { } l && rightConstant is { } r)
+        var leftConstant = left is GimpleConstantValue constant && constant.Value is var a && IntegerConstantEvaluator.TryConvertConstantToLong(a, out var leftValue) ? leftValue : (long?)null;
+        var rightConstant = right is GimpleConstantValue gimpleConstant && gimpleConstant.Value is var b && IntegerConstantEvaluator.TryConvertConstantToLong(b, out var rightValue) ? rightValue : (long?)null;
+        if (leftConstant is long l && rightConstant is long r)
             return CreateIntegerConstant(unchecked(l * r), SizeType(), syntax);
         if (leftConstant == 1)
             return right;
@@ -3699,7 +3699,7 @@ internal sealed class Gimplifier
             case BoundConversionExpression conversion when conversion.ConversionKind is BoundConversionKind.Identity or BoundConversionKind.LValueToRValue:
                 return LowerVariableArrayAddress(conversion.Expression);
 
-            case BoundNameExpression { Symbol: { } symbol } when _variableArrays.TryGetValue(symbol, out var address):
+            case BoundNameExpression name when name.Symbol is Symbol symbol && _variableArrays.TryGetValue(symbol, out var address):
                 return address;
 
             case BoundUnaryExpression unary when unary.OperatorToken.Kind == SyntaxKind.StarToken:
@@ -3831,7 +3831,7 @@ internal sealed class Gimplifier
                 RuntimeIntrinsicKind.StackSave => ("__builtin_stack_save", voidPointer, (QualifiedType?)null),
                 _ => ("__builtin_stack_restore", _types.Builtin(BuiltinTypeKind.Void), voidPointer),
             };
-            var parameters = parameterType is { } p
+            var parameters = parameterType is QualifiedType p
                 ? ImmutableArray.Create(new ParameterSymbol("value", p, declaringSyntax: null))
                 : ImmutableArray<ParameterSymbol>.Empty;
             var functionType = _types.FunctionReturning(returnType, parameters, hasPrototype: true, isVariadic: false);

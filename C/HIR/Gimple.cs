@@ -296,6 +296,9 @@ public abstract class GimpleInitializer
     public SyntaxNode? Syntax { get; }
     public QualifiedType TargetType { get; }
 
+    /// <summary>Tells that the object is all zero bytes, which excludes a negative zero</summary>
+    internal abstract bool IsZero { get; }
+
     protected GimpleInitializer(SyntaxNode? syntax, QualifiedType targetType)
     {
         Syntax = syntax;
@@ -307,6 +310,14 @@ public abstract class GimpleInitializer
 public sealed class GimpleExpressionInitializer : GimpleInitializer
 {
     public GimpleValue Expression { get; }
+
+    internal override bool IsZero => Expression is GimpleConstantValue constant && constant.Value is object value && value switch
+    {
+        double number => BitConverter.DoubleToInt64Bits(number) == 0,
+        float number => BitConverter.SingleToInt32Bits(number) == 0,
+        string or GimpleLabelAddress => false,
+        _ => IntegerConstantEvaluator.Bits128(value) == UInt128.Zero
+    };
 
     public GimpleExpressionInitializer(SyntaxNode? syntax, QualifiedType targetType, GimpleValue expression)
         : base(syntax, targetType)
@@ -322,6 +333,8 @@ public sealed class GimpleInitializerList : GimpleInitializer
 
     /// <summary>True when Items are the object's bytes rather than one item per member</summary>
     public bool IsByteImage { get; }
+
+    internal override bool IsZero => Items.All(static item => item.Initializer.IsZero);
 
     public GimpleInitializerList(
         SyntaxNode? syntax,

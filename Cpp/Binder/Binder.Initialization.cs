@@ -143,6 +143,9 @@ internal sealed partial class Binder
             case PointerTypeSymbol or MemberPointerTypeSymbol:
                 return ConvertScalar(new BoundLiteral(syntax, TypeCatalog.Builtin(BuiltinTypeKind.NullPointer), ConstantValue.FromInteger(0)), type);
 
+            case VectorTypeSymbol:
+                return Error(syntax, $"'{type.Unqualified}' has no zero value. An intrinsic makes one.");
+
             default:
                 return type.Type.IsVoid || !RequireDefined(syntax, type)
                     ? new BoundErrorExpression(syntax)

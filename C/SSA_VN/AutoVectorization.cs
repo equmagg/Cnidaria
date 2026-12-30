@@ -303,7 +303,7 @@ internal static class AutoVectorization
                 return false;
             Induction = phi;
             Evolution = new ScalarEvolution(Loop, preheader, Latch, Target, Definitions, test, !trueInside, phi.Result);
-            if (!Invariant(Limit) || Evolution.Analyze(phi.Result) is not Scev { Kind: ScevKind.AddRecurrence } recurrence ||
+            if (!Invariant(Limit) || Evolution.Analyze(phi.Result) is not Scev recurrence || recurrence.Kind != ScevKind.AddRecurrence ||
                 !recurrence.Step.TryGetConstant(out long step) || step != 1)
                 return false;
 
@@ -317,7 +317,7 @@ internal static class AutoVectorization
                 if (phi == Induction || phi.Variable.Kind == GimpleVariableKind.Memory)
                     continue;
                 if (Input(phi, Latch) is not GimpleName next || !Definitions.TryGetValue(next, out GimpleStatementAnnotations? definition) ||
-                    definition.Statement is not GimpleAssignStatement { Operands.Length: 2 } update ||
+                    definition.Statement is not GimpleAssignStatement update || update.Operands.Length != 2 ||
                     !VectorCapabilities.Reduction(update.Subcode, phi.Result.Type) ||
                     ReferenceEquals(update.Operands[0], phi.Result) == ReferenceEquals(update.Operands[1], phi.Result))
                     return false;
@@ -380,7 +380,7 @@ internal static class AutoVectorization
                 return false;
             if (Selections.TryGetValue(name, out GimplePhi? phi))
             {
-                bool selected = phi.Operands.All(operand => operand.Value is not GimpleName { IsUndefined: true } && Vector(operand.Value));
+                bool selected = phi.Operands.All(operand => (operand.Value is not GimpleName gimpleName || !gimpleName.IsUndefined) && Vector(operand.Value));
                 _pending.Remove(name);
                 if (selected)
                     VectorValues.Add(name);
@@ -973,7 +973,7 @@ internal static class VectorCapabilities
 
     public static bool Element(TargetInfo target, QualifiedType type)
         => !GimpleTypes.IsVolatileOrAtomic(type) &&
-            (GimpleTypes.IsIntegerLike(type) && type.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } || GimpleTypes.IsFloating(type)) &&
+            (GimpleTypes.IsIntegerLike(type) && (type.Type is not BuiltinType builtin || builtin.BuiltinKind != BuiltinTypeKind.Bool) || GimpleTypes.IsFloating(type)) &&
             target.SizeOf(type) is 1 or 2 or 4 or 8 &&
             (GimpleTypes.IsFloating(type) || target.SizeOf(type) <= target.RegisterSize) &&
             (!GimpleTypes.IsFloating(type) || target.SizeOf(type) is 4 or 8 &&

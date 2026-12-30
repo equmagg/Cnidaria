@@ -106,7 +106,7 @@ internal sealed class Gimplifier
     private IR.QualifiedType Type(TypeSymbol type)
     {
         type = Concrete(type);
-        if (type is FunctionTypeSymbol { Abi: not ("Rust" or "C" or "C-unwind") } unsupported) throw Unsupported($"ABI '{unsupported.Abi}'");
+        if (type is FunctionTypeSymbol unsupported && unsupported.Abi is not ("Rust" or "C" or "C-unwind")) throw Unsupported($"ABI '{unsupported.Abi}'");
         if (_typeMap.TryGetValue(type.Name, out IR.QualifiedType cached)) return cached;
         IR.QualifiedType result;
         switch (type)
@@ -152,7 +152,7 @@ internal sealed class Gimplifier
                 IR.QualifiedType pointee = Type(indirect.ElementType);
                 result = new IR.QualifiedType(_types.PointerTo(new IR.QualifiedType(pointee.Type, indirect.IsMutable ? IR.TypeQualifiers.None : IR.TypeQualifiers.Const)));
                 break;
-            case SequenceTypeSymbol { Kind: TypeKind.Array, Length: ulong length } sequence:
+            case SequenceTypeSymbol sequence when sequence.Kind == TypeKind.Array && sequence.Length is ulong length:
                 if (length > int.MaxValue) throw Unsupported("Arrays larger than Int32.MaxValue");
                 IR.QualifiedType elementType = Type(sequence.ElementType);
                 result = IR.GimpleTypes.IsVoid(elementType) ? Void : new IR.QualifiedType(_types.ArrayOf(elementType, (long)length));
@@ -1122,7 +1122,7 @@ internal sealed class Gimplifier
 
     private IR.GimpleValue Snapshot(IR.GimpleValue value)
     {
-        if (value is IR.GimpleConstantValue or IR.GimpleTemporaryValue || value is IR.GimpleSymbolValue { Symbol: IR.FunctionSymbol }) return value;
+        if (value is IR.GimpleConstantValue or IR.GimpleTemporaryValue || value is IR.GimpleSymbolValue symbol && symbol.Symbol is IR.FunctionSymbol) return value;
         if (IR.GimpleTypes.IsVoid(value.Type)) return value;
         IR.GimpleTemporaryValue temporary = Temp(value.Type);
         Emit(IR.GimpleAssignStatement.Single(temporary, value));
@@ -1146,9 +1146,9 @@ internal sealed class Gimplifier
         switch (expression)
         {
             case BoundExpression when expression.ConstantValue.HasValue: return Constant(expression.Type, expression.ConstantValue.Value);
-            case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant, ConstantValue.HasValue: true } global }:
+            case BoundVariableExpression variable when variable.Variable is GlobalSymbol global && global.Kind == SymbolKind.Constant && global.ConstantValue.HasValue:
                 return Constant(global.Type, global.ConstantValue.Value);
-            case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } constant }: return Value(Inlined(constant));
+            case BoundVariableExpression variable when variable.Variable is GlobalSymbol constant && constant.Kind == SymbolKind.Constant: return Value(Inlined(constant));
             case BoundVariableExpression variable: return ZeroSized(variable.Type) ? Unit() : Local(variable.Variable);
             case BoundConstantReference reference: return Associated(reference, Value);
             case BoundGenericConstantExpression generic: return GenericConstant(generic);
@@ -1176,14 +1176,14 @@ internal sealed class Gimplifier
             case BoundAsmExpression asm: return InlineAsm(asm);
             case BoundTupleExpression tuple when tuple.Elements.IsEmpty: return Unit();
             case BoundTupleExpression tuple: return Construct(tuple.Type, tuple.Elements.Select((e, i) => (i.ToString(CultureInfo.InvariantCulture), e)), null);
-            case BoundConstructionExpression { Variant: VariantSymbol variant } construction: return Variant((NamedTypeSymbol)construction.Type, variant, construction.Fields);
+            case BoundConstructionExpression construction when construction.Variant is VariantSymbol variant: return Variant((NamedTypeSymbol)construction.Type, variant, construction.Fields);
             case BoundConstructionExpression construction:
                 return Construct(construction.Type, construction.Fields.Select(f => (f.Field.Name, f.Value)), construction.Base);
             case BoundTemporaryExpression temporary: return Temporary(temporary);
             case BoundDiscriminantExpression discriminant: return Convert(Tag(Place(discriminant.Operand)), Type(discriminant.Type));
             case BoundLengthExpression length: return Elements(length.Operand).Length;
             case BoundArrayExpression array: return Array(array);
-            case BoundControlFlowExpression { Kind: BoundNodeKind.Return } control:
+            case BoundControlFlowExpression control when control.Kind == BoundNodeKind.Return:
                 IR.GimpleValue? returned = control.Value is null ? null : Snapshot(Value(control.Value));
                 Emit(new IR.GimpleReturnStatement(_function, returned is null || IR.GimpleTypes.IsVoid(returned.Type) ? null : returned));
                 return Unit();
@@ -1214,14 +1214,14 @@ internal sealed class Gimplifier
                 TypeSymbol dropped = TypeOf(drop.Place);
                 OpenDrop(dropped, ZeroSized(dropped) ? Vacant() : Place(drop.Place), drop.Path, null);
                 break;
-            case BoundLetStatement { Pattern.Variable: VariableSymbol variable } let:
+            case BoundLetStatement let when let.Pattern.Variable is VariableSymbol variable:
                 if (ZeroSized(variable.Type)) { if (let.Initializer is not null) _ = Value(let.Initializer); break; }
                 IR.TypedSymbol symbol = Variable(variable);
                 if (symbol is IR.VariableSymbol local) Emit(new IR.GimpleDeclarationStatement(new IR.GimpleVariableDeclaration(local, local.Type, IR.StorageClass.None)));
                 if (let.Initializer is not null) Emit(IR.GimpleAssignStatement.Single(new IR.GimpleSymbolValue(symbol, symbol.Type), Snapshot(Value(let.Initializer))));
                 break;
             case BoundLabelStatement label: Start(Label(label.Label)); break;
-            case BoundGotoStatement { Condition: null } jump: Emit(new IR.GimpleGotoStatement(Label(jump.Label))); break;
+            case BoundGotoStatement jump when jump.Condition is null: Emit(new IR.GimpleGotoStatement(Label(jump.Label))); break;
             case BoundGotoStatement jump:
                 IR.GimpleValue condition = Snapshot(Value(jump.Condition!));
                 IR.GimpleLabel next = NewLabel();
@@ -1394,7 +1394,7 @@ internal sealed class Gimplifier
         if (value is System.Text.Rune rune) value = rune.Value;
         if (value is bool boolean) value = boolean ? 1 : 0;
         if (value is char c) value = (int)c;
-        if (type is PrimitiveTypeSymbol { Kind: TypeKind.Float, BitWidth: 32 } && value is double floating) value = (float)floating;
+        if (type is PrimitiveTypeSymbol primitiveType && primitiveType.Kind == TypeKind.Float && primitiveType.BitWidth == 32 && value is double floating) value = (float)floating;
         if (value is not (null or int or uint or long or ulong or Int128 or UInt128 or float or double)) throw Unsupported($"Constant value of type '{type}'");
         return new IR.GimpleConstantValue(value, Type(type));
     }
@@ -1419,10 +1419,10 @@ internal sealed class Gimplifier
         switch (expression)
         {
             case BoundFunctionReference: return Scalar(type, Retype(Value(expression), type));
-            case BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Constant } constant }: return Initializer(Inlined(constant));
+            case BoundVariableExpression variable when variable.Variable is GlobalSymbol constant && constant.Kind == SymbolKind.Constant: return Initializer(Inlined(constant));
             case BoundConstantReference reference: return Associated(reference, Initializer);
             case BoundGenericConstantExpression generic: return Scalar(type, GenericConstant(generic));
-            case BoundConversionExpression { Conversion: ConversionKind.ArrayToSliceReference } conversion:
+            case BoundConversionExpression conversion when conversion.Conversion == ConversionKind.ArrayToSliceReference:
                 IR.GimpleInitializer pointer = Initializer(conversion.Operand);
                 ulong length = ((SequenceTypeSymbol)((IndirectTypeSymbol)TypeOf(conversion.Operand)).ElementType).Length!.Value;
                 return Members(type, f => f.Name == "data" ? Scalar(f.Type, Retype(((IR.GimpleExpressionInitializer)pointer).Expression, f.Type)) : Scalar(f.Type, new IR.GimpleConstantValue(length, f.Type)));
@@ -1430,18 +1430,18 @@ internal sealed class Gimplifier
             case BoundConversionExpression conversion:
                 IR.GimpleInitializer operand = Initializer(conversion.Operand);
                 return operand is IR.GimpleExpressionInitializer scalar ? Scalar(type, Retype(scalar.Expression, type)) : operand;
-            case BoundUnaryExpression { Operator: SyntaxKind.AmpersandToken } borrow:
+            case BoundUnaryExpression borrow when borrow.Operator == SyntaxKind.AmpersandToken:
                 if (ZeroSized(borrow.Operand.Type)) return Scalar(type, new IR.GimpleConstantValue(1, type));
-                IR.GimplePlace place = borrow.Operand is BoundVariableExpression { Variable: GlobalSymbol { Kind: SymbolKind.Static } global } ? Symbol(global) : Promote(borrow.Operand);
+                IR.GimplePlace place = borrow.Operand is BoundVariableExpression boundVariable && boundVariable.Variable is GlobalSymbol global && global.Kind == SymbolKind.Static ? Symbol(global) : Promote(borrow.Operand);
                 return Scalar(type, new IR.GimpleAddressOfExpression(place, type));
             case BoundFieldExpression or BoundIndexExpression: return Initializer(Binding.Reduce(expression) ?? throw Unsupported("This constant access"));
             case BoundTupleExpression tuple: return Members(type, f => Initializer(tuple.Elements[int.Parse(f.Name, CultureInfo.InvariantCulture)]));
-            case BoundArrayExpression { RepeatCount: not null } array when array.Elements[0].ConstantValue.Value is BigInteger { IsZero: true } or false:
+            case BoundArrayExpression array when array.RepeatCount is not null && (array.Elements[0].ConstantValue.Value is BigInteger bigInteger && bigInteger.IsZero || array.Elements[0].ConstantValue.Value is false):
                 return new IR.GimpleInitializerList(null, type, []);
             case BoundArrayExpression array:
                 IEnumerable<BoundExpression> elements = array.RepeatCount is null ? array.Elements : Enumerable.Repeat(array.Elements[0], checked((int)((SequenceTypeSymbol)TypeOf(array)).Length!.Value));
                 return new IR.GimpleInitializerList(null, type, elements.Select((e, i) => new IR.GimpleInitializerListItem(null, [], Initializer(e), i)).ToImmutableArray());
-            case BoundConstructionExpression { Variant: VariantSymbol variant } construction:
+            case BoundConstructionExpression construction when construction.Variant is VariantSymbol variant:
                 IR.GimpleValue discriminant = Constant(Discriminant(variant.Enum), variant.Discriminant);
                 if (type.Type is not IR.TagType) return Scalar(type, discriminant);
                 return Members(type, f => f.Name == "tag" ? Scalar(f.Type, discriminant) : Payload(f.Type, variant, construction));
@@ -1474,7 +1474,7 @@ internal sealed class Gimplifier
     private static IR.GimpleValue Retype(IR.GimpleValue address, IR.QualifiedType type) => address switch
     {
         IR.GimpleAddressOfExpression addressOf => new IR.GimpleAddressOfExpression(addressOf.Target, type),
-        IR.GimpleSymbolValue { Symbol: IR.FunctionSymbol } function => new IR.GimpleAddressOfExpression(function, type),
+        IR.GimpleSymbolValue function when function.Symbol is IR.FunctionSymbol => new IR.GimpleAddressOfExpression(function, type),
         _ => address
     };
     private T Associated<T>(BoundConstantReference reference, Func<BoundExpression, T> build)
@@ -1535,7 +1535,7 @@ internal sealed class Gimplifier
         IR.GimpleValue operand = Snapshot(Value(unary.Operand));
         _syntax = unary.Syntax;
         IR.QualifiedType type = Type(unary.Type);
-        if (unary.Operator == SyntaxKind.MinusToken && TypeOf(unary) is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer)
+        if (unary.Operator == SyntaxKind.MinusToken && TypeOf(unary) is PrimitiveTypeSymbol integer && integer.Kind == TypeKind.Integer)
         {
             if (_overflowChecks && integer.IsSigned) Require(IR.GimpleTreeCode.NeExpr, operand, Constant(integer, -(BigInteger.One << (integer.BitWidth - 1))), "panic_const_neg_overflow");
             IR.QualifiedType unsigned = Unsigned(integer);
@@ -1623,7 +1623,7 @@ internal sealed class Gimplifier
             SyntaxKind.GreaterThanToken => IR.GimpleTreeCode.GtExpr, SyntaxKind.GreaterThanEqualsToken => IR.GimpleTreeCode.GeExpr,
             _ => throw Unsupported($"Binary operator '{expression.Operator}'")
         };
-        if (TypeOf(expression.Left) is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer)
+        if (TypeOf(expression.Left) is PrimitiveTypeSymbol integer && integer.Kind == TypeKind.Integer)
         {
             if (code is IR.GimpleTreeCode.TruncDivExpr or IR.GimpleTreeCode.TruncModExpr)
             {
@@ -1694,7 +1694,7 @@ internal sealed class Gimplifier
             Emit(IR.GimpleAssignStatement.Single(result, value));
             return result;
         }
-        if (TypeOf(conversion.Operand).Kind == TypeKind.Float && TypeOf(conversion) is PrimitiveTypeSymbol { Kind: TypeKind.Integer } integer)
+        if (TypeOf(conversion.Operand).Kind == TypeKind.Float && TypeOf(conversion) is PrimitiveTypeSymbol integer && integer.Kind == TypeKind.Integer)
             return SaturatingCast(value, integer);
         return Convert(value, Type(conversion.Type));
     }
@@ -1761,7 +1761,7 @@ internal sealed class Gimplifier
         var result = Temp(type);
         BigInteger minimum = integer.IsSigned ? -(BigInteger.One << (integer.BitWidth - 1)) : BigInteger.Zero;
         BigInteger maximum = (BigInteger.One << (integer.BitWidth - (integer.IsSigned ? 1 : 0))) - 1;
-        IR.GimpleValue Float(BigInteger n) => new IR.GimpleConstantValue(value.Type.Type is IR.BuiltinType { BuiltinKind: IR.BuiltinTypeKind.Float } ? (object)(float)n : (double)n, value.Type);
+        IR.GimpleValue Float(BigInteger n) => new IR.GimpleConstantValue(value.Type.Type is IR.BuiltinType builtin && builtin.BuiltinKind == IR.BuiltinTypeKind.Float ? (object)(float)n : (double)n, value.Type);
         IR.GimpleLabel lower = NewLabel(), upper = NewLabel(), cast = NewLabel(), low = NewLabel(), high = NewLabel(), nan = NewLabel(), done = NewLabel();
         Emit(new IR.GimpleCondStatement(IR.GimpleTreeCode.NeExpr, value, value, nan, lower));
         Start(lower);

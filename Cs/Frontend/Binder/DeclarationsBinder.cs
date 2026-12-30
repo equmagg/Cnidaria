@@ -175,14 +175,14 @@ namespace Cnidaria.Cs
             for (int i = 0; i < members.Length; i++)
             {
                 bool isStaticEvent = members[i] is SourceEventSymbol declaredEvent && declaredEvent.IsStatic;
-                if (!isStaticEvent && members[i] is not (SourceFieldSymbol { IsStatic: true, IsConst: false } or SourcePropertySymbol { IsStatic: true }))
+                if (!isStaticEvent && (members[i] is not SourceFieldSymbol sourceField || !sourceField.IsStatic || sourceField.IsConst) && (members[i] is not SourcePropertySymbol sourceProperty || !sourceProperty.IsStatic))
                     continue;
 
                 var declRefs = members[i].DeclaringSyntaxReferences;
                 if (declRefs.IsDefaultOrEmpty)
                     continue;
 
-                if (declRefs[0].Node is VariableDeclaratorSyntax { Initializer: not null } or PropertyDeclarationSyntax { Initializer: not null })
+                if (declRefs[0].Node is VariableDeclaratorSyntax variableDeclarator && variableDeclarator.Initializer is not null || declRefs[0].Node is PropertyDeclarationSyntax propertyDeclaration && propertyDeclaration.Initializer is not null)
                 {
                     needsCctor = true;
                     break;
@@ -221,7 +221,7 @@ namespace Cnidaria.Cs
             var members = type.GetMembers();
             for (int i = 0; i < members.Length; i++)
             {
-                if (members[i] is MethodSymbol { IsConstructor: true, IsStatic: false })
+                if (members[i] is MethodSymbol methodSymbol && methodSymbol.IsConstructor && !methodSymbol.IsStatic)
                     hasAnyInstanceCtor = true;
             }
             var voidType = _types.GetSpecialType(SpecialType.System_Void);
@@ -241,11 +241,11 @@ namespace Cnidaria.Cs
             for (int i = 0; i < members.Length; i++)
             {
                 bool isInstanceEvent = members[i] is SourceEventSymbol declaredEvent && !declaredEvent.IsStatic;
-                if (!isInstanceEvent && members[i] is not (SourceFieldSymbol { IsStatic: false } or SourcePropertySymbol { IsStatic: false }))
+                if (!isInstanceEvent && (members[i] is not SourceFieldSymbol sourceField || sourceField.IsStatic) && (members[i] is not SourcePropertySymbol sourceProperty || sourceProperty.IsStatic))
                     continue;
                 var declRefs = members[i].DeclaringSyntaxReferences;
                 if (!declRefs.IsDefaultOrEmpty &&
-                    declRefs[0].Node is VariableDeclaratorSyntax { Initializer: not null } or PropertyDeclarationSyntax { Initializer: not null })
+                    (declRefs[0].Node is VariableDeclaratorSyntax variableDeclarator && variableDeclarator.Initializer is not null || declRefs[0].Node is PropertyDeclarationSyntax propertyDeclaration && propertyDeclaration.Initializer is not null))
                 {
                     _diagnostics.Add(new Diagnostic(
                         "CN_STRUCTINIT001",
@@ -1248,7 +1248,7 @@ namespace Cnidaria.Cs
                     new Location(tree, syntax.Span)));
                 return;
             }
-            if (syntax.ParameterList is not { Parameters.Count: 1 } parameterList)
+            if (syntax.ParameterList is not ParameterListSyntax parameterList || parameterList.Parameters.Count != 1)
                 return;
 
             int ordinal = _extensionBlockCounts.TryGetValue(container, out int count) ? count : 0;
@@ -2151,12 +2151,12 @@ namespace Cnidaria.Cs
                     string? name = attribute.Name switch
                     {
                         IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
-                        QualifiedNameSyntax { Right: IdentifierNameSyntax right } => right.Identifier.ValueText,
+                        QualifiedNameSyntax qualifiedName when qualifiedName.Right is IdentifierNameSyntax right => right.Identifier.ValueText,
                         _ => null,
                     };
                     if (name is "IndexerName" or "IndexerNameAttribute" &&
-                        attribute.ArgumentList is { Arguments.Count: 1 } arguments &&
-                        arguments.Arguments[0].Expression is LiteralExpressionSyntax { LiteralToken.Value: string value })
+                        attribute.ArgumentList is AttributeArgumentListSyntax arguments && arguments.Arguments.Count == 1 &&
+                        arguments.Arguments[0].Expression is LiteralExpressionSyntax literal && literal.LiteralToken.Value is string value)
                     {
                         return value;
                     }

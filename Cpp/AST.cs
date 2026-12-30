@@ -3,10 +3,11 @@ using System.Collections.Immutable;
 namespace Cnidaria.Cpp;
 
 ///<summary>Contains the translation unit and the diagnostics of the lexer and parser</summary>
-public sealed class ParseResult(TranslationUnitSyntax root, ImmutableArray<C.SyntaxDiagnostic> diagnostics)
+public sealed class ParseResult(TranslationUnitSyntax root, ImmutableArray<C.SyntaxDiagnostic> diagnostics, bool declaresRiscVVectorIntrinsics = false)
 {
     public TranslationUnitSyntax Root { get; } = root;
     public ImmutableArray<C.SyntaxDiagnostic> Diagnostics { get; } = diagnostics;
+    public bool DeclaresRiscVVectorIntrinsics { get; } = declaresRiscVVectorIntrinsics;
 }
 
 ///<summary>Base class for parsed source constructs</summary>

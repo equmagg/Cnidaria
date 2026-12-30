@@ -409,13 +409,23 @@ namespace Internal.Runtime
             }
         }
 
-        // The code generators emit the interface list and vtable pointers after the head, then this field if the type has a finalizer
         internal IntPtr FinalizerCode
         {
             get
             {
-                return *(IntPtr*)((byte*)Unsafe.AsPointer(ref this) + sizeof(MethodTable) + 2 * sizeof(void*));
+                uint offset = GetFieldOffset(EETypeField.ETF_Finalizer);
+
+                if (IsDynamicType || !SupportsRelativePointers)
+                    return GetField<Pointer>(offset).Value;
+
+                return GetField<RelativePointer>(offset).Value;
             }
+#if TYPE_LOADER_IMPLEMENTATION
+            set
+            {
+                GetField<IntPtr>(EETypeField.ETF_Finalizer) = value;
+            }
+#endif
         }
 
         internal bool IsNullable

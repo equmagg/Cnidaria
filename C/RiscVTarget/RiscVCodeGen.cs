@@ -193,7 +193,7 @@ public sealed class RiscVCodeGenerator
                 {
                     LirInstruction load = block.Instructions[i - 1];
                     LirInstruction conversion = block.Instructions[i];
-                    if (load is { Kind: LirInstructionKind.Load, Result: LirVirtualRegister loaded } && IsPlainInteger(loaded.Type) && !IsPointerLike(loaded.Type) &&
+                    if (load.Kind == LirInstructionKind.Load && load.Result is LirVirtualRegister loaded && IsPlainInteger(loaded.Type) && !IsPointerLike(loaded.Type) &&
                         _target.SizeOf(loaded.Type) == 4 && !GimpleTypes.IsSigned(loaded.Type, _target) && uses.GetValueOrDefault(loaded) == 1 &&
                         conversion.Kind is LirInstructionKind.Convert or LirInstructionKind.Cast && conversion.Operands.Length == 1 &&
                         ReferenceEquals(conversion.Operands[0].Register, loaded) && conversion.Result is LirVirtualRegister widened &&
@@ -221,7 +221,7 @@ public sealed class RiscVCodeGenerator
         public bool PassesLowBits(LirInstruction instruction)
             => instruction.Kind is LirInstructionKind.Convert or LirInstructionKind.Cast && instruction.Result is LirVirtualRegister result &&
                instruction.Operands.Length == 1 && IsPlainInteger(result.Type) && IsPlainInteger(instruction.Operands[0].Type) &&
-               result.Type.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } &&
+               (result.Type.Type is not BuiltinType builtin || builtin.BuiltinKind != BuiltinTypeKind.Bool) &&
                Of(result) <= Math.Min(_target.SizeOf(instruction.Operands[0].Type), _target.SizeOf(result.Type)) * 8;
 
         private bool DemandWhole(LirOperand? operand)
@@ -274,7 +274,7 @@ public sealed class RiscVCodeGenerator
                     // Narrowing extends again from the low bits of the narrower type, widening may lean on the source being extended already
                     int resultBits = _target.SizeOf(result.Type) * 8;
                     return PassesLowBits(instruction) ? demanded
-                        : _target.SizeOf(instruction.Operands[0].Type) * 8 > resultBits && result.Type.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } ? resultBits
+                        : _target.SizeOf(instruction.Operands[0].Type) * 8 > resultBits && (result.Type.Type is not BuiltinType builtin || builtin.BuiltinKind != BuiltinTypeKind.Bool) ? resultBits
                         : RegisterBits;
                 case LirInstructionKind.Copy:
                     return _target.SizeOf(instruction.Operands[0].Type) == _target.SizeOf(result.Type) ? demanded : RegisterBits;
@@ -528,13 +528,13 @@ public sealed class RiscVCodeGenerator
 
         private bool IsBitInteger(QualifiedType type)
             => IsIntegerLike(type) && !IsPointerLike(type) && !IsFloatType(type) && !IsRiscVVectorType(type) &&
-               type.Type is not BuiltinType { BuiltinKind: BuiltinTypeKind.Bool } && _target.SizeOf(type) <= _target.RegisterSize;
+               (type.Type is not BuiltinType builtin || builtin.BuiltinKind != BuiltinTypeKind.Bool) && _target.SizeOf(type) <= _target.RegisterSize;
 
         private static bool IsRegister(LirOperand? operand)
-            => operand is { Kind: LirOperandKind.Register, Register: LirVirtualRegister };
+            => operand?.Kind == LirOperandKind.Register && operand.Register is LirVirtualRegister;
 
         private static bool IsInteger(LirOperand? operand)
-            => operand is { Kind: LirOperandKind.Immediate } && operand.Immediate is not string && !IsFloatType(operand.Type);
+            => operand?.Kind == LirOperandKind.Immediate && operand.Immediate is not string && !IsFloatType(operand.Type);
 
         private static bool IsOne(LirOperand? operand)
             => IsInteger(operand) && ConvertIntegerConstant(operand!.Immediate) == 1;
@@ -671,7 +671,7 @@ public sealed class RiscVCodeGenerator
         private static bool HasComputedBase(LirAddress address)
             => address.Kind switch
             {
-                LirAddressKind.Indirect => address.BaseOperand is not { Kind: LirOperandKind.Register },
+                LirAddressKind.Indirect => address.BaseOperand?.Kind != LirOperandKind.Register,
                 LirAddressKind.Field or LirAddressKind.Element => address.BaseAddress is null || HasComputedBase(address.BaseAddress),
                 _ => false,
             };
@@ -681,7 +681,7 @@ public sealed class RiscVCodeGenerator
             => address.Kind switch
             {
                 LirAddressKind.StackSlot or LirAddressKind.Symbol => ScratchClass.None,
-                LirAddressKind.Indirect => address.BaseOperand is { Kind: LirOperandKind.Register } ? ScratchClass.None : ScratchClass.General,
+                LirAddressKind.Indirect => address.BaseOperand?.Kind == LirOperandKind.Register ? ScratchClass.None : ScratchClass.General,
                 LirAddressKind.Field when address.BaseAddress is not null => AddressNeeds(address.BaseAddress),
                 LirAddressKind.Element when address.BaseAddress is not null =>
                     address.Index is null || address.Index.Kind == LirOperandKind.Immediate
@@ -695,7 +695,7 @@ public sealed class RiscVCodeGenerator
         private static bool IsIndexed(LirAddress address)
             => address.Kind switch
             {
-                LirAddressKind.Element => address.Index is { Kind: not LirOperandKind.Immediate } || address.BaseAddress is not null && IsIndexed(address.BaseAddress),
+                LirAddressKind.Element => address.Index is not null && address.Index.Kind != LirOperandKind.Immediate || address.BaseAddress is not null && IsIndexed(address.BaseAddress),
                 LirAddressKind.Field => address.BaseAddress is not null && IsIndexed(address.BaseAddress),
                 _ => false,
             };
@@ -818,7 +818,7 @@ public sealed class RiscVCodeGenerator
     {
         foreach (var register in function.VirtualRegisters)
         {
-            if (register.Type.Type is RVVectorType { IsMask: true } or VectorType { IsMask: true })
+            if (register.Type.Type is RVVectorType vector && vector.IsMask || register.Type.Type is VectorType vectorType && vectorType.IsMask)
                 return true;
         }
 
@@ -1048,7 +1048,7 @@ public sealed class RiscVCodeGenerator
                 var size = GetGlobalStorageSize(definition.Type);
                 var alignment = Math.Max(_target.AlignOf(definition.Type), (definition.Symbol as VariableSymbol)?.Alignment ?? 1);
                 var binding = internalLinkage ? RVObjectSymbolBinding.Local : RVObjectSymbolBinding.Global;
-                if (strongDefinition is null)
+                if (strongDefinition is null || strongDefinition.Initializer!.IsZero && !IsReadOnlyGlobal(definition))
                 {
                     var offset = _bss.Allocate(size, alignment);
                     _bss.DefineSymbol(
@@ -1057,7 +1057,7 @@ public sealed class RiscVCodeGenerator
                         size,
                         binding,
                         _symbols,
-                        isTentative: !internalLinkage);
+                        isTentative: strongDefinition is null && !internalLinkage);
                     continue;
                 }
 
@@ -1072,7 +1072,7 @@ public sealed class RiscVCodeGenerator
     }
 
     private int GetGlobalStorageSize(QualifiedType type)
-        => type.Type is ArrayType { Length: null } incompleteArray
+        => type.Type is ArrayType incompleteArray && incompleteArray.Length is null
             ? Math.Max(1, _target.SizeOf(incompleteArray.ElementType))
             : Math.Max(1, _target.SizeOf(type));
 
@@ -1619,7 +1619,7 @@ public sealed class RiscVCodeGenerator
         => (type.Type.Kind is TypeKind.Builtin or TypeKind.Enum) && !IsFloatType(type) && !IsVoid(type);
 
     private static bool IsVoid(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
     private static bool IsPointerLike(QualifiedType type)
         => type.Type.Kind is TypeKind.Pointer or TypeKind.Array or TypeKind.Function;
@@ -1631,7 +1631,7 @@ public sealed class RiscVCodeGenerator
         => IsFloat32(type) || IsFloat64(type);
 
     private static bool IsFloat32(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Float;
 
     private static bool IsFloat64(QualifiedType type)
         => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;
@@ -1982,7 +1982,7 @@ public sealed class RiscVCodeGenerator
                 if (!saved)
                     continue;
                 var encoded = (RVRegister)(int)register;
-                if (leaving is { } transfer && (transfer.Rs1 == encoded || transfer.Rs2 == encoded))
+                if (leaving is RVInstruction transfer && (transfer.Rs1 == encoded || transfer.Rs2 == encoded))
                     throw new InvalidOperationException(
                         $"A branch at LIR position {_currentInstructionPosition} of '{_functionLabel}' reads a borrowed register.");
                 EmitRaw(RVInstruction.I(SpillLoadOpcode(register), encoded, (RVRegister)(int)FrameBase, offset));
@@ -3861,7 +3861,7 @@ public sealed class RiscVCodeGenerator
 
             if (sourceWide)
             {
-                if (instruction.Result.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+                if (instruction.Result.Type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Bool)
                 {
                     var destination = GetWritableRegister(instruction.Result, GpScratch0);
                     var nonZero = EmitStackBackedScalarNonZero(source, instruction);
@@ -4851,7 +4851,15 @@ public sealed class RiscVCodeGenerator
                 throw Unsupported(instruction, "Invalid addressof instruction.");
 
             var dst = GetWritableRegister(instruction.Result, GpScratch0);
-            MaterializeAddress(instruction.Address, dst);
+            if (instruction.IsScaledSum)
+            {
+                LirAddress sum = instruction.Address;
+                EmitAddScaledIndex(dst, LoadOperand(sum.BaseAddress!.BaseOperand!, GpScratch1), sum.Index!, sum.Scale, GpScratch2, GpScratch3);
+            }
+            else
+            {
+                MaterializeAddress(instruction.Address, dst);
+            }
             StoreWritableRegisterIfSpilled(instruction.Result, dst);
         }
 
@@ -7344,7 +7352,7 @@ public sealed class RiscVCodeGenerator
             int scalableCursor = _allocation.Frame.ScalableSpillCount;
             foreach (var copy in copies)
             {
-                if (copy.Destination.Type.Type is VectorType { IsScalable: true })
+                if (copy.Destination.Type.Type is VectorType vector && vector.IsScalable)
                 {
                     var source = LoadOperand(copy.Source, VecScratch0);
                     StoreRegisterToFrame(source, StackFrameMap.ScalableOffset(scalableCursor++), copy.Destination.Type);
@@ -7370,7 +7378,7 @@ public sealed class RiscVCodeGenerator
             scalableCursor = _allocation.Frame.ScalableSpillCount;
             foreach (var copy in copies)
             {
-                if (copy.Destination.Type.Type is VectorType { IsScalable: true })
+                if (copy.Destination.Type.Type is VectorType vector && vector.IsScalable)
                 {
                     var destination = GetWritableRegister(copy.Destination, VecScratch0);
                     LoadRegisterFromFrame(destination, StackFrameMap.ScalableOffset(scalableCursor++), copy.Destination.Type);
@@ -7400,7 +7408,7 @@ public sealed class RiscVCodeGenerator
                 return false;
             if (copy.Source.Kind is LirOperandKind.Void or LirOperandKind.None)
                 return false;
-            if (copy.Source.Kind == LirOperandKind.Register && copy.Source.Register is { RegisterClass: LirRegisterClass.Void or LirRegisterClass.Memory })
+            if (copy.Source.Kind == LirOperandKind.Register && copy.Source.Register?.RegisterClass is LirRegisterClass.Void or LirRegisterClass.Memory)
                 return false;
             return !ReferencesSamePhysicalStorage(copy.Source, copy.Destination);
         }
@@ -7686,7 +7694,7 @@ public sealed class RiscVCodeGenerator
 
         private int VirtualRegisterHomeOffset(LirVirtualRegister register)
         {
-            if (register.HomeSlot is { } home)
+            if (register.HomeSlot is LirStackSlot home)
                 return _allocation.Frame.StackSlotOffsets[home];
 
             var alloc = _allocation[register];
@@ -8357,7 +8365,7 @@ public sealed class RiscVCodeGenerator
 
         private void LoadRegisterFromFrame(MachineRegister destination, int offset, QualifiedType type)
         {
-            if (type.Type is VectorType { IsScalable: true })
+            if (type.Type is VectorType vector && vector.IsScalable)
                 Emit(RVInstruction.Vl(RVInstrKind.Vl1re8V, ToVectorRegister(destination), ToRegister(ScalableSlotAddress(offset))));
             else
                 LoadFromMemory(destination, FrameBase, offset, Math.Min(SizeOfRegisterType(type), SizeOf(type)), IsCanonicallySignExtended(type));
@@ -8365,7 +8373,7 @@ public sealed class RiscVCodeGenerator
 
         private void StoreRegisterToFrame(MachineRegister source, int offset, QualifiedType type)
         {
-            if (type.Type is VectorType { IsScalable: true })
+            if (type.Type is VectorType vector && vector.IsScalable)
                 Emit(RVInstruction.Vs(RVInstrKind.Vs1rV, ToVectorRegister(source), ToRegister(ScalableSlotAddress(offset))));
             else
                 StoreToMemory(source, FrameBase, offset, Math.Min(SizeOfRegisterType(type), SizeOf(type)));
@@ -9722,7 +9730,7 @@ public sealed class RiscVCodeGenerator
 
         public bool EndsWithoutFallthrough
             => CurrentLabel.Length == 0 && _instructions.Count != 0 &&
-               _instructions[^1] is { Opcode: RVInstrKind.Jal or RVInstrKind.Jalr, Rd: RVRegister.X0 };
+               _instructions[^1].Opcode is RVInstrKind.Jal or RVInstrKind.Jalr && _instructions[^1].Rd == RVRegister.X0;
 
         public void EmitAssembly(string text, string labelPrefix, RVTarget target)
         {

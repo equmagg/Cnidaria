@@ -13,6 +13,22 @@ using System.Threading.Tasks.Sources;
 
 namespace System.Runtime.CompilerServices
 {
+    /// <summary>
+    /// This interface is required for types that want to be indexed into by dynamic patterns.
+    /// </summary>
+    public interface ITuple
+    {
+        /// <summary>
+        /// The number of positions in this data structure.
+        /// </summary>
+        int Length { get; }
+
+        /// <summary>
+        /// Get the element at position <param name="index"/>.
+        /// </summary>
+        object? this[int index] { get; }
+    }
+
     public sealed class ConditionalWeakTable<TKey, 
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] TValue> : IEnumerable<KeyValuePair<TKey, TValue>>
         where TKey : class
@@ -1119,12 +1135,6 @@ namespace System.Runtime.CompilerServices
             return x.Equals(y);
         }
 
-        [MethodImpl(MethodImplOptions.InternalCall)]
-        internal static bool IsKnownConstant(int value)
-        {
-            return false; // to do
-        }
-
         internal static ref byte GetRawData(this object obj) =>
             ref Unsafe.As<RawData>(obj).Data;
 
@@ -1140,6 +1150,9 @@ namespace System.Runtime.CompilerServices
 
         [Intrinsic]
         internal static bool IsKnownConstant(char t) => false;
+
+        [Intrinsic]
+        internal static bool IsKnownConstant(int t) => false;
 
         [Intrinsic]
         internal static bool IsKnownConstant<T>(T t) where T : struct => false;
@@ -1847,17 +1860,22 @@ namespace System.Runtime.CompilerServices
     public sealed class SwitchExpressionException : InvalidOperationException
     {
         public SwitchExpressionException()
-            : base() { }
+            : base(SR.Arg_SwitchExpressionException) { }
+
+        public SwitchExpressionException(Exception? innerException) :
+            base(SR.Arg_SwitchExpressionException, innerException)
+        {
+        }
 
         public SwitchExpressionException(object? unmatchedValue) : this()
         {
             UnmatchedValue = unmatchedValue;
         }
 
-        public SwitchExpressionException(string? message) : base(message) { }
+        public SwitchExpressionException(string? message) : base(message ?? SR.Arg_SwitchExpressionException) { }
 
         public SwitchExpressionException(string? message, Exception? innerException)
-            : base(message, innerException) { }
+            : base(message ?? SR.Arg_SwitchExpressionException, innerException) { }
 
         public object? UnmatchedValue { get; }
 
@@ -1870,7 +1888,8 @@ namespace System.Runtime.CompilerServices
                     return base.Message;
                 }
 
-                return base.Message + Environment.NewLine;
+                string valueMessage = SR.Format(SR.SwitchExpressionException_UnmatchedValue, UnmatchedValue);
+                return base.Message + Environment.NewLine + valueMessage;
             }
         }
     }

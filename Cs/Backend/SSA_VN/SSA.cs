@@ -425,7 +425,7 @@ namespace Cnidaria.Cs
             VarIndex >= 0 &&
             !AddressExposed &&
             !MemoryAliased &&
-            LocalDescriptor is { CanBeSsaRenamedAsScalar: true };
+            LocalDescriptor?.CanBeSsaRenamedAsScalar == true;
     }
     internal readonly struct SsaPhiInput
     {
@@ -1829,7 +1829,7 @@ namespace Cnidaria.Cs
             void VisitStore(GenTree node)
             {
                 if (SsaSlotHelpers.TryGetDirectStoreSlot(node, out var storeSlot) &&
-                    node.LocalDescriptor is { IsImplicitByRef: true } &&
+                    node.LocalDescriptor?.IsImplicitByRef == true &&
                     node.Operands.Length != 0 &&
                     MayBeLocalStorageByRefValue(node.Operands[0], aliases))
                 {
@@ -1840,7 +1840,7 @@ namespace Cnidaria.Cs
                 if (SsaSlotHelpers.TryGetLocalFieldAccess(node, out var fieldAccess) &&
                     fieldAccess.IsDefinition &&
                     fieldAccess.IsPromotedFieldAccess &&
-                    DescriptorForFieldAccess(fieldAccess, node) is { IsImplicitByRef: true } &&
+                    DescriptorForFieldAccess(fieldAccess, node)?.IsImplicitByRef == true &&
                     node.Operands.Length >= 2 &&
                     MayBeLocalStorageByRefValue(node.Operands[1], aliases))
                 {
@@ -1914,14 +1914,14 @@ namespace Cnidaria.Cs
                 if (SsaSlotHelpers.TryGetDirectLoadSlot(node, out _) ||
                     SsaSlotHelpers.TryGetDirectStoreSlot(node, out _))
                 {
-                    if (node.LocalDescriptor is { HasPromotedStructFields: true, HasPromotionSync: false } descriptor)
+                    if (node.LocalDescriptor is GenLocalDescriptor descriptor && descriptor.HasPromotedStructFields && !descriptor.HasPromotionSync)
                         blocked.Add(descriptor.LclNum);
                 }
 
                 if (SsaSlotHelpers.TryGetAddressExposedSlot(node, out _) &&
                     (parent is null || !SsaSlotHelpers.IsContainedLocalFieldAddressUse(parent, operandIndex)))
                 {
-                    if (node.LocalDescriptor is { HasPromotedStructFields: true } descriptor)
+                    if (node.LocalDescriptor is GenLocalDescriptor descriptor && descriptor.HasPromotedStructFields)
                         blocked.Add(descriptor.LclNum);
                 }
 

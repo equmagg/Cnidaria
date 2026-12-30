@@ -385,10 +385,10 @@ namespace Cnidaria.Python
 
                     foreach (var alias in targets.DescendantNodeChildren(SyntaxKind.ImportAlias))
                     {
-                        var importedName = Node(alias, 0) is { } nameNode
+                        var importedName = Node(alias, 0) is SyntaxNode nameNode
                             ? FirstToken(nameNode, SyntaxKind.IdentifierToken)
                             : Token(alias, 0);
-                        if (importedName is { Kind: SyntaxKind.IdentifierToken } token &&
+                        if (importedName is SyntaxToken token && token.Kind == SyntaxKind.IdentifierToken &&
                             token.Text == "annotations")
                             return true;
                     }
@@ -571,7 +571,7 @@ namespace Cnidaria.Python
                 if (unwrappedTarget?.Kind == SyntaxKind.NameExpression)
                 {
                     var token = Token(unwrappedTarget, 0);
-                    if (token is { } name)
+                    if (token is SyntaxToken name)
                     {
                         if (isSimpleName)
                         {
@@ -621,7 +621,7 @@ namespace Cnidaria.Python
                 if (target?.Kind == SyntaxKind.NameExpression)
                 {
                     var token = Token(target, 0);
-                    if (token is { } name)
+                    if (token is SyntaxToken name)
                         AddDefinition(_current, name, SymbolFlags.Local, SymbolOccurrenceKind.Definition);
                 }
                 else
@@ -760,7 +760,7 @@ namespace Cnidaria.Python
                     return;
 
                 var star = FirstToken(targets, SyntaxKind.StarToken);
-                if (star is { } starToken)
+                if (star is SyntaxToken starToken)
                 {
                     if (_current.Kind != SymbolTableKind.Module)
                     {
@@ -780,7 +780,7 @@ namespace Cnidaria.Python
             private void BindImportAlias(SyntaxNode alias)
             {
                 var aliasToken = Token(alias, 2);
-                if (aliasToken is { Kind: SyntaxKind.IdentifierToken } explicitAlias)
+                if (aliasToken is SyntaxToken explicitAlias && explicitAlias.Kind == SyntaxKind.IdentifierToken)
                 {
                     AddDefinition(_current, explicitAlias, SymbolFlags.Imported, SymbolOccurrenceKind.Import);
                     return;
@@ -793,18 +793,18 @@ namespace Cnidaria.Python
                 else
                 {
                     var token = Token(alias, 0);
-                    if (token is { Kind: SyntaxKind.IdentifierToken })
+                    if (token?.Kind == SyntaxKind.IdentifierToken)
                         bindingToken = token;
                 }
 
-                if (bindingToken is { } binding)
+                if (bindingToken is SyntaxToken binding)
                     AddDefinition(_current, binding, SymbolFlags.Imported, SymbolOccurrenceKind.Import);
             }
 
             private void VisitTypeAlias(SyntaxNode node)
             {
                 var name = Token(node, 1);
-                if (name is { } aliasName)
+                if (name is SyntaxToken aliasName)
                     AddDefinition(_current, aliasName, SymbolFlags.Local, SymbolOccurrenceKind.Definition);
 
                 var typeParameters = Node(node, 2);
@@ -854,7 +854,7 @@ namespace Cnidaria.Python
             private void VisitFor(SyntaxNode node)
             {
                 var asyncToken = Token(node, 0);
-                if (asyncToken is { Kind: SyntaxKind.AsyncKeyword })
+                if (asyncToken?.Kind == SyntaxKind.AsyncKeyword)
                     ValidateAsyncContext(node.Span);
 
                 VisitTarget(Node(node, 2), TargetContext.Store);
@@ -869,7 +869,7 @@ namespace Cnidaria.Python
             private void VisitFunction(SyntaxNode node)
             {
                 var name = Token(node, 3);
-                if (name is not { } nameToken)
+                if (name is not SyntaxToken nameToken)
                     return;
 
                 AddDefinition(_current, nameToken, SymbolFlags.Local, SymbolOccurrenceKind.Definition);
@@ -922,7 +922,7 @@ namespace Cnidaria.Python
                     node,
                     privateName: definingTable.PrivateName,
                     explicitParent: semanticParent);
-                function.IsCoroutine = Token(node, 1) is { Kind: SyntaxKind.AsyncKeyword };
+                function.IsCoroutine = Token(node, 1)?.Kind == SyntaxKind.AsyncKeyword;
                 BindParameters(parametersNode, function);
                 function.HasDocString = HasDocString(Node(node, 11));
                 VisitNode(Node(node, 11));
@@ -940,7 +940,7 @@ namespace Cnidaria.Python
             private void VisitClass(SyntaxNode node)
             {
                 var name = Token(node, 2);
-                if (name is not { } nameToken)
+                if (name is not SyntaxToken nameToken)
                     return;
 
                 AddDefinition(_current, nameToken, SymbolFlags.Local, SymbolOccurrenceKind.Definition);
@@ -993,7 +993,7 @@ namespace Cnidaria.Python
 
             private void VisitWith(SyntaxNode node)
             {
-                if (Token(node, 0) is { Kind: SyntaxKind.AsyncKeyword })
+                if (Token(node, 0)?.Kind == SyntaxKind.AsyncKeyword)
                     ValidateAsyncContext(node.Span);
 
                 VisitConditional(() =>
@@ -1026,7 +1026,7 @@ namespace Cnidaria.Python
             {
                 VisitExpression(Node(node, 2));
                 var name = Token(node, 4);
-                if (name is { Kind: SyntaxKind.IdentifierToken } token)
+                if (name is SyntaxToken token && token.Kind == SyntaxKind.IdentifierToken)
                     AddDefinition(_current, token, SymbolFlags.Local, SymbolOccurrenceKind.Definition);
                 VisitNode(Node(node, 6));
             }
@@ -1070,7 +1070,7 @@ namespace Cnidaria.Python
                     case SyntaxKind.NameExpression:
                         {
                             var name = Token(node, 0);
-                            if (name is { } token && !_current.InUnevaluatedAnnotation)
+                            if (name is SyntaxToken token && !_current.InUnevaluatedAnnotation)
                             {
                                 AddUse(_current, token);
                                 if (token.Text == "super" && IsFunctionLike(_current))
@@ -1100,7 +1100,7 @@ namespace Cnidaria.Python
                         break;
                     case SyntaxKind.KeywordArgument:
                         {
-                            if (Token(node, 0) is { } keyword)
+                            if (Token(node, 0) is SyntaxToken keyword)
                                 ValidateStoreName(keyword);
                             VisitExpression(Node(node, 2));
                             break;
@@ -1178,7 +1178,7 @@ namespace Cnidaria.Python
                     return;
                 }
 
-                if (target is not { } token)
+                if (target is not SyntaxToken token)
                 {
                     VisitExpression(Node(node, 2));
                     return;
@@ -1311,7 +1311,7 @@ namespace Cnidaria.Python
             {
                 var isUnparenthesizedGenerator =
                     node.Kind == SyntaxKind.GeneratorExpression &&
-                    Token(node, 0) is not { Kind: SyntaxKind.LeftParenthesisToken };
+                    Token(node, 0)?.Kind != SyntaxKind.LeftParenthesisToken;
                 var elementIndex = isUnparenthesizedGenerator ? 0 : 1;
                 var clausesIndex = isUnparenthesizedGenerator ? 1 : 2;
 
@@ -1384,7 +1384,7 @@ namespace Cnidaria.Python
                 {
                     if (clause.Kind == SyntaxKind.ForComprehensionClause)
                     {
-                        if (Token(clause, 0) is { Kind: SyntaxKind.AsyncKeyword })
+                        if (Token(clause, 0)?.Kind == SyntaxKind.AsyncKeyword)
                             _current.IsCoroutine = true;
 
                         if (!skipped && skipFirstForIterable)
@@ -1416,7 +1416,7 @@ namespace Cnidaria.Python
                     case SyntaxKind.NameExpression:
                         {
                             var name = Token(node, 0);
-                            if (name is not { } token)
+                            if (name is not SyntaxToken token)
                                 return;
                             if (context == TargetContext.Delete &&
                                 token.Text == "__debug__")
@@ -1468,7 +1468,7 @@ namespace Cnidaria.Python
                         }
                         break;
                     case SyntaxKind.AttributeExpression:
-                        if (Token(node, 2) is { } attribute)
+                        if (Token(node, 2) is SyntaxToken attribute)
                         {
                             if (context == TargetContext.Delete &&
                                 attribute.Text == "__debug__")
@@ -1516,7 +1516,7 @@ namespace Cnidaria.Python
                     case SyntaxKind.CapturePattern:
                         {
                             var name = Token(node, 0);
-                            if (name is { } token && token.Text != "_")
+                            if (name is SyntaxToken token && token.Text != "_")
                                 AddDefinition(_current, token, SymbolFlags.Local, SymbolOccurrenceKind.Definition);
                             break;
                         }
@@ -1544,7 +1544,7 @@ namespace Cnidaria.Python
                         VisitPatternChildren(Node(node, 2));
                         break;
                     case SyntaxKind.KeywordPattern:
-                        if (Token(node, 0) is { } keyword)
+                        if (Token(node, 0) is SyntaxToken keyword)
                             ValidateStoreName(keyword);
                         VisitPattern(Node(node, 2));
                         break;
@@ -1638,7 +1638,7 @@ namespace Cnidaria.Python
 
                 foreach (var parameter in parameters.DescendantNodeChildren(SyntaxKind.Parameter))
                 {
-                    if (Token(parameter, 2) is { Kind: SyntaxKind.ColonToken })
+                    if (Token(parameter, 2)?.Kind == SyntaxKind.ColonToken)
                         return true;
                 }
                 return false;
@@ -1650,9 +1650,9 @@ namespace Cnidaria.Python
                     return;
                 foreach (var parameter in parameters.DescendantNodeChildren(SyntaxKind.Parameter))
                 {
-                    if (Token(parameter, 4) is { Kind: SyntaxKind.EqualToken })
+                    if (Token(parameter, 4)?.Kind == SyntaxKind.EqualToken)
                         VisitExpression(Node(parameter, 5));
-                    else if (Token(parameter, 2) is { Kind: SyntaxKind.EqualToken })
+                    else if (Token(parameter, 2)?.Kind == SyntaxKind.EqualToken)
                         VisitExpression(Node(parameter, 3));
                 }
             }
@@ -1663,7 +1663,7 @@ namespace Cnidaria.Python
                     return;
                 foreach (var parameter in parameters.DescendantNodeChildren(SyntaxKind.Parameter))
                 {
-                    if (Token(parameter, 2) is { Kind: SyntaxKind.ColonToken })
+                    if (Token(parameter, 2)?.Kind == SyntaxKind.ColonToken)
                         VisitAnnotationExpression(Node(parameter, 3));
                 }
             }
@@ -1692,12 +1692,12 @@ namespace Cnidaria.Python
                         continue;
 
                     var prefix = Token(parameter, 0);
-                    if (prefix is { Kind: SyntaxKind.StarToken or SyntaxKind.DoubleStarToken })
+                    if (prefix?.Kind is SyntaxKind.StarToken or SyntaxKind.DoubleStarToken)
                         keywordOnly = true;
 
                     var hasDefault =
-                        Token(parameter, 4) is { Kind: SyntaxKind.EqualToken } ||
-                        Token(parameter, 2) is { Kind: SyntaxKind.EqualToken };
+                        Token(parameter, 4)?.Kind == SyntaxKind.EqualToken ||
+                        Token(parameter, 2)?.Kind == SyntaxKind.EqualToken;
                     if (!hasDefault)
                         continue;
 
@@ -1719,7 +1719,7 @@ namespace Cnidaria.Python
                 foreach (var parameter in parameters.DescendantNodeChildren(SyntaxKind.Parameter))
                 {
                     var name = Token(parameter, 1);
-                    if (name is not { Kind: SyntaxKind.IdentifierToken } token)
+                    if (name is not SyntaxToken token || token.Kind != SyntaxKind.IdentifierToken)
                         continue;
 
                     var mangled = Mangle(table, token.Text);
@@ -1735,9 +1735,9 @@ namespace Cnidaria.Python
                     ValidateStoreName(token);
                     table.AddParameter(mangled, token.Span);
                     var prefix = Token(parameter, 0);
-                    if (prefix is { Kind: SyntaxKind.StarToken })
+                    if (prefix?.Kind == SyntaxKind.StarToken)
                         table.HasVarArgs = true;
-                    else if (prefix is { Kind: SyntaxKind.DoubleStarToken })
+                    else if (prefix?.Kind == SyntaxKind.DoubleStarToken)
                         table.HasVarKeywords = true;
                 }
             }
@@ -1748,7 +1748,7 @@ namespace Cnidaria.Python
                 foreach (var parameter in node.DescendantNodeChildren(SyntaxKind.TypeParameter))
                 {
                     var name = Token(parameter, 1);
-                    if (name is not { Kind: SyntaxKind.IdentifierToken } token)
+                    if (name is not SyntaxToken token || token.Kind != SyntaxKind.IdentifierToken)
                         continue;
 
                     table.MangledNames?.Add(token.Text);

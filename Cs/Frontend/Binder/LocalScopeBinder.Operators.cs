@@ -93,6 +93,8 @@ namespace Cnidaria.Cs
             var operand = BindExpression(node.Operand, context, diagnostics);
             if (operand.HasErrors)
                 return new BoundBadExpression(node);
+            if (node.Kind == SyntaxKind.UnaryMinusExpression && TryBindMinValueLiteral(node, operand, context) is BoundExpression minValue)
+                return minValue;
 
             BoundUnaryOperatorKind opKind;
             switch (node.Kind)
@@ -123,6 +125,23 @@ namespace Cnidaria.Cs
             if (TryBindLifted(node, ImmutableArray.Create(operand), LiftedKind.Value, (o, d) => BindUnaryOperator(node, opKind, o[0], context, d), context, diagnostics, out var lifted))
                 return lifted;
             return BindUnaryOperator(node, opKind, operand, context, diagnostics);
+        }
+        // The magnitude of a minimum value only fits the unsigned type, a decimal literal right after '-' stands for the signed one
+        private static BoundLiteralExpression? TryBindMinValueLiteral(PrefixUnaryExpressionSyntax node, BoundExpression operand, BindingContext context)
+        {
+            if (node.Operand is not LiteralExpressionSyntax literal || operand.ConstantValueOpt.Value is not (uint or ulong))
+                return null;
+
+            string text = context.SemanticModel.SyntaxTree.Text.Substring(literal.Span.Start, literal.Span.Length);
+            if (text.AsSpan().ContainsAny("xXbBuU"))
+                return null;
+
+            return operand.ConstantValueOpt.Value switch
+            {
+                (uint)int.MaxValue + 1 => new BoundLiteralExpression(node, context.Compilation.GetSpecialType(SpecialType.System_Int32), int.MinValue),
+                (ulong)long.MaxValue + 1 => new BoundLiteralExpression(node, context.Compilation.GetSpecialType(SpecialType.System_Int64), long.MinValue),
+                _ => null,
+            };
         }
         private BoundExpression BindUnaryOperator(PrefixUnaryExpressionSyntax node, BoundUnaryOperatorKind opKind, BoundExpression operand, BindingContext context, DiagnosticBag diagnostics)
         {
@@ -1055,6 +1074,13 @@ namespace Cnidaria.Cs
                 right = ApplyConversion(bin.Right, right, left.Type, bin, ctx, diagnostics, requireImplicit: true);
             else if (left.Type is DefaultLiteralTypeSymbol && right.Type is not DefaultLiteralTypeSymbol and not NullTypeSymbol)
                 left = ApplyConversion(bin.Left, left, right.Type, bin, ctx, diagnostics, requireImplicit: true);
+            if (IsTupleOperand(left) && IsTupleOperand(right))
+                return BindTupleEquality(bin, left, right, ctx, diagnostics);
+            // `value == null` compares the value as a nullable
+            if (right.Type is NullTypeSymbol && HasPredefinedEquality(left.Type))
+                left = ToNullable(left);
+            else if (left.Type is NullTypeSymbol && HasPredefinedEquality(right.Type))
+                right = ToNullable(right);
             var lifting = op == BoundBinaryOperatorKind.Equals ? LiftedKind.Equality : LiftedKind.Inequality;
             if (TryBindLifted(bin, ImmutableArray.Create(left, right), lifting, (o, d) => BindEqualityBinary(bin, o[0], o[1], ctx, d), ctx, diagnostics, out var lifted))
                 return lifted;
@@ -1139,7 +1165,7 @@ namespace Cnidaria.Cs
             if (left.Type.SpecialType == SpecialType.System_Boolean && right.Type.SpecialType == SpecialType.System_Boolean)
             {
                 var cv = FoldBooleanBinaryConstant(op, left, right);
-                return new BoundBinaryExpression(bin, op, boolType, left, right, Optional<object>.None);
+                return new BoundBinaryExpression(bin, op, boolType, left, right, cv);
             }
 
             if (TryBindPointerEquality(left, right, bin, ctx, diagnostics, out var lp, out var rp))
@@ -1159,6 +1185,12 @@ namespace Cnidaria.Cs
                 $"Operator '{bin.OperatorToken.Kind}' cannot be applied to operands of type '{left.Type.Name}' and '{right.Type.Name}'.",
                 new Location(ctx.SemanticModel.SyntaxTree, bin.Span)));
             return new BoundBadExpression(bin);
+
+            BoundExpression ToNullable(BoundExpression value)
+            {
+                NamedTypeSymbol definition = TypeBinder.GetSystemNullableDefinitionOrReport(ctx, diagnostics, bin);
+                return WrapIntoNullable(bin, ctx.Compilation.ConstructNamedType(definition, ImmutableArray.Create(value.Type)), value.Type, value);
+            }
         }
         private bool TryBindPointerEquality(
             BoundExpression left,
@@ -1957,13 +1989,7 @@ namespace Cnidaria.Cs
                 }
                 var lhsValue = new BoundCallExpression(bin, tmpExpr, gv, ImmutableArray<BoundExpression>.Empty); // Extract the underlying value
 
-                var resultType2 = ClassifyConditionalResultType(
-                    compilation,
-                    tree,
-                    underlying,
-                    right.Type,
-                    bin,
-                    diagnostics);
+                var resultType2 = ClassifyCoalesceResultType(underlying, right, bin, ctx, diagnostics);
 
                 if (resultType2 is null || resultType2 is ErrorTypeSymbol || resultType2.SpecialType == SpecialType.System_Void)
                     return new BoundBadExpression(bin);
@@ -2015,13 +2041,7 @@ namespace Cnidaria.Cs
                 return new BoundBadExpression(bin);
             }
 
-            var resultTypeRef = ClassifyConditionalResultType(
-                compilation,
-                tree,
-                left.Type,
-                right.Type,
-                bin,
-                diagnostics);
+            var resultTypeRef = ClassifyCoalesceResultType(left.Type, right, bin, ctx, diagnostics);
 
             if (resultTypeRef is null || resultTypeRef is ErrorTypeSymbol || resultTypeRef.SpecialType == SpecialType.System_Void)
                 return new BoundBadExpression(bin);
@@ -2070,6 +2090,19 @@ namespace Cnidaria.Cs
                 locals: ImmutableArray.Create(tmp),
                 sideEffects: ImmutableArray.Create<BoundStatement>(tmpDecl),
                 value: valueRef);
+        }
+        /// <summary>Selects the type of the left operand whenever the right one converts to it</summary>
+        private TypeSymbol? ClassifyCoalesceResultType(
+            TypeSymbol leftType, BoundExpression right, SyntaxNode syntax, BindingContext context, DiagnosticBag diagnostics)
+        {
+            if (leftType is not NullTypeSymbol && right.Type is not ThrowTypeSymbol)
+            {
+                Conversion conversion = ClassifyConversion(right, leftType, context);
+                if (conversion.Exists && conversion.IsImplicit)
+                    return leftType;
+            }
+
+            return ClassifyConditionalResultType(context.Compilation, context.SemanticModel.SyntaxTree, leftType, right.Type, syntax, diagnostics);
         }
         private LocalSymbol NewTemp(string prefix, TypeSymbol type)
         {
@@ -2218,6 +2251,119 @@ namespace Cnidaria.Cs
                 }
             }
         }
+        private static bool HasPredefinedEquality(TypeSymbol type)
+            => IsNumeric(type.SpecialType) || type.SpecialType == SpecialType.System_Boolean || IsEnumType(type);
+
+        private static bool IsTupleOperand(BoundExpression operand)
+            => (TryGetSystemNullableInfo(operand.Type, out _, out var underlying) ? underlying : operand.Type) is TupleTypeSymbol;
+
+        private static bool HasNaturalType(BoundExpression expression)
+            => expression is not (BoundMethodGroupExpression or BoundUnboundLambdaExpression or BoundUnboundConditionalExpression or BoundUnboundSwitchExpression) &&
+               expression.Type is not (NullTypeSymbol or DefaultLiteralTypeSymbol or ThrowTypeSymbol or ErrorTypeSymbol) &&
+               expression.Type.SpecialType != SpecialType.System_Void;
+
+        private BoundExpression BindTupleEquality(
+            BinaryExpressionSyntax bin, BoundExpression left, BoundExpression right, BindingContext ctx, DiagnosticBag diagnostics)
+        {
+            var locals = ImmutableArray.CreateBuilder<LocalSymbol>();
+            var sideEffects = ImmutableArray.CreateBuilder<BoundStatement>();
+            left = StoreTupleOperand(bin, left, locals, sideEffects);
+            right = StoreTupleOperand(bin, right, locals, sideEffects);
+            BoundExpression comparison = CompareTuples(bin, left, right, ctx, diagnostics);
+            if (comparison.HasErrors)
+                return comparison;
+            return new BoundSequenceExpression(bin, locals.ToImmutable(), sideEffects.ToImmutable(), comparison);
+        }
+
+        // A tuple literal is stored element by element, since its elements need no common tuple type
+        private BoundExpression StoreTupleOperand(
+            SyntaxNode syntax, BoundExpression operand, ImmutableArray<LocalSymbol>.Builder locals, ImmutableArray<BoundStatement>.Builder sideEffects)
+        {
+            if (operand is BoundTupleExpression tuple)
+            {
+                var elements = ImmutableArray.CreateBuilder<BoundExpression>(tuple.Elements.Length);
+                foreach (BoundExpression element in tuple.Elements)
+                    elements.Add(StoreTupleOperand(syntax, element, locals, sideEffects));
+                return new BoundTupleExpression((ExpressionSyntax)tuple.Syntax, (TupleTypeSymbol)tuple.Type, elements.MoveToImmutable(), tuple.ElementNames, tuple.HasErrors);
+            }
+            if (operand.ConstantValueOpt.HasValue || !HasNaturalType(operand))
+                return operand;
+
+            LocalSymbol temp = NewTemp("$tuple_operand", operand.Type);
+            locals.Add(temp);
+            sideEffects.Add(new BoundLocalDeclarationStatement(syntax, temp, operand));
+            return new BoundLocalExpression(operand.Syntax, temp);
+        }
+
+        private BoundExpression CompareTuples(
+            BinaryExpressionSyntax bin, BoundExpression left, BoundExpression right, BindingContext ctx, DiagnosticBag diagnostics)
+        {
+            bool equal = bin.Kind == SyntaxKind.EqualsExpression;
+            var boolType = ctx.Compilation.GetSpecialType(SpecialType.System_Boolean);
+            var locals = ImmutableArray.CreateBuilder<LocalSymbol>();
+            var sideEffects = ImmutableArray.CreateBuilder<BoundStatement>();
+            BoundExpression leftValue = UnwrapNullable(left, out BoundExpression? leftPresent);
+            BoundExpression rightValue = UnwrapNullable(right, out BoundExpression? rightPresent);
+            if (leftPresent is not null || rightPresent is not null)
+            {
+                BoundExpression comparison = CompareTuples(bin, leftValue, rightValue, ctx, diagnostics);
+                if (comparison.HasErrors)
+                    return comparison;
+                bool bothNullable = leftPresent is not null && rightPresent is not null;
+                BoundExpression otherwise = bothNullable
+                    ? new BoundBinaryExpression(bin, equal ? BoundBinaryOperatorKind.Equals : BoundBinaryOperatorKind.NotEquals, boolType, leftPresent!, rightPresent!, Optional<object>.None)
+                    : MakeBoolLiteral(bin, ctx, value: !equal);
+                BoundExpression present = bothNullable ? MakeLogicalAnd(bin, leftPresent!, rightPresent!, ctx, diagnostics) : leftPresent ?? rightPresent!;
+                var values = new BoundSequenceExpression(bin, locals.ToImmutable(), sideEffects.ToImmutable(), comparison);
+                return new BoundConditionalExpression(bin, boolType, present, values, otherwise, Optional<object>.None);
+            }
+
+            var leftType = (TupleTypeSymbol)left.Type;
+            var rightType = (TupleTypeSymbol)right.Type;
+            if (leftType.Cardinality != rightType.Cardinality)
+            {
+                diagnostics.Add(new Diagnostic(
+                    "CS8384",
+                    DiagnosticSeverity.Error,
+                    $"Tuple types used as operands of an == or != operator must have matching cardinalities, but this operator has tuple types of cardinality {leftType.Cardinality} on the left and {rightType.Cardinality} on the right.",
+                    new Location(ctx.SemanticModel.SyntaxTree, bin.Span)));
+                return new BoundBadExpression(bin);
+            }
+
+            BoundExpression? result = null;
+            for (int i = 0; i < leftType.Cardinality; i++)
+            {
+                BoundExpression leftElement = GetTupleElement(bin, left, leftType, i);
+                BoundExpression rightElement = GetTupleElement(bin, right, rightType, i);
+                BoundExpression comparison = IsTupleOperand(leftElement) && IsTupleOperand(rightElement)
+                    ? CompareTuples(bin, leftElement, rightElement, ctx, diagnostics)
+                    : BindEqualityBinary(bin, leftElement, rightElement, ctx, diagnostics);
+                result = result is null ? comparison
+                    : equal ? MakeLogicalAnd(bin, result, comparison, ctx, diagnostics)
+                    : MakeLogicalOr(bin, result, comparison, ctx, diagnostics);
+            }
+            return result ?? MakeBoolLiteral(bin, ctx, value: equal);
+
+            BoundExpression UnwrapNullable(BoundExpression operand, out BoundExpression? present)
+            {
+                present = null;
+                if (!TryGetSystemNullableInfo(operand.Type, out var nullable, out var underlying))
+                    return operand;
+                MethodSymbol hasValue = FindNullableHasValueGetter(nullable) ?? throw new InvalidOperationException("Nullable<T> has a HasValue property.");
+                MethodSymbol getValue = FindNullableGetValueOrDefault(nullable, underlying) ?? throw new InvalidOperationException("Nullable<T> has a GetValueOrDefault method.");
+                present = new BoundCallExpression(bin, operand, hasValue, ImmutableArray<BoundExpression>.Empty);
+                LocalSymbol value = NewTemp("$tuple_value", underlying);
+                locals.Add(value);
+                sideEffects.Add(new BoundLocalDeclarationStatement(bin, value, new BoundCallExpression(bin, operand, getValue, ImmutableArray<BoundExpression>.Empty)));
+                return new BoundLocalExpression(bin, value);
+            }
+        }
+
+        private static BoundExpression GetTupleElement(SyntaxNode syntax, BoundExpression source, TupleTypeSymbol type, int index)
+            => source is BoundTupleExpression literal
+                ? literal.Elements[index]
+                : new BoundMemberAccessExpression(SyntheticExpression(syntax), source, type.GetElement(index), type.ElementTypes[index], isLValue: false);
+
         private void CollectPatternLocalsWhenTrue(BoundExpression condition, ImmutableArray<LocalSymbol>.Builder builder)
         {
             switch (condition)
@@ -2244,6 +2390,10 @@ namespace Cnidaria.Cs
 
                 case BoundUncheckedExpression unchk:
                     CollectPatternLocalsWhenTrue(unchk.Expression, builder);
+                    return;
+
+                case BoundSequenceExpression sequence:
+                    CollectPatternLocalsWhenTrue(sequence.Value, builder);
                     return;
 
                 case BoundConversionExpression conv
@@ -2279,6 +2429,10 @@ namespace Cnidaria.Cs
 
                 case BoundUncheckedExpression unchk:
                     CollectPatternLocalsWhenFalse(unchk.Expression, builder);
+                    return;
+
+                case BoundSequenceExpression sequence:
+                    CollectPatternLocalsWhenFalse(sequence.Value, builder);
                     return;
 
                 case BoundConversionExpression conv

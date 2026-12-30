@@ -329,6 +329,7 @@ namespace Cnidaria.Cs
                 AppendGcHomeSlotZeroInit(blockId, nodes);
                 AppendIncomingArgumentHomeStores(blockId, nodes);
                 AppendInitialSsaArgumentValueStores(blockId, nodes);
+                AppendUnassignedGcValueZeroInit(blockId, nodes);
                 MarkPrologNodes(nodes, firstNodeIndex);
             }
 
@@ -357,6 +358,31 @@ namespace Cnidaria.Cs
                         continue;
 
                     EmitZeroFrameSlot(blockId, nodes, slot);
+                }
+            }
+
+            // A local without a value on some path is live from the entry on, and the collector must not find garbage in it
+            private void AppendUnassignedGcValueZeroInit(int blockId, ImmutableArray<GenTree>.Builder nodes)
+            {
+                var method = _method.GenTreeMethod;
+                foreach (RegisterAllocationInfo allocation in _method.Allocations)
+                {
+                    var key = allocation.ValueKey;
+                    if (!key.IsSsaValue || key.SsaSlot.Kind == SsaSlotKind.Arg || !method.ValueInfoByNode.TryGetValue(key, out var info) ||
+                        info.DefinitionBlockId >= 0 || info.DefinitionNodeId >= 0 || !NeedsHomeGcReporting(info.Type, info.StackKind))
+                        continue;
+
+                    int position = Math.Max(0, allocation.DefinitionPosition);
+                    bool hasMemoryHome = allocation.Home.IsMemoryOperand;
+                    if (hasMemoryHome)
+                        EmitZeroOperand(blockId, nodes, allocation.Home);
+
+                    RegisterValueLocation location = allocation.ValueLocationAt(position, MachineAbi.ClassifyStorageValue(info.Type, info.StackKind, Target));
+                    for (int i = 0; i < location.Count; i++)
+                    {
+                        if (location[i].IsRegister || !hasMemoryHome && !location[i].IsNone)
+                            EmitZeroOperand(blockId, nodes, location[i]);
+                    }
                 }
             }
 
@@ -392,48 +418,65 @@ namespace Cnidaria.Cs
             }
 
             private void EmitZeroFrameSlot(int blockId, ImmutableArray<GenTree>.Builder nodes, StackFrameSlot slot)
+                => EmitZeroOperand(blockId, nodes, RegisterOperand.ForFrameSlot(
+                    RegisterClass.General, slot.Kind, RegisterFrameBase.StackPointer, slot.Index, slot.Offset, slot.Size));
+
+            private void EmitZeroOperand(int blockId, ImmutableArray<GenTree>.Builder nodes, RegisterOperand operand)
             {
-                int remaining = Math.Max(1, slot.Size);
+                if (operand.IsRegister)
+                {
+                    if (operand.RegisterClass == RegisterClass.General)
+                        EmitZeroNode(blockId, nodes, operand, Target.PointerSize);
+                    return;
+                }
+
+                if (!operand.IsFrameSlot)
+                    throw new InvalidOperationException("A value to zero has no final location: " + operand + ".");
+
+                int remaining = Math.Max(1, operand.FrameSlotSize);
                 int offset = 0;
                 while (remaining > 0)
                 {
                     int chunk = remaining >= 8 ? 8 : remaining >= 4 ? 4 : remaining >= 2 ? 2 : 1;
-                    var destination = RegisterOperand.ForFrameSlot(
+                    EmitZeroNode(blockId, nodes, RegisterOperand.ForFrameSlot(
                         RegisterClass.General,
-                        slot.Kind,
-                        RegisterFrameBase.StackPointer,
-                        slot.Index,
-                        checked(slot.Offset + offset),
-                        chunk);
-
-                    var zero = RegisterInfo.ZeroRegister(Target);
-                    if (zero == MachineRegister.Invalid)
-                    {
-                        nodes.Add(GenTreeLirFactory.DefaultValue(
-                            _nextNodeId++,
-                            blockId,
-                            nodes.Count,
-                            destination,
-                            type: null,
-                            stackKind: chunk == 8 ? GenStackKind.I8 : GenStackKind.I4,
-                            comment: "prolog: zero GC home slot"));
-                    }
-                    else
-                    {
-                        nodes.Add(GenTreeLirFactory.Move(
-                            _nextNodeId++,
-                            blockId,
-                            nodes.Count,
-                            destination,
-                            RegisterOperand.ForRegister(zero),
-                            destinationValue: null,
-                            sourceValue: null,
-                            comment: "prolog: zero GC home slot",
-                            moveFlags: MoveFlags.Internal));
-                    }
+                        operand.FrameSlotKind,
+                        operand.FrameBase,
+                        operand.FrameSlotIndex,
+                        checked(operand.FrameOffset + offset),
+                        chunk), chunk);
 
                     offset += chunk;
                     remaining -= chunk;
+                }
+            }
+
+            private void EmitZeroNode(int blockId, ImmutableArray<GenTree>.Builder nodes, RegisterOperand destination, int size)
+            {
+                var zero = RegisterInfo.ZeroRegister(Target);
+                if (zero == MachineRegister.Invalid)
+                {
+                    nodes.Add(GenTreeLirFactory.DefaultValue(
+                        _nextNodeId++,
+                        blockId,
+                        nodes.Count,
+                        destination,
+                        type: null,
+                        stackKind: size == 8 ? GenStackKind.I8 : GenStackKind.I4,
+                        comment: "prolog: zero GC value"));
+                }
+                else
+                {
+                    nodes.Add(GenTreeLirFactory.Move(
+                        _nextNodeId++,
+                        blockId,
+                        nodes.Count,
+                        destination,
+                        RegisterOperand.ForRegister(zero),
+                        destinationValue: null,
+                        sourceValue: null,
+                        comment: "prolog: zero GC value",
+                        moveFlags: MoveFlags.Internal));
                 }
             }
 
@@ -486,7 +529,7 @@ namespace Cnidaria.Cs
                 for (int i = 0; i < argTypes.Length; i++)
                 {
                     if (hiddenReturnBufferIndex == i)
-                        EmitIncomingHiddenReturnBufferHomeStore(blockId, nodes, argTypes.Length, ref generalArgumentIndex, ref floatArgumentIndex, ref incomingStackArgumentIndex);
+                        EmitIncomingHiddenReturnBufferHomeStore(blockId, nodes, ref generalArgumentIndex, ref floatArgumentIndex, ref incomingStackArgumentIndex);
 
                     RuntimeType argType = argTypes[i];
                     var argAbi = MachineAbi.ClassifyValue(argType, MachineAbi.StackKindForType(argType, Target), isReturn: false, target: Target);
@@ -546,7 +589,7 @@ namespace Cnidaria.Cs
                 }
 
                 if (hiddenReturnBufferIndex == argTypes.Length)
-                    EmitIncomingHiddenReturnBufferHomeStore(blockId, nodes, argTypes.Length, ref generalArgumentIndex, ref floatArgumentIndex, ref incomingStackArgumentIndex);
+                    EmitIncomingHiddenReturnBufferHomeStore(blockId, nodes, ref generalArgumentIndex, ref floatArgumentIndex, ref incomingStackArgumentIndex);
 
                 // Fields excluded from SSA by EH still need their initial value from the incoming struct
                 foreach (GenLocalDescriptor field in _method.GenTreeMethod.ArgDescriptors)
@@ -1093,7 +1136,6 @@ namespace Cnidaria.Cs
             private void EmitIncomingHiddenReturnBufferHomeStore(
                 int blockId,
                 ImmutableArray<GenTree>.Builder nodes,
-                int homeIndex,
                 ref int generalArgumentIndex,
                 ref int floatArgumentIndex,
                 ref int incomingStackArgumentIndex)
@@ -1104,7 +1146,7 @@ namespace Cnidaria.Cs
                     ref incomingStackArgumentIndex,
                     Target);
 
-                if (_method.StackFrame.TryGetArgumentSlot(homeIndex, out StackFrameSlot homeSlot))
+                if (_method.StackFrame.TryGetArgumentSlot(StackFrameSlot.HiddenReturnBufferIndex, out StackFrameSlot homeSlot))
                     EmitIncomingArgumentHomeStore(blockId, nodes, homeSlot, source, 0, RegisterClass.General, Target.PointerSize);
             }
 

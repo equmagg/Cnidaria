@@ -969,7 +969,7 @@ public static class LirStrengthReduction
     }
 
     private static bool IsFloating(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float or BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Float or BuiltinTypeKind.Double or BuiltinTypeKind.LongDouble;
 
     private static long ToInt64(object? value)
         => value switch
@@ -1212,8 +1212,10 @@ public sealed class LirInstruction
     public ValueNumber? ValueNumber { get; }
     public bool IsTerminator => Kind is LirInstructionKind.Jump or LirInstructionKind.Branch or LirInstructionKind.Switch or LirInstructionKind.IndirectJump or
         LirInstructionKind.Return or LirInstructionKind.Unreachable ||
-        IsTailCall || (Kind == LirInstructionKind.InlineAssembly && SourceStatement is GimpleAsmStatement { IsGoto: true });
+        IsTailCall || (Kind == LirInstructionKind.InlineAssembly && SourceStatement is GimpleAsmStatement assembly && assembly.IsGoto);
     public bool IsTailCall => Kind == LirInstructionKind.Call && Operator == TailCall;
+    /// <summary>Gets whether this is a sum of at most a base, a scaled index and a displacement that the target computes in one instruction</summary>
+    public bool IsScaledSum => Kind == LirInstructionKind.AddressOf && Operator == ScaledSum;
     /// <summary>Gets whether an exception that leaves this call ends the program</summary>
     public bool TerminatesUnwind => Kind == LirInstructionKind.Call && SourceStatement switch
     {
@@ -1276,6 +1278,9 @@ public sealed class LirInstruction
 
     /// <summary>Marks a call that ends the block: the frame is gone before it, and the callee returns to this function's caller</summary>
     public const string TailCall = "tail";
+
+    /// <summary>Marks an address that is arithmetic of the result's width, its base is zero if only the index and the displacement add up</summary>
+    public const string ScaledSum = "sum";
 
     internal LirInstruction WithResult(LirVirtualRegister result)
         => new LirInstruction(Ordinal, Kind, result, Operands, Address, Operator, ConversionKind, CallSignature,
@@ -1577,6 +1582,7 @@ internal sealed class LirFunctionBuilder
     private readonly Dictionary<GimpleName, FoldedOffset> _foldedIndices = new();
     private readonly Dictionary<GimpleName, LirOperand> _materializedFolds = new();
     private readonly Dictionary<GimpleStatementAnnotations, FusedProduct> _fusedSums = new();
+    private readonly Dictionary<GimpleStatementAnnotations, ScaledSum> _scaledSums = new();
     private readonly Dictionary<LirVirtualRegister, LirAddress> _frameAddresses = new();
     private int? _frameLocalBytes;
     private readonly Dictionary<GimpleName, int> _gimpleUseCounts = new();
@@ -2072,8 +2078,8 @@ internal sealed class LirFunctionBuilder
             if (phi.Variable.Kind == GimpleVariableKind.Memory)
                 continue;
             if (phis.Count == MaxSelectsPerJoin || !IsSelectableScalar(phi.Result.Type) ||
-                FindPhiInput(phi, trueSide) is not GimpleValue whenTrue || whenTrue is GimpleName { IsUndefined: true } ||
-                FindPhiInput(phi, falseSide) is not GimpleValue whenFalse || whenFalse is GimpleName { IsUndefined: true })
+                FindPhiInput(phi, trueSide) is not GimpleValue whenTrue || whenTrue is GimpleName trueName && trueName.IsUndefined ||
+                FindPhiInput(phi, falseSide) is not GimpleValue whenFalse || whenFalse is GimpleName falseName && falseName.IsUndefined)
                 return null;
             phis.Add(phi);
         }
@@ -2372,6 +2378,7 @@ internal sealed class LirFunctionBuilder
     {
         var folds = new AddressFolds();
         ProductFusion? fusion = CanFuseProducts ? new ProductFusion() : null;
+        SumFolding? sums = TargetRegisterInfo.IsX86(_target) || _target.IsRiscV && TargetRegisterInfo.ScalesIndex(_target, 8) ? new SumFolding(this) : null;
         foreach (var block in _function.Blocks)
         {
             if (_reachableControlFlowBlocks.Count != 0 && !_reachableControlFlowBlocks.Contains(block.ControlFlowBlock) &&
@@ -2398,12 +2405,14 @@ internal sealed class LirFunctionBuilder
                 }
                 folds.Collect(this, block.ControlFlowBlock, instruction);
                 fusion?.Collect(this, block.ControlFlowBlock, instruction);
+                sums?.Collect(block.ControlFlowBlock, instruction);
             }
         }
 
         IndexThreadedPhiInputs();
         folds.Resolve(this);
         fusion?.Resolve(this);
+        sums?.Resolve();
     }
 
     private bool CanFuseProducts
@@ -2573,6 +2582,244 @@ internal sealed class LirFunctionBuilder
             trueTarget: null, falseTarget: null, sourceStatement: instruction.Statement, sourceValue: null, sourceInstruction: instruction,
             valueNumber: GetDefinitionValueNumber(instruction), treeCode: fused.Code,
             vectorOperation: vector is null ? default : VectorOperation.MultiplyAdd, vectorType: vector?.VectorType);
+    }
+
+    /// <summary>Base + Index * Scale + Displacement, computed where the last of its operations stands</summary>
+    private readonly record struct ScaledSum(GimpleName? Base, GimpleName? Index, int Scale, int Displacement);
+
+    /// <summary>Folds shifts, products and additions into the only operation that reads them, as far as the target computes them all in one instruction</summary>
+    private sealed class SumFolding
+    {
+        private readonly record struct Definition(ControlFlowBlock Block, int Calls, GimpleStatementAnnotations Instruction, GimpleName Name, GimpleTreeCode Code,
+            GimpleOperandInfo Left, GimpleOperandInfo? Right);
+
+        // A term that stands for a part of a product is no longer the only reader of its name
+        private readonly record struct Term(GimpleName Name, long Scale, bool IsPart = false);
+
+        private readonly LirFunctionBuilder _builder;
+        private readonly TargetInfo _target;
+        private readonly bool _isX86;
+        private readonly List<Definition> _definitions = [];
+        private readonly Dictionary<GimpleName, Definition> _byName = new();
+        private int _calls;
+
+        public SumFolding(LirFunctionBuilder builder)
+        {
+            _builder = builder;
+            _target = builder._target;
+            _isX86 = TargetRegisterInfo.IsX86(_target);
+        }
+
+        public void Collect(ControlFlowBlock block, GimpleStatementAnnotations instruction)
+        {
+            if ((instruction.Flags & GimpleStatementFlags.ContainsCall) != 0)
+                _calls++;
+            if (instruction.Statement is not GimpleAssignStatement assign || assign.IsConstructor || (instruction.Flags & GimpleStatementFlags.WritesMemory) != 0 ||
+                _builder.GetPrimaryDefinition(instruction)?.Name is not GimpleName name || HasExplicitRegister(name) || !IsSummand(name.Type))
+            {
+                return;
+            }
+
+            GimpleTreeCode code = assign.Subcode;
+            bool binary = code is GimpleTreeCode.PlusExpr or GimpleTreeCode.PointerPlusExpr or GimpleTreeCode.MinusExpr or GimpleTreeCode.MultExpr or GimpleTreeCode.LshiftExpr;
+            if (!binary && code is not (GimpleTreeCode.NopExpr or GimpleTreeCode.ConvertExpr) || instruction.Operands.Length != (binary ? 2 : 1))
+                return;
+            var definition = new Definition(block, _calls, instruction, name, code, instruction.Operands[0], binary ? instruction.Operands[1] : null);
+            _definitions.Add(definition);
+            _byName[name] = definition;
+        }
+
+        // Later operations come first, so that each takes in the whole chain that leads to it
+        public void Resolve()
+        {
+            for (int i = _definitions.Count - 1; i >= 0; i--)
+            {
+                Definition sum = _definitions[i];
+                if (sum.Right is not null && _builder._usedGimpleNames.Contains(sum.Name))
+                    Fold(sum);
+            }
+        }
+
+        private void Fold(Definition sum)
+        {
+            int size = _target.SizeOf(sum.Name.Type);
+            var terms = new List<Term>();
+            long displacement = 0;
+            if (!TryExpand(sum, 1, terms, ref displacement) || !Fits(terms, displacement, size))
+                return;
+
+            var folded = new List<GimpleName>();
+            for (int i = 0; i < terms.Count;)
+            {
+                Term term = terms[i];
+                var expanded = new List<Term>(terms);
+                expanded.RemoveAt(i);
+                long moved = displacement;
+                if (term.IsPart || !_byName.TryGetValue(term.Name, out Definition definition) || !ReferenceEquals(definition.Block, sum.Block) || definition.Calls != sum.Calls ||
+                    _builder._gimpleUseCounts.GetValueOrDefault(term.Name) != 1 || !_builder._usedGimpleNames.Contains(term.Name) ||
+                    !TryExpand(definition, term.Scale, expanded, ref moved) || !Fits(expanded, moved, size))
+                {
+                    i++;
+                    continue;
+                }
+                folded.Add(term.Name);
+                terms = expanded;
+                displacement = moved;
+                i = 0;
+            }
+
+            if (folded.Count == 0 || !TryArrange(terms, size == 4 ? unchecked((int)displacement) : (int)displacement, out ScaledSum scaled))
+                return;
+            _builder._scaledSums.Add(sum.Instruction, scaled);
+            foreach (GimpleName name in folded)
+                _builder._usedGimpleNames.Remove(name);
+        }
+
+        private bool TryExpand(Definition definition, long scale, List<Term> terms, ref long displacement)
+        {
+            GimpleOperandInfo left = definition.Left;
+            GimpleOperandInfo? right = definition.Right;
+            if (right is null)
+                return TryExpandExtension(definition, scale, terms);
+
+            switch (definition.Code)
+            {
+                case GimpleTreeCode.MultExpr:
+                    return TryGetConstant(right, out long factor) ? TryAddProduct(left, scale, factor, terms, ref displacement)
+                        : TryGetConstant(left, out factor) && TryAddProduct(right, scale, factor, terms, ref displacement);
+                case GimpleTreeCode.LshiftExpr:
+                    return TryGetConstant(right, out long shift) && shift is >= 1 and <= 3 && TryAdd(left, scale << (int)shift, terms, ref displacement);
+            }
+
+            // A pointer steps over whole elements, and the difference of two pointers is no sum
+            long leftScale = scale;
+            long rightScale = scale;
+            if (left.Original.Type.Type is PointerType leftPointer)
+                rightScale *= Math.Max(1, _target.SizeOf(leftPointer.PointeeType));
+            else if (right.Original.Type.Type is PointerType rightPointer)
+                leftScale *= Math.Max(1, _target.SizeOf(rightPointer.PointeeType));
+            if (definition.Code == GimpleTreeCode.MinusExpr)
+            {
+                if (!TryGetConstant(right, out _))
+                    return false;
+                rightScale = -rightScale;
+            }
+            return TryAdd(left, leftScale, terms, ref displacement) && TryAdd(right, rightScale, terms, ref displacement);
+        }
+
+        // shNadd.uw zero-extends the word it scales
+        private bool TryExpandExtension(Definition definition, long scale, List<Term> terms)
+        {
+            QualifiedType source = definition.Left.Original.Type;
+            if (_isX86 || !_target.Is64Bit || scale == 1 || definition.Name.Type.Type is PointerType || !IsPlainInteger(source) || _target.SizeOf(source) != 4 ||
+                GimpleTypes.IsSigned(source, _target) || !TryGetName(definition.Left, out GimpleName? name))
+            {
+                return false;
+            }
+            terms.Add(new Term(name, scale, IsPart: true));
+            return true;
+        }
+
+        private bool TryAddProduct(GimpleOperandInfo operand, long scale, long factor, List<Term> terms, ref long displacement)
+        {
+            if (factor is 2 or 4 or 8)
+                return TryAdd(operand, scale * factor, terms, ref displacement);
+            if (!_isX86 || scale != 1 || factor is not (3 or 5 or 9) || !TryGetName(operand, out GimpleName? name) || !IsSummand(name.Type))
+                return false;
+            terms.Add(new Term(name, 1, IsPart: true));
+            terms.Add(new Term(name, factor - 1, IsPart: true));
+            return true;
+        }
+
+        private bool TryAdd(GimpleOperandInfo operand, long scale, List<Term> terms, ref long displacement)
+        {
+            if (TryGetConstant(operand, out long value))
+            {
+                if (value is < int.MinValue or > uint.MaxValue || Math.Abs(scale) > int.MaxValue)
+                    return false;
+                displacement += value * scale;
+                return displacement is > long.MinValue / 2 and < long.MaxValue / 2;
+            }
+            if (!TryGetName(operand, out GimpleName? name) || !IsSummand(name.Type))
+                return false;
+            terms.Add(new Term(name, scale));
+            return true;
+        }
+
+        private bool Fits(List<Term> terms, long displacement, int size)
+        {
+            if (terms.Count is 0 or > 2 || terms.Any(term => !_isX86 && terms.Count != 2 || _target.SizeOf(term.Name.Type) != size && (_isX86 || !term.IsPart)) ||
+                terms.All(static term => term.Scale != 1) && (terms.Count == 2 || !_isX86))
+                return false;
+            if (terms.Any(static term => term.Scale is not (1 or 2 or 4 or 8)))
+                return false;
+            return _isX86 ? size == 4 || displacement is >= int.MinValue and <= int.MaxValue : displacement == 0;
+        }
+
+        private bool TryArrange(List<Term> terms, int displacement, out ScaledSum sum)
+        {
+            sum = default;
+            if (terms.Count == 1)
+            {
+                Term only = terms[0];
+                if (displacement == 0)
+                    return false;
+                // Without a base the encoding spends four bytes on the displacement
+                sum = only.Scale switch
+                {
+                    1 => new ScaledSum(only.Name, null, 1, displacement),
+                    2 => new ScaledSum(only.Name, only.Name, 1, displacement),
+                    _ => new ScaledSum(null, only.Name, (int)only.Scale, displacement),
+                };
+                return true;
+            }
+
+            (Term first, Term second) = terms[0].Scale == 1 ? (terms[0], terms[1]) : (terms[1], terms[0]);
+            if (!_isX86 && second.Scale == 1)
+                return false;
+            // The base is the side that may be a pointer into the frame
+            if (second.Scale == 1 && second.Name.Type.Type is PointerType)
+                (first, second) = (second, first);
+            sum = new ScaledSum(first.Name, second.Name, (int)second.Scale, displacement);
+            return true;
+        }
+
+        private bool IsSummand(QualifiedType type)
+            => (type.Type is PointerType || IsPlainInteger(type)) && (_target.SizeOf(type) == _target.RegisterSize || _isX86 && _target.SizeOf(type) == 4);
+
+        private static bool IsPlainInteger(QualifiedType type)
+            => GimpleTypes.IsIntegerLike(type) && (type.Type is not BuiltinType builtin || builtin.BuiltinKind != BuiltinTypeKind.Bool);
+
+        private static bool TryGetName(GimpleOperandInfo operand, [NotNullWhen(true)] out GimpleName? name)
+        {
+            name = operand.Children.Length != 0 || operand.IsAddress || operand.ReadsMemory || operand.ContainsCall ? null : operand.Name;
+            if (name is null || name.IsUndefined || HasExplicitRegister(name))
+                name = null;
+            return name is not null;
+        }
+
+        private static bool TryGetConstant(GimpleOperandInfo operand, out long value)
+        {
+            value = 0;
+            return operand.Original is GimpleConstantValue constant && ScalarEvolution.TryGetInteger(constant.Value, out value);
+        }
+
+        private static bool HasExplicitRegister(GimpleName name)
+            => name.Variable.Symbol is VariableSymbol variable && variable.ExplicitRegisterName is not null;
+    }
+
+    private void EmitScaledSum(LirBlock block, GimpleStatementAnnotations instruction, ScaledSum sum, LirVirtualRegister result)
+    {
+        LirAddress address = sum.Base is null
+            ? LirAddress.Indirect(LirOperand.ImmediateValue(0, result.Type), result.Type)
+            : LirAddress.Indirect(GetOperand(sum.Base), result.Type);
+        if (sum.Index is not null)
+            address = LirAddress.Element(address, GetOperand(sum.Index), result.Type, sum.Scale);
+        if (sum.Displacement != 0)
+            address = LirAddress.ForField(address, null, result.Type, sum.Displacement);
+        Emit(block, LirInstructionKind.AddressOf, result, ImmutableArray<LirOperand>.Empty, address, op: LirInstruction.ScaledSum, conversionKind: null,
+            callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null, falseTarget: null,
+            sourceStatement: instruction.Statement, sourceValue: null, sourceInstruction: instruction, valueNumber: GetDefinitionValueNumber(instruction));
     }
 
     /// <summary>Offset arithmetic whose every use is an access in its own block, which addresses past the operands instead of through the sum</summary>
@@ -3033,7 +3280,7 @@ internal sealed class LirFunctionBuilder
         }
 
         var instructions = _instructions[block];
-        if (start != 0 && instructions[start - 1] is { Kind: LirInstructionKind.Load } load)
+        if (start != 0 && instructions[start - 1] is LirInstruction load && load.Kind == LirInstructionKind.Load)
         {
             instructions.RemoveAt(start - 1);
             instructions.Add(load);
@@ -3109,7 +3356,7 @@ internal sealed class LirFunctionBuilder
             foreach (var instruction in gimpleBlock.Statements)
             {
                 TranslateInstruction(block, instruction);
-                if (instruction.Statement is GimpleCallStatement { IsTailCall: true })
+                if (instruction.Statement is GimpleCallStatement call && call.IsTailCall)
                     break;
             }
 
@@ -3586,6 +3833,12 @@ internal sealed class LirFunctionBuilder
             EmitMultiplyAdd(block, instruction, fused, sum, vector: null);
             return LirOperand.ForRegister(sum);
         }
+        if (_scaledSums.TryGetValue(instruction, out ScaledSum scaled))
+        {
+            LirVirtualRegister sum = GetResultRegister(assign.Lhs.Type, GetDefinitionValueNumber(instruction), destination);
+            EmitScaledSum(block, instruction, scaled, sum);
+            return LirOperand.ForRegister(sum);
+        }
 
         var leftExpression = TryGetExpression(instruction, operandStart, out var rewrittenLeft) ? rewrittenLeft : null;
         var rightExpression = TryGetExpression(instruction, operandStart + 1, out var rewrittenRight) ? rewrittenRight : null;
@@ -3624,6 +3877,9 @@ internal sealed class LirFunctionBuilder
                 ? LirOperand.ImmediateValue((long)(IntegerConstantEvaluator.Bits128(right.Immediate) & 0xff), countType)
                 : EmitSoftFloatStep(block, instruction, LirInstructionKind.Convert, GimpleTreeCode.NopExpr, countType, null, null, right);
         }
+        // An address wraps at the width of a pointer, so an index has no use for the bits above it
+        if (result.Type.Type is PointerType && GimpleTypes.IsIntegerLike(right.Type) && right.Kind == LirOperandKind.Register && _target.SizeOf(right.Type) > _target.PointerSize)
+            right = EmitSoftFloatStep(block, instruction, LirInstructionKind.Convert, GimpleTreeCode.NopExpr, new QualifiedType(TypeCatalog.Instance.Int), null, null, right);
         if (SoftFloat.Involves(_target, assign.Operands[0].Type, assign.Operands[1].Type) &&
             TryEmitSoftFloatBinary(block, instruction, code, assign.Operands[0].Type, left, right, result, valueNumber))
         {
@@ -3730,7 +3986,7 @@ internal sealed class LirFunctionBuilder
         QualifiedType source = assign.Operands[0].Type;
         ValueNumber? valueNumber = GetDefinitionValueNumber(instruction);
         if (assign.Subcode == GimpleTreeCode.TruthNotExpr ||
-            GimpleOperators.IsConversion(assign.Subcode) && assign.Lhs.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+            GimpleOperators.IsConversion(assign.Subcode) && ValueRangeTable.IsBool(assign.Lhs.Type))
         {
             GimpleTreeCode code = assign.Subcode == GimpleTreeCode.TruthNotExpr ? GimpleTreeCode.EqExpr : GimpleTreeCode.NeExpr;
             LirOperand outcome = EmitSoftFloatComparison(block, instruction, code, source, operand, LirOperand.ImmediateValue(0.0, source));
@@ -3922,15 +4178,15 @@ internal sealed class LirFunctionBuilder
     private bool TryGetDivisionKey(GimpleStatementAnnotations instruction, out (GimpleName Dividend, object Divisor) key)
     {
         key = default;
-        if (instruction.Statement is not GimpleAssignStatement { RhsClass: GimpleRhsClass.Binary } assign ||
+        if (instruction.Statement is not GimpleAssignStatement assign || assign.RhsClass != GimpleRhsClass.Binary ||
             assign.Subcode is not (GimpleTreeCode.TruncDivExpr or GimpleTreeCode.TruncModExpr) ||
-            GetPrimaryDefinition(instruction) is not { } definition || !IsGimpleNameUsed(definition.Name) ||
-            instruction.Operands.Length != 2 || instruction.Operands[0].Name is not { } dividend ||
+            GetPrimaryDefinition(instruction) is not GimpleDefinition definition || !IsGimpleNameUsed(definition.Name) ||
+            instruction.Operands.Length != 2 || instruction.Operands[0].Name is not GimpleName dividend ||
             !GimpleTypes.IsIntegerLike(assign.Lhs.Type) || _target.SizeOf(assign.Lhs.Type) > _target.RegisterSize && !WideInteger.HasNativeWords(_target))
             return false;
 
         var divisor = instruction.Operands[1];
-        if (divisor.Name is { } name)
+        if (divisor.Name is GimpleName name)
         {
             key = (dividend, name);
             return true;
@@ -4234,7 +4490,7 @@ internal sealed class LirFunctionBuilder
             Values = new LirOperand?[leaves.Length];
         }
 
-        public bool ArgumentInMemory => Argument is { PassingKind: AbiPassingKind.Indirect or AbiPassingKind.Stack };
+        public bool ArgumentInMemory => Argument?.PassingKind is AbiPassingKind.Indirect or AbiPassingKind.Stack;
     }
 
     /// <summary>Finds locals a return or a call takes whole right after their block stores every leaf, so the value skips the local</summary>
@@ -4245,7 +4501,7 @@ internal sealed class LirFunctionBuilder
         {
             foreach (var instruction in block.Statements)
             {
-                if (instruction.Statement is GimpleDeclarationStatement { Symbol: VariableSymbol { ExplicitRegisterName: null } variable } declaration &&
+                if (instruction.Statement is GimpleDeclarationStatement declaration && declaration.Symbol is VariableSymbol variable && variable.ExplicitRegisterName is null &&
                     declaration.StorageClass is StorageClass.None or StorageClass.Auto or StorageClass.Register &&
                     !GimpleTypes.IsVolatileOrAtomic(variable.Type) &&
                     variable.StorageClass is StorageClass.None or StorageClass.Auto or StorageClass.Register)
@@ -4263,7 +4519,7 @@ internal sealed class LirFunctionBuilder
             {
                 switch (instruction.Statement)
                 {
-                    case GimpleReturnStatement { Expression: GimpleValue returned } when
+                    case GimpleReturnStatement returnStatement when returnStatement.Expression is GimpleValue returned &&
                         returned.Type.Type is TagType returnedTag && returnType?.Type is TagType returnTag &&
                         ReferenceEquals(returnedTag.Symbol, returnTag.Symbol):
                         if (TryAddComposedCandidate(candidates, locals, returned, out var returnedCandidate))
@@ -4278,7 +4534,7 @@ internal sealed class LirFunctionBuilder
                         }
                         break;
 
-                    case GimpleAssignStatement { IsCopy: true, IsConstructor: false, Op1: GimpleValue source } copy when
+                    case GimpleAssignStatement copy when copy.IsCopy && !copy.IsConstructor && copy.Op1 is GimpleValue source &&
                         GimpleTypes.IsAggregate(copy.Lhs.Type) && !GimpleTypes.IsVolatileOrAtomic(copy.Lhs.Type):
                         TryAddComposedCandidate(candidates, locals, source, out _);
                         break;
@@ -4307,12 +4563,12 @@ internal sealed class LirFunctionBuilder
                     case GimpleDeclarationStatement:
                         continue;
 
-                    case GimpleAssignStatement { IsConstructor: true } zero when TryGetLocalAggregateKey(zero.Lhs, out var zeroKey) && candidates.ContainsKey(zeroKey):
+                    case GimpleAssignStatement zero when zero.IsConstructor && TryGetLocalAggregateKey(zero.Lhs, out var zeroKey) && candidates.ContainsKey(zeroKey):
                         zeros.Add(zero, zeroKey);
                         stored[zeroKey] = Enumerable.Range(0, candidates[zeroKey].Leaves.Length).ToHashSet();
                         continue;
 
-                    case GimpleAssignStatement { IsCopy: true } store when
+                    case GimpleAssignStatement store when store.IsCopy &&
                         TryResolveComposedLeaf(store.Lhs, candidates, out var storeKey, out var leaf) &&
                         TryGetExpression(instruction, 1, out var value) && (value.Name is not null || value.Original is GimpleConstantValue):
                         stores.Add(store, (storeKey, leaf));
@@ -4321,7 +4577,7 @@ internal sealed class LirFunctionBuilder
                         storedLeaves.Add(leaf);
                         continue;
 
-                    case GimpleAssignStatement { IsCopy: true, IsConstructor: false, Op1: GimpleValue source } copy when
+                    case GimpleAssignStatement copy when copy.IsCopy && !copy.IsConstructor && copy.Op1 is GimpleValue source &&
                         TryGetLocalAggregateKey(source, out var copyKey) && candidates.TryGetValue(copyKey, out var copied) &&
                         GimpleTypes.IsAggregate(copy.Lhs.Type) && !GimpleTypes.IsVolatileOrAtomic(copy.Lhs.Type):
                         RequireComposedLeaves(stored, copyKey, copied, rejected);
@@ -4329,7 +4585,7 @@ internal sealed class LirFunctionBuilder
                         copies.Add(copy, copyKey);
                         continue;
 
-                    case GimpleReturnStatement { Expression: GimpleValue returned } when
+                    case GimpleReturnStatement returnStatement when returnStatement.Expression is GimpleValue returned &&
                         TryGetLocalAggregateKey(returned, out var returnKey) && candidates.TryGetValue(returnKey, out var candidate) && candidate.Returned:
                         RequireComposedLeaves(stored, returnKey, candidate, rejected);
                         continue;
@@ -4415,7 +4671,7 @@ internal sealed class LirFunctionBuilder
     /// <summary>Reads register parameters from their segments and reaches by-reference ones through the caller's copy</summary>
     private void FindDecomposedParameters()
     {
-        if (_function.Symbol?.FunctionType is not { IsVariadic: false } functionType)
+        if (_function.Symbol?.FunctionType is not FunctionType functionType || functionType.IsVariadic)
             return;
 
         var candidates = new Dictionary<GimpleVariableKey, ComposedAggregate>();
@@ -4437,7 +4693,7 @@ internal sealed class LirFunctionBuilder
 
             var leaves = ImmutableArray.CreateBuilder<(int Offset, QualifiedType Type)>();
             if (abi.PassingKind is not (AbiPassingKind.Scalar or AbiPassingKind.MultiRegister) ||
-                parameter.Type.Type is not TagType { Symbol.TagKind: TagKind.Struct } || GimpleTypes.IsVolatileOrAtomic(parameter.Type) ||
+                parameter.Type.Type is not TagType tag || tag.Symbol.TagKind != TagKind.Struct || GimpleTypes.IsVolatileOrAtomic(parameter.Type) ||
                 !AddComposableLeaves(parameter.Type, 0, leaves) || leaves.Count == 0 || leaves.Count > MaxComposedLeaves)
             {
                 continue;
@@ -4458,7 +4714,7 @@ internal sealed class LirFunctionBuilder
             {
                 switch (instruction.Statement)
                 {
-                    case GimpleAssignStatement { IsCopy: true, Op1: GimpleValue source } read when TryResolveComposedLeaf(source, candidates, out var key, out var leaf):
+                    case GimpleAssignStatement read when read.IsCopy && read.Op1 is GimpleValue source && TryResolveComposedLeaf(source, candidates, out var key, out var leaf):
                         reads.Add(read, (key, leaf));
                         RejectComposedReferences(read.Lhs, candidates, rejected);
                         continue;
@@ -4477,7 +4733,7 @@ internal sealed class LirFunctionBuilder
                         RejectComposedReferences(call.Function, candidates, rejected);
                         continue;
 
-                    case GimpleReturnStatement { Expression: GimpleValue returned } when
+                    case GimpleReturnStatement returnStatement when returnStatement.Expression is GimpleValue returned &&
                         TryGetLocalAggregateKey(returned, out var returnKey) && candidates.TryGetValue(returnKey, out var returnedParameter):
                         if (!SameSegments(returnedParameter.Argument!.Value, returnAbi))
                             rejected.Add(returnKey);
@@ -4563,7 +4819,8 @@ internal sealed class LirFunctionBuilder
     private bool[] KeptArgumentSegments(GimpleCallStatement call)
     {
         var kept = new bool[call.Arguments.Length];
-        if (call.FunctionType is not { IsVariadic: false } || TryGetRuntimeIntrinsic(call.Function, out _))
+        if (call.FunctionType is null || call.FunctionType.IsVariadic || TryGetRuntimeIntrinsic(call.Function, out _) ||
+            TargetRegisterInfo.IsInlineVectorIntrinsic(_target, (call.Function as GimpleSymbolValue)?.Symbol))
             return kept;
 
         var cursor = new AbiCursor();
@@ -4578,7 +4835,7 @@ internal sealed class LirFunctionBuilder
     }
 
     private bool IsComposableArgument(GimpleCallStatement call, int index)
-        => call.FunctionType is { IsVariadic: false } signature && index < signature.Parameters.Length && !TryGetRuntimeIntrinsic(call.Function, out _);
+        => call.FunctionType is FunctionType signature && !signature.IsVariadic && index < signature.Parameters.Length && !TryGetRuntimeIntrinsic(call.Function, out _);
 
     private bool TryAddComposedCandidate(
         Dictionary<GimpleVariableKey, ComposedAggregate> candidates,
@@ -4588,7 +4845,7 @@ internal sealed class LirFunctionBuilder
     {
         candidate = null!;
         if (!TryGetLocalAggregateKey(value, out var key) || key.Symbol is not null && !locals.Contains(key.Symbol) ||
-            value.Type.Type is not TagType { Symbol.TagKind: TagKind.Struct })
+            value.Type.Type is not TagType tag || tag.Symbol.TagKind != TagKind.Struct)
         {
             return false;
         }
@@ -4639,15 +4896,15 @@ internal sealed class LirFunctionBuilder
     {
         switch (type.Type)
         {
-            case TagType { Symbol: { TagKind: TagKind.Struct, IsComplete: true } tag }:
-                foreach (var field in tag.Fields)
+            case TagType tag when tag.Symbol.TagKind == TagKind.Struct && tag.Symbol.IsComplete:
+                foreach (var field in tag.Symbol.Fields)
                 {
                     if (field.IsBitField || !AddComposableLeaves(field.Type, checked(offset + _target.GetFieldPlacement(field).ByteOffset), leaves))
                         return false;
                 }
                 return true;
 
-            case ArrayType { Length: long length } array when length <= MaxComposedLeaves:
+            case ArrayType array when array.Length is long length && length <= MaxComposedLeaves:
                 var elementSize = _target.SizeOf(array.ElementType);
                 for (var i = 0; i < length; i++)
                 {
@@ -4682,13 +4939,13 @@ internal sealed class LirFunctionBuilder
         var current = place;
         while (true)
         {
-            if (current is GimpleMemberAccessExpression { ThroughPointer: false, Field: { IsBitField: false } field } member)
+            if (current is GimpleMemberAccessExpression member && !member.ThroughPointer && member.Field is FieldSymbol field && !field.IsBitField)
             {
                 offset = checked(offset + _target.GetFieldPlacement(field).ByteOffset);
                 current = member.Expression;
             }
-            else if (current is GimpleElementAccessExpression { Index: GimpleConstantValue index } element &&
-                element.Expression.Type.Type is ArrayType { Length: long length } array &&
+            else if (current is GimpleElementAccessExpression element && element.Index is GimpleConstantValue index &&
+                element.Expression.Type.Type is ArrayType array && array.Length is long length &&
                 index.Value is not null && !GimpleTypes.IsFloating(index.Type) &&
                 Convert.ToInt64(index.Value, CultureInfo.InvariantCulture) is var position && position >= 0 && position < length)
             {
@@ -4723,7 +4980,7 @@ internal sealed class LirFunctionBuilder
             case GimpleTemporaryValue temporary when !_promotedTemporaries.ContainsKey(temporary):
                 key = GimpleVariableKey.FromTemporary(temporary);
                 return true;
-            case GimpleSymbolValue { Symbol: VariableSymbol or ParameterSymbol } symbol when !_promotedSymbols.ContainsKey(symbol.Symbol):
+            case GimpleSymbolValue symbol when symbol.Symbol is VariableSymbol or ParameterSymbol && !_promotedSymbols.ContainsKey(symbol.Symbol):
                 key = GimpleVariableKey.FromSymbol(symbol.Symbol);
                 return true;
             default:
@@ -4762,7 +5019,7 @@ internal sealed class LirFunctionBuilder
             case GimpleSwitchStatement switchStatement:
                 yield return switchStatement.Expression;
                 break;
-            case GimpleReturnStatement { Expression: GimpleValue returned }:
+            case GimpleReturnStatement returnStatement when returnStatement.Expression is GimpleValue returned:
                 yield return returned;
                 break;
             case GimpleAsmStatement asm:
@@ -4832,7 +5089,7 @@ internal sealed class LirFunctionBuilder
     private void EmitComposedCopy(LirBlock block, GimpleStatementAnnotations instruction, GimpleAssignStatement copy, ComposedAggregate aggregate)
     {
         var target = TryGetExpression(instruction, 0, out var lhs) ? EmitAddress(block, lhs) : EmitAddress(block, copy.Lhs);
-        if (aggregate.Values.All(static value => value is { Kind: LirOperandKind.Immediate } immediate && IsZeroBits(immediate.Immediate)))
+        if (aggregate.Values.All(static value => value is LirOperand immediate && immediate.Kind == LirOperandKind.Immediate && IsZeroBits(immediate.Immediate)))
         {
             Emit(block, LirInstructionKind.ZeroMemory, null, ImmutableArray.Create(LirOperand.ImmediateValue(_target.SizeOf(aggregate.Type), TypeCatalog.Instance.Builtin(BuiltinTypeKind.Int))),
                 target, op: string.Empty, conversionKind: null, callSignature: null, parallelCopies: default, switchCases: default, target: null, trueTarget: null,
@@ -5026,7 +5283,7 @@ internal sealed class LirFunctionBuilder
             if (value is null or string)
                 return false;
             var number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
-            bits = type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float }
+            bits = type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Float
                 ? (uint)BitConverter.SingleToInt32Bits((float)number)
                 : (ulong)BitConverter.DoubleToInt64Bits(number);
             return true;
@@ -5298,7 +5555,7 @@ internal sealed class LirFunctionBuilder
     // A declaration address stays a symbol operand so direct references keep their relocation
     private LirOperand EmitAddressOf(LirBlock block, GimpleAddressOfExpression addressOf, GimpleOperandInfo? expression, LirVirtualRegister? destination)
     {
-        if (addressOf.Target is GimpleSymbolValue { Symbol: FunctionSymbol function } functionValue)
+        if (addressOf.Target is GimpleSymbolValue functionValue && functionValue.Symbol is FunctionSymbol function)
         {
             if (function.IntrinsicKind is RuntimeIntrinsicKind.BuiltinVaStart or RuntimeIntrinsicKind.BuiltinVaArg)
             {
@@ -5577,7 +5834,7 @@ internal sealed class LirFunctionBuilder
                 case GimpleAddressOfExpression address:
                     value = address.Target;
                     continue;
-                case GimpleSymbolValue { Symbol: FunctionSymbol function } when function.IntrinsicKind != RuntimeIntrinsicKind.None:
+                case GimpleSymbolValue symbol when symbol.Symbol is FunctionSymbol function && function.IntrinsicKind != RuntimeIntrinsicKind.None:
                     intrinsic = function.IntrinsicKind;
                     return true;
                 default:
@@ -5721,8 +5978,9 @@ internal sealed class LirFunctionBuilder
     private LirAddress ShareIndexedBase(LirBlock block, LirAddress element)
     {
         if (_currentGimpleBlock is null || !_target.IsRiscV ||
-            element.Index is not { Kind: LirOperandKind.Register, Register: LirVirtualRegister indexRegister } ||
-            element.BaseAddress is not { Kind: LirAddressKind.Indirect, BaseOperand: { Kind: LirOperandKind.Register, Register: LirVirtualRegister baseRegister } })
+            element.Index?.Kind != LirOperandKind.Register || element.Index.Register is not LirVirtualRegister indexRegister ||
+            element.BaseAddress?.Kind != LirAddressKind.Indirect || element.BaseAddress.BaseOperand?.Kind != LirOperandKind.Register ||
+            element.BaseAddress.BaseOperand.Register is not LirVirtualRegister baseRegister)
         {
             return element;
         }
@@ -6342,10 +6600,10 @@ internal sealed class LirFunctionBuilder
             {
                 var instruction = instructions[i];
                 if (instruction.Kind == LirInstructionKind.Copy &&
-                    instruction.Result is { } destination &&
+                    instruction.Result is LirVirtualRegister destination &&
                     instruction.Operands.Length == 1 &&
                     instruction.Operands[0].Kind == LirOperandKind.Register &&
-                    instruction.Operands[0].Register is { } source &&
+                    instruction.Operands[0].Register is LirVirtualRegister source &&
                     !ReferenceEquals(source, destination) &&
                     !source.HasFixedRegister &&
                     !destination.HasFixedRegister &&
@@ -6670,7 +6928,7 @@ internal sealed class LirFunctionBuilder
                 }
                 return null;
 
-            case LirInstructionKind.InlineAssembly when terminator.SourceStatement is GimpleAsmStatement { IsGoto: true }:
+            case LirInstructionKind.InlineAssembly when terminator.SourceStatement is GimpleAsmStatement assembly && assembly.IsGoto:
                 return CanFollowLayoutEdge(block, terminator.Target, placed, predecessorCounts)
                     ? terminator.Target
                     : null;
@@ -6850,7 +7108,7 @@ internal sealed class LirFunctionBuilder
                 }
                 break;
 
-            case LirInstructionKind.InlineAssembly when terminator.SourceStatement is GimpleAsmStatement { IsGoto: true }:
+            case LirInstructionKind.InlineAssembly when terminator.SourceStatement is GimpleAsmStatement assembly && assembly.IsGoto:
                 foreach (var operand in terminator.Operands)
                 {
                     if (operand.Kind == LirOperandKind.Label && operand.Label is not null)
@@ -7719,7 +7977,7 @@ internal sealed class LirFunctionBuilder
         if (!IsWordPairValue(operand))
             return false;
         var (operandLow, operandHigh) = SplitWords(operand);
-        if (result.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Bool })
+        if (ValueRangeTable.IsBool(result.Type))
         {
             LirOperand either = WordBinary(block, pending, GimpleTreeCode.BitIorExpr, LowWord, operandLow, WordConvert(block, pending, LowWord, operandHigh));
             WordBinary(block, pending, GimpleTreeCode.NeExpr, result.Type, either, LirOperand.ImmediateValue(0L, LowWord), result);
@@ -8267,7 +8525,7 @@ internal sealed class LirFunctionBuilder
         => left.Type.ToDisplayString() == right.Type.ToDisplayString();
 
     private static bool IsVoid(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
     private LirRegisterClass GetRegisterClass(QualifiedType type) => CAbi.PreferredLirRegisterClass(_target, type);
 

@@ -48,7 +48,7 @@ internal static partial class RecordBinder
             _object = compilation.GetSpecialType(SpecialType.System_Object);
             _string = compilation.GetSpecialType(SpecialType.System_String);
             _this = new BoundThisExpression(new ThisExpressionSyntax(default), _type, isLValue: true);
-            _baseRecord = _type.BaseType is NamedTypeSymbol { IsRecord: true } baseRecord ? baseRecord : null;
+            _baseRecord = _type.BaseType is NamedTypeSymbol baseRecord && baseRecord.IsRecord ? baseRecord : null;
         }
 
         internal BoundMethodBody Build(RecordMemberKind kind, FieldSymbol? field, SemanticModel model,
@@ -129,7 +129,7 @@ internal static partial class RecordBinder
                 Assign(_this, Local("$zero", _type, null));
             for (int i = 0; i < _method.Parameters.Length; i++)
             {
-                if (_record.PositionalMembers[i] is SourcePropertySymbol { BackingFieldOpt: FieldSymbol field } property &&
+                if (_record.PositionalMembers[i] is SourcePropertySymbol property && property.BackingFieldOpt is FieldSymbol field &&
                     ReferenceEquals(property.ContainingSymbol, _type) &&
                     property.DeclaringSyntaxReferences[0].Node is ParameterSyntax)
                     Assign(Member(_this, field), Parameter(i));
@@ -196,8 +196,7 @@ internal static partial class RecordBinder
         private void BuildPrintMembers()
         {
             var printable = _record.PositionalMembers.Where(m => m is SourcePropertySymbol p && ReferenceEquals(p.ContainingSymbol, _type) && p.DeclaringSyntaxReferences[0].Node is ParameterSyntax)
-                .Concat(_type.GetMembers()).Distinct().Where(m => m.DeclaredAccessibility == Accessibility.Public && m is
-                FieldSymbol { IsStatic: false } or PropertySymbol { IsStatic: false, HasGet: true, Parameters.Length: 0, GetMethod.DeclaredAccessibility: Accessibility.Public }).ToArray();
+                .Concat(_type.GetMembers()).Distinct().Where(m => m.DeclaredAccessibility == Accessibility.Public && (m is FieldSymbol fieldSymbol && !fieldSymbol.IsStatic || m is PropertySymbol propertySymbol && !propertySymbol.IsStatic && propertySymbol.HasGet && propertySymbol.Parameters.Length == 0 && propertySymbol.GetMethod?.DeclaredAccessibility == Accessibility.Public)).ToArray();
             if (_baseRecord is not null)
             {
                 var printed = Call(BaseReceiver(_baseRecord), FindMethod(_baseRecord, "PrintMembers", Parameter(0).Type)!, Parameter(0));

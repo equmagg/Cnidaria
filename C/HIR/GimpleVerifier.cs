@@ -153,7 +153,7 @@ public static class GimpleVerifier
                 context.RequireValue(indirectGoto.Target, "indirect goto");
                 break;
 
-            case GimpleReturnStatement { Expression: not null } returnStatement:
+            case GimpleReturnStatement returnStatement when returnStatement.Expression is not null:
                 context.RequireOperand(returnStatement.Expression, "return");
                 break;
 
@@ -196,7 +196,7 @@ public static class GimpleVerifier
             bool valid = vector.Operation switch
             {
                 VectorOperation.Length => GimpleTypes.IsIntegerLike(result.Type),
-                VectorOperation.Compare => result.Type.Type is VectorType { IsMask: true } mask &&
+                VectorOperation.Compare => result.Type.Type is VectorType mask && mask.IsMask &&
                     SameVectorLanes(mask, vector.VectorType),
                 VectorOperation.Reduce or VectorOperation.Extract => SameType(result.Type, vector.VectorType.ElementType),
                 _ => ReferenceEquals(result.Type.Type, vector.VectorType),
@@ -238,7 +238,7 @@ public static class GimpleVerifier
                 if (assign.IsConstructor)
                     break;
 
-                if (assign.Op1 is { } single && !GimpleOperandRules.IsSingleRhs(single))
+                if (assign.Op1 is GimpleValue single && !GimpleOperandRules.IsSingleRhs(single))
                 {
                     context.Report(
                         GimpleProblemKind.InvalidOperand,
@@ -274,7 +274,7 @@ public static class GimpleVerifier
         if (call.Lhs is not null)
             context.RequirePlace(call.Lhs, "call result");
 
-        if (call.Function is not GimpleSymbolValue { Symbol: FunctionSymbol })
+        if (call.Function is not GimpleSymbolValue symbol || symbol.Symbol is not FunctionSymbol)
             context.RequireValue(call.Function, "callee");
 
         foreach (var argument in call.Arguments)

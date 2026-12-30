@@ -319,6 +319,14 @@ internal sealed class Mangler
 
             if (type.Type is BuiltinTypeSymbol builtin)
                 return Append(GetBuiltinCode(builtin.BuiltinKind));
+
+            // Clang spells the vendor types of this extension out each time
+            if (type.Type is VectorTypeSymbol vector)
+            {
+                _text.Append(CultureInfo.InvariantCulture, $"u{vector.Name.Length}{vector.Name}");
+                return this;
+            }
+
             if (TrySubstitute(type.Type))
                 return this;
 

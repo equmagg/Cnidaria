@@ -1230,50 +1230,14 @@ public static class SyntaxFacts
         return isParsed;
     }
 
-    internal static double? TryParseFloatingLiteral(string text)
+    /// <summary>Reads a floating constant, a float is rounded once from the source digits</summary>
+    internal static double? TryParseFloatingLiteral(string text, bool isFloat)
     {
-        string digits = text.Replace("'", string.Empty);
-        if (digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            return TryParseHexadecimalFloat(digits.AsSpan(2).TrimEnd("fFlL"));
+        ReadOnlySpan<char> digits = text.Replace("'", string.Empty);
+        bool isHexadecimal = digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+        digits = digits.TrimEnd(isHexadecimal ? "fFlL" : "fFdDlL");
 
-        return double.TryParse(digits.AsSpan().TrimEnd("fFdDlL"), NumberStyles.Float, CultureInfo.InvariantCulture, out double value) ? value : null;
-    }
-
-    private static double? TryParseHexadecimalFloat(ReadOnlySpan<char> text)
-    {
-        int exponentStart = text.IndexOfAny('p', 'P');
-        if (exponentStart < 0 || !int.TryParse(text[(exponentStart + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int exponent))
-            return null;
-
-        ulong significand = 0;
-        long scale = exponent;
-        bool isFraction = false;
-        foreach (char ch in text[..exponentStart])
-        {
-            if (ch == '.')
-            {
-                isFraction = true;
-                continue;
-            }
-
-            if (!char.IsAsciiHexDigit(ch))
-                return null;
-
-            uint digit = (uint)Convert.ToInt32(ch.ToString(), 16);
-            if (significand >> 60 == 0)
-            {
-                significand = (significand << 4) | digit;
-                scale -= isFraction ? 4 : 0;
-            }
-            else
-            {
-                // Digits past the kept bits only decide which way the value rounds
-                significand |= digit != 0 ? 1u : 0u;
-                scale += isFraction ? 0 : 4;
-            }
-        }
-
-        return Math.ScaleB(significand, (int)Math.Clamp(scale, -10000, 10000));
+        return FloatingLiteral.TryParse(digits, isFloat, out double value) ? value : null;
     }
 
     public static int MaxPunctuatorTextLength { get; } =

@@ -371,6 +371,8 @@ public sealed class Lexer
 
     public string? CurrentFilePath => _preprocessor.CurrentFilePath;
 
+    public bool DeclaresRiscVVectorIntrinsics => _preprocessor.DeclaresRiscVVectorIntrinsics;
+
     ///<summary>Defines or replaces an object-like macro</summary>
     public void DefineObjectMacro(string name, string replacementText = "1")
         => _preprocessor.DefineObjectMacro(name, replacementText);

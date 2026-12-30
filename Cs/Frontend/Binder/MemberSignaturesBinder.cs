@@ -105,7 +105,7 @@ namespace Cnidaria.Cs
                     }
                     else if (kv.Key is ExtensionBlockDeclarationSyntax extensionBlock && kv.Value is SourceNamedTypeSymbol grouping &&
                              grouping.GetMembers().OfType<SourceMethodSymbol>().FirstOrDefault() is SourceMethodSymbol marker &&
-                             extensionBlock.ParameterList is { Parameters.Count: 1 } receiverList)
+                             extensionBlock.ParameterList is ParameterListSyntax receiverList && receiverList.Parameters.Count == 1)
                     {
                         var ctx = new BindingContext(compilation, stubModel, marker, NullRecorder.Instance);
                         var receiverType = BindParameterType(safeTypeBinder, receiverList.Parameters[0], ctx, diagnostics, out var isReadOnlyRef);
@@ -273,7 +273,7 @@ namespace Cnidaria.Cs
                             {
                                 prop.EnsureBackingField(IsBackingFieldReadOnly(pd, prop));
 
-                                if (!prop.IsStatic && prop.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Interface })
+                                if (!prop.IsStatic && prop.ContainingSymbol is NamedTypeSymbol named && named.TypeKind == TypeKind.Interface)
                                 {
                                     diagnostics.Add(new Diagnostic(
                                         "CN_FIELD002",
@@ -749,8 +749,8 @@ namespace Cnidaria.Cs
         // Enum underlying types must be known before member constants are converted
         private static int BindExtensionReceiver(SourceMethodSymbol method, TypeBinder typeBinder, BindingContext ctx)
         {
-            if (method.ExtensionMember is not { BlockSyntax: SyntaxReference block } info ||
-                block.Node is not ExtensionBlockDeclarationSyntax { ParameterList.Parameters.Count: 1 } blockSyntax)
+            if (method.ExtensionMember is not ExtensionMemberInfo info || info.BlockSyntax is not SyntaxReference block ||
+                block.Node is not ExtensionBlockDeclarationSyntax blockSyntax || blockSyntax.ParameterList?.Parameters.Count != 1)
             {
                 return 0;
             }
@@ -774,7 +774,7 @@ namespace Cnidaria.Cs
         {
             foreach (var implementation in GenericConstraintBinder.EnumerateExtensionImplementations(declMap))
             {
-                if (implementation.ExtensionMember!.BlockSyntax?.Node is not ExtensionBlockDeclarationSyntax { ConstraintClauses.Count: > 0 } blockSyntax)
+                if (implementation.ExtensionMember!.BlockSyntax?.Node is not ExtensionBlockDeclarationSyntax blockSyntax || blockSyntax.ConstraintClauses.Count <= 0)
                     continue;
                 var context = new BindingContext(stubModel.Compilation, stubModel, implementation, NullRecorder.Instance);
                 GenericConstraintBinder.BindOwnerTypeConstraints(
@@ -904,7 +904,7 @@ namespace Cnidaria.Cs
             foreach (var kv in declMap)
             {
                 if (kv.Key is EnumDeclarationSyntax &&
-                    kv.Value is SourceNamedTypeSymbol { TypeKind: TypeKind.Enum })
+                    kv.Value is SourceNamedTypeSymbol sourceNamed && sourceNamed.TypeKind == TypeKind.Enum)
                 {
                     enumDeclarations.Add(kv);
                 }
@@ -1022,7 +1022,7 @@ namespace Cnidaria.Cs
             if (!HasAutoAccessor(pd) || HasModifier(pd.Modifiers, SyntaxKind.AbstractKeyword) || HasModifier(pd.Modifiers, SyntaxKind.ExternKeyword))
                 return false;
 
-            if (property.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Interface } &&
+            if (property.ContainingSymbol is NamedTypeSymbol named && named.TypeKind == TypeKind.Interface &&
                 !property.IsStatic &&
                 IsAutoProperty(pd))
             {

@@ -406,7 +406,7 @@ public readonly struct WasmHeapType : IEquatable<WasmHeapType>
             0x74 => WasmHeapTypeKind.NoExn,
             _ => null,
         };
-        heapType = kind is { } value ? new WasmHeapType(value, 0) : default;
+        heapType = kind is WasmHeapTypeKind value ? new WasmHeapType(value, 0) : default;
         return kind.HasValue;
     }
 

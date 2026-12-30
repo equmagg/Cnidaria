@@ -86,7 +86,7 @@ public sealed class Binder
         // Labels are function scoped and may be referenced before declaration
         _currentLabels = BuildLabelMap(syntax.Body);
         _addressTakenLabels = new HashSet<LabelSymbol>();
-        if (symbol?.FunctionType is { } functionType)
+        if (symbol?.FunctionType is FunctionType functionType)
         {
             foreach (var parameter in functionType.Parameters)
                 BindVariableLengths(parameter.Type);
@@ -182,7 +182,7 @@ public sealed class Binder
             ValidateVariablyModifiedDeclarator(declarator, symbol, specifiers.StorageClass, type, scope);
 
             var lengthFromItems = declarator.Initializer is InitializerListSyntax && type.Type is ArrayType &&
-                DeclaratorTypeBuilder.Build(declarator.Declarator, specifiers.BaseType, _types, scope).Type is ArrayType { Length: null };
+                DeclaratorTypeBuilder.Build(declarator.Declarator, specifiers.BaseType, _types, scope).Type is ArrayType array && array.Length is null;
             var initializer = declarator.Initializer is not null
                 ? BindInitializer(declarator.Initializer, type, lengthFromItems)
                 : null;
@@ -402,7 +402,7 @@ public sealed class Binder
         return targetType.Type switch
         {
             ArrayType => !IsNarrowStringArrayInitializer(targetType, expression),
-            TagType { Symbol.TagKind: TagKind.Struct or TagKind.Union } tag =>
+            TagType tag when tag.Symbol.TagKind is TagKind.Struct or TagKind.Union =>
                 expression.Type.Type is not TagType source || !ReferenceEquals(source.Symbol, tag.Symbol),
             _ => false,
         };
@@ -415,7 +415,7 @@ public sealed class Binder
             case ArrayType arrayType:
                 return arrayType.Length is long length && nextElement >= length;
 
-            case TagType { Symbol.TagKind: TagKind.Struct } structTagType:
+            case TagType structTagType when structTagType.Symbol.TagKind == TagKind.Struct:
                 var fields = structTagType.Symbol.Fields;
                 while (nextField < fields.Length && fields[nextField].IsUnnamedBitField)
                     nextField++;
@@ -556,10 +556,7 @@ public sealed class Binder
     }
 
     private static bool IsNarrowCharacterType(QualifiedType type)
-        => type.Type is BuiltinType
-        {
-            BuiltinKind: BuiltinTypeKind.Char or BuiltinTypeKind.SignedChar or BuiltinTypeKind.UnsignedChar
-        };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind is BuiltinTypeKind.Char or BuiltinTypeKind.SignedChar or BuiltinTypeKind.UnsignedChar;
 
     private BoundStaticAssertDeclaration BindStaticAssertDeclaration(StaticAssertDeclarationSyntax syntax)
     {
@@ -579,7 +576,7 @@ public sealed class Binder
         }
         else if (value == 0)
         {
-            var text = syntax.Message is LiteralExpressionSyntax { LiteralToken.Value: string literal } ? ": " + literal : ".";
+            var text = syntax.Message is LiteralExpressionSyntax literalExpression && literalExpression.LiteralToken.Value is string literal ? ": " + literal : ".";
             Report("Static assertion failed" + text, syntax.StaticAssertKeyword.Span);
         }
 
@@ -1173,7 +1170,7 @@ public sealed class Binder
 
             case SyntaxKind.FloatingLiteralToken:
                 type = InferFloatingLiteralType(token.Text);
-                constantValue = SyntaxFacts.TryParseFloatingLiteral(token.Text);
+                constantValue = SyntaxFacts.TryParseFloatingLiteral(token.Text, isFloat: token.Text.EndsWith("F", StringComparison.OrdinalIgnoreCase));
                 break;
 
             case SyntaxKind.CharacterLiteralToken:
@@ -1283,7 +1280,7 @@ public sealed class Binder
                     return new BoundUnaryExpression(syntax, syntax.OperatorToken, operand, ErrorType, BoundValueKind.Error);
 
                 // C11 6.5.3.2: a bit-field has no address of its own, it shares one with its neighbours
-                if (operand is BoundMemberAccessExpression { Field.IsBitField: true })
+                if (operand is BoundMemberAccessExpression memberAccess && memberAccess.Field?.IsBitField == true)
                     Report("Cannot take the address of a bit-field.", SpanOf(syntax.Operand));
                 else if (!IsAddressable(operand))
                     Report("The operand of unary '&' must be an lvalue or a function designator.", SpanOf(syntax.Operand));
@@ -1984,7 +1981,7 @@ public sealed class Binder
     }
     private BoundExpression ApplyDefaultArgumentPromotion(BoundExpression argument)
     {
-        if (argument.Type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Float })
+        if (argument.Type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Float)
             return ConvertCallArgument(argument, _types.Builtin(BuiltinTypeKind.Double));
         return ConvertCallArgument(argument, IntegerPromote(argument.Type));
     }
@@ -2333,7 +2330,7 @@ public sealed class Binder
     private bool IsNullPointerConstant(BoundExpression expression)
     {
         expression = StripLValueTransparency(expression);
-        if (expression is BoundCastExpression { Type.Type: PointerType pointer } cast && IsVoidType(pointer.PointeeType))
+        if (expression is BoundCastExpression cast && cast.Type.Type is PointerType pointer && IsVoidType(pointer.PointeeType))
             expression = cast.Expression;
         return IsIntegerType(expression.Type) &&
             IntegerConstantEvaluator.TryEvaluate(expression, _compilation.Options.Target, out var value) &&
@@ -2341,7 +2338,7 @@ public sealed class Binder
     }
 
     private static bool IsVoidType(QualifiedType type)
-        => type.Type is BuiltinType { BuiltinKind: BuiltinTypeKind.Void };
+        => type.Type is BuiltinType builtin && builtin.BuiltinKind == BuiltinTypeKind.Void;
 
     private QualifiedType UsualArithmeticConversion(QualifiedType left, QualifiedType right)
     {

@@ -139,7 +139,7 @@ public sealed class Parser
         var lexer = new Lexer(text, options);
         var parser = new Parser(lexer);
         TranslationUnitSyntax root = parser.ParseTranslationUnit();
-        return new ParseResult(root, [.. lexer.Diagnostics, .. parser._diagnostics]);
+        return new ParseResult(root, [.. lexer.Diagnostics, .. parser._diagnostics], lexer.DeclaresRiscVVectorIntrinsics);
     }
 
     private TranslationUnitSyntax ParseTranslationUnit()

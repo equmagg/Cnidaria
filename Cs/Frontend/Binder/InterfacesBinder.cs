@@ -314,14 +314,14 @@ namespace Cnidaria.Cs
         {
             switch (member)
             {
-                case MethodSymbol { IsStatic: true } method when method.IsAbstract || method.IsVirtual:
+                case MethodSymbol method when method.IsStatic && (method.IsAbstract || method.IsVirtual):
                     if (FindExplicitMethodImplementation(type, method) is null &&
                         FindImplicitMethodImplementation(type, method) is SourceMethodSymbol implementation)
                     {
                         implementation.AddImplicitStaticInterfaceImplementation(method);
                     }
                     break;
-                case PropertySymbol { IsStatic: true } property:
+                case PropertySymbol property when property.IsStatic:
                     if (FindExplicitPropertyImplementation(type, property) is null &&
                         FindImplicitPropertyImplementation(type, property) is PropertySymbol implementingProperty)
                     {
@@ -455,8 +455,9 @@ namespace Cnidaria.Cs
                 return false;
             foreach (var reference in accessor.DeclaringSyntaxReferences)
             {
-                if (reference.Node is AccessorDeclarationSyntax { Body: not null } or AccessorDeclarationSyntax { ExpressionBody: not null } or
-                    PropertyDeclarationSyntax { ExpressionBody: not null } or IndexerDeclarationSyntax { ExpressionBody: not null })
+                if (reference.Node is AccessorDeclarationSyntax accessorDeclaration && (accessorDeclaration.Body is not null || accessorDeclaration.ExpressionBody is not null) ||
+                    reference.Node is PropertyDeclarationSyntax propertyDeclaration && propertyDeclaration.ExpressionBody is not null ||
+                    reference.Node is IndexerDeclarationSyntax indexer && indexer.ExpressionBody is not null)
                     return true;
             }
             return false;

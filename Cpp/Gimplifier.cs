@@ -138,11 +138,13 @@ internal sealed partial class Gimplifier
         return gimplifier;
     }
 
-    /// <summary>Completes the unit, given the initializers 'main' has to run</summary>
-    public C.GimpleTree Finish(IEnumerable<string> initializers)
+    /// <summary>Completes the unit, given the initializers 'main' has to run and the functions that <paramref name="libraryInitializer"/> has to call</summary>
+    public C.GimpleTree Finish(IEnumerable<string> initializers, (string Name, IEnumerable<string> Initializers)? libraryInitializer = null)
     {
         if (_main is not null)
             FinishMain(initializers);
+        if (libraryInitializer is var (name, functions))
+            LowerLibraryInitializer(name, functions);
         return new C.GimpleTree(_context, [.. _members], []);
     }
 
@@ -253,6 +255,7 @@ internal sealed partial class Gimplifier
             EnumSymbol enumeration => Translate(enumeration.UnderlyingType),
             PointerTypeSymbol pointer => _types.PointerTo(Translate(pointer.PointeeType)),
             MemberPointerTypeSymbol member => TranslateMemberPointer(member),
+            VectorTypeSymbol vector => vector.BackendType,
             ReferenceTypeSymbol reference => _types.PointerTo(Translate(reference.ReferredType)),
             ArrayTypeSymbol array => _types.ArrayOf(Translate(array.ElementType), array.Length),
             FunctionTypeSymbol function => GetSignature(function, null, []),
@@ -267,9 +270,14 @@ internal sealed partial class Gimplifier
 
     private static bool IsAggregate(TypeSymbol type) => type is ClassSymbol or ArrayTypeSymbol;
 
-    /// <summary>Tests for a class whose objects cannot be copied into registers, so that calls pass their address</summary>
+    /// <summary>
+    /// Tests for a class whose objects cannot be copied into registers, so that calls pass their address.
+    /// The standard calling convention of RISC-V treats vectors the same way
+    /// </summary>
     private static bool PassesByAddress(TypeSymbol type)
     {
+        if (type is VectorTypeSymbol)
+            return true;
         if (type is not ClassSymbol @class || !@class.IsComplete)
             return false;
         if (!@class.HasTrivialDestructor)
@@ -288,11 +296,11 @@ internal sealed partial class Gimplifier
         return !hasTrivialCopy;
     }
 
-    private C.FunctionType GetSignature(FunctionTypeSymbol type, ClassSymbol? receiver, ImmutableArray<ParameterSymbol> names, bool takesTables = false)
+    private C.FunctionType GetSignature(FunctionTypeSymbol type, ClassSymbol? receiver, ImmutableArray<ParameterSymbol> names, bool takesTables = false, bool isIntrinsic = false)
     {
         var parameters = ImmutableArray.CreateBuilder<C.ParameterSymbol>();
         C.QualifiedType result = WithoutQualifiers(Translate(type.ReturnType));
-        if (PassesByAddress(type.ReturnType.Type))
+        if (!isIntrinsic && PassesByAddress(type.ReturnType.Type))
         {
             parameters.Add(new C.ParameterSymbol("<result>", PointerTo(result), null));
             result = VoidType;
@@ -312,7 +320,7 @@ internal sealed partial class Gimplifier
                 name = string.Create(CultureInfo.InvariantCulture, $"{name}.{i}");
             parameters.Add(new C.ParameterSymbol(
                 name,
-                PassesByAddress(type.ParameterTypes[i].Type) ? PointerTo(WithoutQualifiers(parameter)) : parameter,
+                !isIntrinsic && PassesByAddress(type.ParameterTypes[i].Type) ? PointerTo(WithoutQualifiers(parameter)) : parameter,
                 null));
         }
 
@@ -345,7 +353,7 @@ internal sealed partial class Gimplifier
         });
         symbol = new C.FunctionSymbol(
             name,
-            new C.QualifiedType(GetSignature(function.FunctionType, function.HasThis ? function.ContainingClass : null, function.Parameters, takesTables: variant == FunctionVariant.Base)),
+            new C.QualifiedType(GetSignature(function.FunctionType, function.HasThis ? function.ContainingClass : null, function.Parameters, takesTables: variant == FunctionVariant.Base, function.IsVectorIntrinsic)),
             isInternal ? C.StorageClass.Static : isDefined ? C.StorageClass.None : C.StorageClass.Extern,
             specifiers,
             isDefined,
@@ -392,7 +400,7 @@ internal sealed partial class Gimplifier
         CollectLabelScopes(definition.Body, []);
         foreach (BoundCatchClause handler in definition.Handlers)
             CollectLabelScopes(handler.Block, []);
-        if (_state.ResultAddress is not null)
+        if (_state.ResultAddress is not null && function.FunctionType.ReturnType.Type is ClassSymbol)
             _state.ResultVariable = FindResultVariable(definition);
 
         if (function.FunctionType.IsNoexcept)
@@ -507,13 +515,25 @@ internal sealed partial class Gimplifier
     private void FinishMain(IEnumerable<string> initializers)
     {
         _state = _main!;
-        foreach (string name in initializers)
-        {
-            C.FunctionSymbol initializer = GetRuntimeFunction(name, VoidType);
-            _state.Prologue.Add(new C.GimpleCallStatement(null, CreateSymbolValue(initializer), [], initializer.FunctionType, VoidType));
-        }
-
+        _state.Prologue.AddRange(initializers.Select(CallInitializer));
         FinishFunction();
+    }
+
+    private void LowerLibraryInitializer(string name, IEnumerable<string> initializers)
+    {
+        C.FunctionType type = _types.FunctionReturning(VoidType, [], hasPrototype: true, isVariadic: false);
+        var symbol = new C.FunctionSymbol(name, new C.QualifiedType(type), C.StorageClass.None, C.FunctionSpecifiers.NoInline, isDefinition: true, null);
+        LowerSyntheticFunction(symbol, () =>
+        {
+            foreach (string initializer in initializers)
+                Emit(CallInitializer(initializer));
+        });
+    }
+
+    private C.GimpleCallStatement CallInitializer(string name)
+    {
+        C.FunctionSymbol initializer = GetRuntimeFunction(name, VoidType);
+        return new C.GimpleCallStatement(null, CreateSymbolValue(initializer), [], initializer.FunctionType, VoidType);
     }
 
     // Blocks
